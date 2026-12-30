@@ -1,0 +1,17 @@
+Package {
+    name: "condenser.app"
+    entry: "condenser.app.main"
+    deps: [
+        Dep { name: "condenser.contract" }
+        Dep { name: "condenser.theme" }
+        Dep { name: "condenser.semantic" }
+        Dep { name: "condenser.index" }
+        Dep { name: "condenser.decision" }
+        Dep { name: "condenser.adapters", caps: [.Clock, .Fs, .Process, .Stdio] }
+        Dep { name: "condenser.views" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+    ]
+    ffi: Ffi { symbols: ["blood_linux_stage_layer"] }
+}

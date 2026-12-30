@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+user_home="${HOME:-}"
+if [ -z "$user_home" ]; then
+  user_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+prefix="${WGPU_HOME:-${user_home}/.local/opt/wgpu-29}"
+if [ ! -d "$prefix/lib" ] && [ -d "${user_home}/.local/wgpu-native/lib" ]; then
+  prefix="${user_home}/.local/wgpu-native"
+fi
+for a in "$@"; do
+  case "$a" in
+    -v|--version) exec clang "$@" ;;
+  esac
+done
+args=()
+for a in "$@"; do
+  args+=("$a")
+  if [ "$a" = "-Werror" ]; then
+    args+=("-Wno-deprecated-builtins" "-Wno-unused-command-line-argument")
+  fi
+done
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -Wno-unused-command-line-argument "${args[@]}"

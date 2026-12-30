@@ -1,0 +1,20 @@
+# Copy into ~/.config/condenser/themes/ to override the matching preset.
+# Change the ID to keep both themes in the catalog.
+id = "warm-paper"
+name = "Warm Paper"
+
+# Use quoted RGB hex. Condenser derives hover, selection and muted colors.
+canvas = "#dfd9ce"
+surface = "#e5e0d6"
+ink = "#1b1d20"
+primary = "#c8432c"
+primary_ink = "#ffffff"
+warn = "#b06e10"
+ok = "#236140"
+danger = "#c93326"
+
+# Optional canvas alpha (0.5 through 1.0) and dimensions in pixels.
+opacity = 0.96
+radius = 14.0
+row_height = 36.0
+font_size = 13.0

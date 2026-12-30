@@ -1,0 +1,20 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "vendor/ui_authority",
+        "vendor/ui_doc",
+        "vendor/ui_handoff",
+        "vendor/ui_render_plan",
+        "vendor/ui_tokens",
+        "vendor/ui",
+        "vendor/ui_app",
+        "pkg/contract",
+        "pkg/theme",
+        "pkg/semantic",
+        "pkg/index",
+        "pkg/decision",
+        "pkg/adapters",
+        "pkg/views",
+        "pkg/app",
+    ]
+}

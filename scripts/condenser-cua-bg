@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""
+condenser-cua-bg — Ambient Background CUA Runner with Per-App Scoped Grants.
+
+Architecture:
+  1. API-first (`condenser-tool` / WM IPC) -> `cua-driver` isolated background seat (`delivery_mode="background"`).
+  2. Per-App Scoped Grants (`~/.cache/condenser/app-grants.json`):
+       - `once`, `session` (6h TTL), `always` per target app class.
+       - If target app is not granted yet, saves a pending job and pushes a native Vulkan
+         Condenser Approval Card (`Allow Once` / `Allow Session` / `Always Allow` / `Deny`).
+  3. Perception -> action loop:
+       - `cua-driver call get_window_state` (AT-SPI `tree_markdown` + resized JPEG)
+       - Vision-language model via OpenRouter (`OPENROUTER_API_KEY` or configured auth file),
+         preferring `click_token` over `[0..1000]` coords with zero focus hijack.
+  4. Emergency kill-switch (`~/.cache/condenser/cua-kill`, triggered by double-Esc
+     or `condenserctl kill-cua`) checked before every action.
+  5. Logs every `(state, action)` step to `~/.cache/condenser/trajectories.jsonl`.
+"""
+import argparse, base64, io, json, os, re, subprocess, sys, time, uuid
+from pathlib import Path
+from typing import Any
+
+import requests
+from PIL import Image
+
+HOME = os.path.expanduser("~")
+CACHE_DIR = Path(HOME) / ".cache" / "condenser"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+GRANTS_PATH = CACHE_DIR / "app-grants.json"
+JOBS_DIR = CACHE_DIR / "cua-jobs"
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+KILL_PATH = CACHE_DIR / "cua-kill"
+TRAJ_PATH = CACHE_DIR / "trajectories.jsonl"
+LOG_PATH = CACHE_DIR / "cua-bg.log"
+CUA_SOCK = os.environ.get("CUA_SOCKET", os.path.expanduser("~/.cache/cua-driver/cua-driver.sock"))
+CONDENSER_CTL = os.path.join(HOME, ".local", "bin", "condenserctl")
+SELF_PATH = os.path.abspath(__file__)
+
+SESSION_TTL_SECS = 6 * 3600
+
+DANGEROUS_GOAL_RE = re.compile(
+    r"\b(delete|remove|rm|shred|mkfs|dd|wipe|wipefs|format|nuke|kill|pkill|sudo|reboot|shutdown|poweroff|uninstall|purge|force\s+push|reset\s+--?hard|transfer\s+money|send\s+payment|submit\s+order)\b",
+    re.I,
+)
+
+SYSTEM_PROMPT = """You are Condenser's background-seat GUI action model.
+Given a user goal, previous step history, target window metadata, AT-SPI accessibility elements, and a window screenshot, output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action.
+
+Coordinate system:
+- NORMALIZED [0, 1000] where (0,0) is top-left and (1000,1000) is bottom-right.
+- ALWAYS prefer action="click_token" with an exact AT-SPI element_token (e.g. "s0000001a:12") when one clearly matches.
+- If the requested action is destructive, irreversible, deletes data, or sends external messages/payments, emit action="ask" instead of acting.
+
+Valid JSON actions:
+{"action":"click_token","element_token":"s0000001a:12","reason":"short reason"}
+{"action":"click","x":500,"y":300,"reason":"short reason"}
+{"action":"double_click","x":500,"y":300,"reason":"short reason"}
+{"action":"right_click","x":500,"y":300,"reason":"short reason"}
+{"action":"type","text":"hello world","enter":true,"reason":"short reason"}
+{"action":"hotkey","keys":["Control","r"],"reason":"short reason"}
+{"action":"scroll","x":500,"y":500,"dx":0,"dy":-3,"reason":"short reason"}
+{"action":"done","reason":"what was accomplished"}
+{"action":"ask","question":"why human confirmation is needed"}
+"""
+
+_HTTP = requests.Session()
+
+def log(msg: str) -> None:
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+def toast(title: str, body: str, ms: int = 3400) -> None:
+    try:
+        subprocess.run(["notify-send", "-a", "Condenser", "-t", str(ms), title, body[:180]], timeout=1.5)
+    except Exception:
+        pass
+
+def push_condenser_widget(ops: list[dict[str, Any]]) -> None:
+    p = CACHE_DIR / f"cua_card_{int(time.time() * 1000)}.jsonl"
+    with open(p, "w", encoding="utf-8") as f:
+        for o in ops:
+            f.write(json.dumps(o, ensure_ascii=False) + "\n")
+    try:
+        subprocess.run([CONDENSER_CTL, "render", str(p)], timeout=2.5)
+    except Exception:
+        pass
+
+def load_grants() -> dict[str, Any]:
+    if not GRANTS_PATH.exists():
+        return {}
+    try:
+        return json.loads(GRANTS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+def save_grants(g: dict[str, Any]) -> None:
+    tmp = GRANTS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(g, indent=2), encoding="utf-8")
+    os.replace(tmp, GRANTS_PATH)
+
+def check_app_grant(app_key: str) -> tuple[bool, str]:
+    g = load_grants()
+    entry = g.get(app_key.lower())
+    if not isinstance(entry, dict):
+        return False, "none"
+    scope = entry.get("scope", "")
+    if scope == "always":
+        return True, "always"
+    if scope == "session":
+        if time.time() < float(entry.get("expires_at", 0)):
+            return True, "session"
+        return False, "expired"
+    if scope == "once":
+        if int(entry.get("uses_left", 0)) > 0:
+            entry["uses_left"] = int(entry["uses_left"]) - 1
+            save_grants(g)
+            return True, "once"
+    return False, "none"
+
+def set_app_grant(app_key: str, scope: str) -> None:
+    g = load_grants()
+    k = app_key.lower()
+    if scope == "always":
+        g[k] = {"scope": "always", "granted_at": time.time()}
+    elif scope == "session":
+        g[k] = {"scope": "session", "granted_at": time.time(), "expires_at": time.time() + SESSION_TTL_SECS}
+    elif scope == "once":
+        g[k] = {"scope": "once", "granted_at": time.time(), "uses_left": 1}
+    elif scope == "deny":
+        g.pop(k, None)
+    save_grants(g)
+
+def is_killed(started_at: float) -> bool:
+    if not KILL_PATH.exists():
+        return False
+    try:
+        raw = KILL_PATH.read_text(encoding="utf-8").strip()
+        ts = float(raw or "0")
+        # Support both fractional high-res timestamps and integer-second fallbacks safely
+        if "." not in raw and ts > 0:
+            return (ts + 1.0) > started_at
+        return ts >= started_at
+    except Exception:
+        return KILL_PATH.stat().st_mtime >= started_at
+
+def load_openrouter_key() -> str:
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return os.environ["OPENROUTER_API_KEY"]
+    for p in ("~/.pi/agent/auth.json", "~/.local/share/opencode/auth.json"):
+        fp = Path(os.path.expanduser(p))
+        if fp.is_file():
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            entry = data.get("openrouter", {})
+            key = entry.get("key") or entry.get("apiKey") or ""
+            if key:
+                return key
+    return ""
+
+def hypr_instance() -> str | None:
+    try:
+        out = subprocess.check_output(["hyprctl", "instances", "-j"], text=True, timeout=3)
+        insts = json.loads(out)
+        return insts[0]["instance"] if insts else None
+    except Exception:
+        return None
+
+def hypr_json(subcmd: str) -> Any:
+    inst = hypr_instance()
+    cmd = ["hyprctl"] + (["-i", inst] if inst else []) + ["-j", subcmd]
+    return json.loads(subprocess.check_output(cmd, text=True, timeout=4))
+
+def cua_call(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    cmd = ["cua-driver", "call", tool, json.dumps(args), "--socket", CUA_SOCK]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    raw = (p.stdout or "").strip()
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"_exit": p.returncode, "_stdout": raw, "_stderr": (p.stderr or "").strip()}
+
+def resolve_target_window(goal: str, explicit_window: str | None) -> dict[str, Any] | None:
+    res = cua_call("list_windows", {})
+    wins = res.get("windows") or []
+    if not wins:
+        return None
+    if explicit_window:
+        q = explicit_window.lower()
+        for w in wins:
+            hay = f"{w.get('app_name','')} {w.get('title','')} {w.get('pid','')}".lower()
+            if q in hay:
+                return w
+        # FAIL CLOSED: never silently fall back to an unrelated window when an explicit target was requested!
+        return None
+    gl = goal.lower()
+    for w in wins:
+        app = (w.get("app_name") or "").lower()
+        if app and len(app) >= 3 and app in gl:
+            return w
+    try:
+        active = hypr_json("activewindow")
+        apid = int(active.get("pid") or 0)
+        for w in wins:
+            if int(w.get("pid") or -1) == apid:
+                return w
+    except Exception:
+        pass
+    return None
+
+def encode_jpeg_b64(png: bytes, max_dim: int = 768, quality: int = 78) -> str:
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    if max(im.size) > max_dim:
+        im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+def call_cua_vlm(model: str, goal: str, meta: str, tree: str, png: bytes | None, history: list[str]) -> dict[str, Any]:
+    key = load_openrouter_key()
+    if not key:
+        raise RuntimeError("No OpenRouter key in ~/.pi/agent/auth.json")
+    hist_txt = ("\nPrevious steps:\n" + "\n".join(history[-5:]) + "\n") if history else ""
+    user_text = f"Goal: {goal}\nWindow: {meta}{hist_txt}"
+    if tree:
+        user_text += f"\nAT-SPI elements:\n{tree[:5500]}\n"
+    user_text += "\nReturn ONLY the JSON action object."
+    jpg_b64 = encode_jpeg_b64(png) if png else None
+    content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    if jpg_b64:
+        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpg_b64}"}})
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 180,
+        "response_format": {"type": "json_object"},
+        "reasoning": {"effort": "none"},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": content if jpg_b64 else user_text},
+        ],
+    }
+    t0 = time.perf_counter()
+    r = _HTTP.post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=30,
+    )
+    r.raise_for_status()
+    data = r.json()
+    raw = data["choices"][0]["message"]["content"].strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw, flags=re.S).strip()
+    act = json.loads(raw)
+    usage = data.get("usage", {})
+    return {
+        "action": act,
+        "latency_ms": (time.perf_counter() - t0) * 1000,
+        "in_tokens": usage.get("prompt_tokens", 0),
+        "out_tokens": usage.get("completion_tokens", 0),
+    }
+
+def action_is_dangerous(act: dict[str, Any]) -> bool:
+    blob = " ".join(str(act.get(k, "")) for k in ("action", "text", "reason", "element_token"))
+    if DANGEROUS_GOAL_RE.search(blob):
+        return True
+    if act.get("action") == "hotkey":
+        ks = {str(k).lower() for k in (act.get("keys") or [])}
+        if ("alt" in ks and "f4" in ks) or ("control" in ks and "q" in ks):
+            return True
+    return False
+
+def execute_cua_action(act: dict[str, Any], win: dict[str, Any], cap: dict[str, Any], session: str, started_at: float) -> dict[str, Any]:
+    kind = act.get("action")
+    pid = int(win["pid"])
+    base: dict[str, Any] = {"pid": pid, "session": session, "delivery_mode": "background"}
+    if cap.get("window_id") is not None:
+        base["window_id"] = cap["window_id"]
+    if kind == "click_token":
+        return cua_call("click", {**base, "element_token": act["element_token"]})
+    if kind in ("click", "double_click", "right_click"):
+        x_px = round(float(act["x"]) * cap["width"] / 1000.0)
+        y_px = round(float(act["y"]) * cap["height"] / 1000.0)
+        tool = "double_click" if kind == "double_click" else "click"
+        extra = {"button": "right"} if kind == "right_click" else {}
+        return cua_call(tool, {**base, "x": x_px, "y": y_px, **extra})
+    if kind == "type":
+        r = cua_call("type_text", {**base, "text": act["text"]})
+        if act.get("enter") and not is_killed(started_at):
+            cua_call("press_key", {**base, "key": "Return"})
+        return r
+    if kind == "hotkey":
+        return cua_call("hotkey", {**base, "keys": act["keys"]})
+    if kind == "scroll":
+        x_px = round(float(act.get("x", 500)) * cap["width"] / 1000.0)
+        y_px = round(float(act.get("y", 500)) * cap["height"] / 1000.0)
+        return cua_call("scroll", {**base, "x": x_px, "y": y_px, "dx": act.get("dx", 0), "dy": act.get("dy", -3)})
+    return {"blocked_unsupported_action": kind}
+
+def prompt_app_grant_card(app_name: str, win_title: str, win_pid: int, goal: str, max_steps: int, explicit_win: str | None) -> None:
+    job_id = uuid.uuid4().hex[:10]
+    job_file = JOBS_DIR / f"{job_id}.json"
+    job_file.write_text(json.dumps({
+        "job_id": job_id, "app": app_name, "pid": win_pid, "window": explicit_win or app_name,
+        "goal": goal, "max_steps": max_steps, "created_at": time.time(),
+    }), encoding="utf-8")
+
+    sq = lambda s: s.replace("'", "'\\''")
+    cmd_once = f"'{sq(SELF_PATH)}' --grant '{sq(app_name)}' once --resume '{sq(job_id)}'"
+    cmd_sess = f"'{sq(SELF_PATH)}' --grant '{sq(app_name)}' session --resume '{sq(job_id)}'"
+    cmd_alw  = f"'{sq(SELF_PATH)}' --grant '{sq(app_name)}' always --resume '{sq(job_id)}'"
+
+    ops = [
+        {
+            "op": "header",
+            "title": f"Allow background control of {app_name}?",
+            "subtitle": "",
+            "badge": "Confirm",
+            "tone": "warn",
+        },
+        {"op": "kv", "key": "Target", "val": f"{app_name} — {win_title[:56]}"},
+        {"op": "kv", "key": "Task", "val": goal[:96]},
+        {"op": "kv", "key": "Data sent", "val": "Window screenshot & accessibility tree sent to OpenRouter; actions logged locally"},
+        {
+            "op": "control",
+            "label": "Allow once",
+            "value": "Single task",
+            "pct": "0", "active": "1", "muted": "0", "tone": "accent",
+            "select": cmd_once,
+        },
+        {
+            "op": "control",
+            "label": "Allow for 6 hours",
+            "value": app_name,
+            "pct": "0", "active": "0", "muted": "0", "tone": "ok",
+            "select": cmd_sess,
+        },
+        {
+            "op": "control",
+            "label": f"Always allow {app_name}",
+            "value": "Saved locally",
+            "pct": "0", "active": "0", "muted": "0", "tone": "warn",
+            "select": cmd_alw,
+        },
+        {"op": "done", "toast": ""},
+    ]
+    push_condenser_widget(ops)
+    log(f"GRANT_REQUIRED app={app_name} pid={win_pid} job={job_id} goal={goal!r}")
+
+def run_cua_job(goal: str, explicit_win: str | None, max_steps: int, model: str, dry_run: bool, expected_pid: int | None = None) -> None:
+    started_at = time.time()
+    if DANGEROUS_GOAL_RE.search(goal):
+        toast("Condenser", f"Blocked destructive request: {goal}")
+        push_condenser_widget([
+            {"op": "header", "title": "Blocked destructive request", "subtitle": "", "badge": "Blocked", "tone": "danger"},
+            {"op": "text", "body": goal},
+            {"op": "done", "toast": ""},
+        ])
+        return
+
+    win = resolve_target_window(goal, explicit_win)
+    if not win:
+        msg = f"Target window not found: {explicit_win or goal}"
+        log(f"FAIL_CLOSED {msg}")
+        toast("Condenser", msg)
+        return
+    if expected_pid is not None and int(win.get("pid") or -1) != expected_pid:
+        msg = f"Target window changed (expected PID {expected_pid}); aborted safely"
+        log(f"FAIL_CLOSED {msg}")
+        toast("Condenser", msg)
+        return
+
+    app_name = str(win.get("app_name") or win.get("class") or "unknown")
+    win_title = str(win.get("title") or "")
+    win_pid = int(win.get("pid") or 0)
+
+    allowed, scope = check_app_grant(app_name)
+    if not allowed and not dry_run:
+        prompt_app_grant_card(app_name, win_title, win_pid, goal, max_steps, explicit_win)
+        return
+
+    toast(f"Condenser ({app_name})", goal, 2200)
+    log(f"START app={app_name} pid={win_pid} scope={scope} goal={goal!r} max_steps={max_steps}")
+    session = f"condenser-cua-{os.getpid()}"
+    history: list[str] = []
+    status_title = f"Stopped before finishing ({app_name})"
+    final_msg = f"Reached {max_steps}-step limit without completion"
+
+    try:
+        for step in range(1, max_steps + 1):
+            if is_killed(started_at):
+                toast("Condenser", f"Stopped at step {step}")
+                return
+
+            t0 = time.perf_counter()
+            st = cua_call("get_window_state", {
+                "pid": win_pid,
+                "window_id": win.get("window_id"),
+                "session": session,
+                "max_elements": 160,
+                "max_image_dimension": 1024,
+            })
+            b64 = st.get("screenshot_png_b64") or st.get("screenshot_base64") or st.get("image_base64")
+            png = base64.b64decode(b64) if b64 else None
+            w = int(st.get("screenshot_width") or (Image.open(io.BytesIO(png)).size[0] if png else 1280))
+            h = int(st.get("screenshot_height") or (Image.open(io.BytesIO(png)).size[1] if png else 720))
+            cap = {
+                "source": "cua-driver", "tree": st.get("tree_markdown") or "",
+                "png": png, "width": w, "height": h,
+                "window_id": st.get("window_id", win.get("window_id")),
+                "capture_ms": (time.perf_counter() - t0) * 1000,
+            }
+            meta = f"app={app_name} title={win_title!r} size={w}x{h} seat=background"
+            res = call_cua_vlm(model, goal, meta, cap["tree"], cap["png"], history)
+            act = res["action"]
+            log(f"STEP {step} cap={cap['capture_ms']:.0f}ms vlm={res['latency_ms']:.0f}ms act={json.dumps(act)}")
+
+            if not dry_run:
+                with open(TRAJ_PATH, "a", encoding="utf-8") as tf:
+                    tf.write(json.dumps({
+                        "ts": time.time(), "source": "condenser-cua", "app": app_name, "title": win_title,
+                        "goal": goal, "backend": "openrouter", "model": model,
+                        "capture_source": cap["source"], "capture_ms": round(cap["capture_ms"], 1),
+                        "latency_ms": round(res["latency_ms"], 1),
+                        "in_tokens": res["in_tokens"], "out_tokens": res["out_tokens"],
+                        "action": act,
+                    }) + "\n")
+
+            if is_killed(started_at):
+                toast("Condenser", "Stopped before execution")
+                return
+
+            akind = act.get("action")
+            if akind == "done":
+                status_title = f"Done ({app_name})"
+                final_msg = act.get("reason") or f"Completed on {app_name}"
+                break
+            if akind == "ask" or action_is_dangerous(act):
+                q = act.get("question") or f"Refused potentially destructive action: {json.dumps(act)}"
+                push_condenser_widget([
+                    {"op": "header", "title": f"More information needed ({app_name})", "subtitle": "", "badge": "Confirm", "tone": "warn"},
+                    {"op": "text", "body": q},
+                    {"op": "done", "toast": ""},
+                ])
+                return
+
+            if dry_run:
+                status_title = f"Preview only ({app_name})"
+                final_msg = f"Step {step}: {act.get('action')} — {act.get('reason', '')}"
+                break
+
+            ex = execute_cua_action(act, win, cap, session, started_at)
+            history.append(f"step {step}: {json.dumps(act)} -> {json.dumps(ex)[:140]}")
+            log(f"EXEC {step}: {json.dumps(ex)[:220]}")
+            time.sleep(0.28)
+    except Exception as e:
+        log(f"ERROR {e}")
+        toast("Condenser", f"Error: {e}")
+        return
+    finally:
+        cua_call("end_session", {"session": session})
+
+    toast(status_title, final_msg)
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="condenser-cua-bg")
+    ap.add_argument("goal", nargs="?", default="")
+    ap.add_argument("handoff_unused", nargs="?", default="")
+    ap.add_argument("--window", default=None)
+    ap.add_argument("--max-steps", type=int, default=4)
+    ap.add_argument("--model", default=os.environ.get("CONDENSER_CUA_MODEL", "google/gemini-2.5-flash-lite"))
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--grant", nargs=2, metavar=("APP", "SCOPE"))
+    ap.add_argument("--resume", default=None, help="Resume pending job_id after grant")
+    ap.add_argument("--kill", action="store_true")
+    args = ap.parse_args()
+
+    if args.kill:
+        KILL_PATH.write_text(f"{time.time():.6f}", encoding="utf-8")
+        toast("Condenser", "Stop requested for background control")
+        return
+
+    if args.grant:
+        app_k, scope = args.grant
+        set_app_grant(app_k, scope)
+        log(f"GRANTED app={app_k} scope={scope}")
+        if args.resume:
+            jf = JOBS_DIR / f"{args.resume}.json"
+            if jf.exists():
+                job = json.loads(jf.read_text(encoding="utf-8"))
+                jf.unlink(missing_ok=True)
+                run_cua_job(job["goal"], job.get("window"), int(job.get("max_steps", 4)), args.model, False, expected_pid=job.get("pid"))
+        return
+
+    if not args.goal.strip():
+        sys.exit(0)
+
+    run_cua_job(args.goal.strip(), args.window, args.max_steps, args.model, args.dry_run)
+
+if __name__ == "__main__":
+    main()

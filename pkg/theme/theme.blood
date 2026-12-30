@@ -1,0 +1,352 @@
+namespace condenser.theme
+
+// ---------------------------------------------------------------------------
+// Condenser Optical-Instrument Theme Engine
+//
+// User TOML overrides built-ins by ID. Fallback CSS comes from both directories.
+// Reads CSS themes dynamically from `~/.config/condenser/themes/*/theme.css`
+// and `~/.bb/theme/*/theme.css`, plus built-in Obsidian Optical, Console 1073,
+// Carbon, and Warm Paper palettes.
+// Uses whisper-quiet hairline seams (7% ink) and borderless translucent row
+// fills (8% ink) — zero loud boxes, zero neon slop.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Palette {
+    pub canvas: ui.Color
+    pub surface: ui.Color
+    pub raised: ui.Color
+    pub recessed: ui.Color
+    pub hover: ui.Color
+    pub sel_fill: ui.Color
+    pub hairline: ui.Color
+    pub top_rim: ui.Color
+    pub outer_rim: ui.Color
+    pub slot_bg: ui.Color
+    pub keycap_bg: ui.Color
+    pub keycap_rim: ui.Color
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub primary: ui.Color
+    pub primary_soft: ui.Color
+    pub primary_ink: ui.Color
+    pub amber: ui.Color
+    pub amber_soft: ui.Color
+    pub emerald: ui.Color
+    pub emerald_soft: ui.Color
+    pub blue: ui.Color
+    pub blue_soft: ui.Color
+    pub red: ui.Color
+    pub red_soft: ui.Color
+    pub code_bg: ui.Color
+    pub code_ink: ui.Color
+    pub is_light: bool
+    pub radius: f32 = 14.0
+    pub row_height: f32 = 36.0
+    pub font_size: f32 = 13.0
+}
+
+pub struct ThemeEntry {
+    pub id: str
+    pub name: str
+    pub palette: Palette
+}
+
+fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let start: u64 = if s.starts_with("#") { 1u64 } else { 0u64 }
+    if s.len() - start < 6u64 { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let .Some(d) = hex_nibble(s.byte(start + i)) else { return .None }
+        acc = (acc * 16u32) + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let ar = ((a >> 16u32) & 255u32).to_f32()
+    let ag = ((a >> 8u32) & 255u32).to_f32()
+    let ab = (a & 255u32).to_f32()
+    let br = ((b >> 16u32) & 255u32).to_f32()
+    let bg = ((b >> 8u32) & 255u32).to_f32()
+    let bb = (b & 255u32).to_f32()
+    let rr = (ar + (br - ar) * t).to_u32() & 255u32
+    let rg = (ag + (bg - ag) * t).to_u32() & 255u32
+    let rb = (ab + (bb - ab) * t).to_u32() & 255u32
+    (rr << 16u32) | (rg << 8u32) | rb
+}
+
+fn luma_rgb(c: u32) -> f32 {
+    let r = ((c >> 16u32) & 255u32).to_f32()
+    let g = ((c >> 8u32) & 255u32).to_f32()
+    let b = (c & 255u32).to_f32()
+    (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+}
+
+fn css_var_in_block(block: str, var_name: str) -> Option<u32> {
+    let lines = block.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with(var_name) {
+            if try { ln.find(":")? } is .Ok(col) {
+                let rhs = ln[(col + 1u64)..ln.len()].trim()
+                if try { rhs.find(";")? } is .Ok(semi) {
+                    rhs = rhs[0u64..semi].trim()
+                }
+                if parse_hex_rgb(rhs) is .Some(rgb) {
+                    return .Some(rgb)
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn derive_palette(
+    canvas_rgb: u32,
+    sidebar_rgb: u32,
+    ink_rgb: u32,
+    primary_rgb: u32,
+    primary_fg_rgb: u32,
+    warn_rgb: u32,
+    ok_rgb: u32,
+    danger_rgb: u32,
+) -> Palette {
+    let is_light = luma_rgb(canvas_rgb) > 0.55
+    let blue_rgb = if is_light { 0x2a66a8u32 } else { 0x6ba6e8u32 }
+    let raised_rgb = if is_light { mix_rgb(canvas_rgb, 0xffffffu32, 0.35) } else { mix_rgb(canvas_rgb, ink_rgb, 0.045) }
+    let recessed_rgb = if is_light { mix_rgb(canvas_rgb, ink_rgb, 0.045) } else { mix_rgb(canvas_rgb, 0x000000u32, 0.25) }
+    let hover_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.045 } else { 0.05 })
+    let sel_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.085 } else { 0.085 })
+    let hairline_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.11 } else { 0.075 })
+    let top_rim_col = if is_light { ui.Color.from_rgb(0xffffffu32, 0.72) } else { ui.Color.from_rgb(0xffffffu32, 0.13) }
+    let outer_rim_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.18 } else { 0.14 })
+    let slot_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.07 } else { 0.07 })
+    let keycap_rgb = if is_light { mix_rgb(canvas_rgb, 0xffffffu32, 0.45) } else { mix_rgb(canvas_rgb, ink_rgb, 0.07) }
+    let keycap_rim_rgb = mix_rgb(canvas_rgb, ink_rgb, if is_light { 0.16 } else { 0.13 })
+    let muted_rgb = mix_rgb(ink_rgb, canvas_rgb, 0.42)
+    let subtle_rgb = mix_rgb(ink_rgb, canvas_rgb, 0.58)
+    let code_bg_rgb = if is_light { mix_rgb(canvas_rgb, ink_rgb, 0.05) } else { mix_rgb(canvas_rgb, 0x000000u32, 0.28) }
+
+    Palette {
+        canvas: ui.Color.from_rgb(canvas_rgb, 0.93),
+        surface: ui.Color.from_rgb(sidebar_rgb, 0.96),
+        raised: ui.Color.from_rgb(raised_rgb, 1.0),
+        recessed: ui.Color.from_rgb(recessed_rgb, 1.0),
+        hover: ui.Color.from_rgb(hover_rgb, 1.0),
+        sel_fill: ui.Color.from_rgb(sel_rgb, 1.0),
+        hairline: ui.Color.from_rgb(hairline_rgb, 1.0),
+        top_rim: top_rim_col,
+        outer_rim: ui.Color.from_rgb(outer_rim_rgb, 1.0),
+        slot_bg: ui.Color.from_rgb(slot_rgb, 1.0),
+        keycap_bg: ui.Color.from_rgb(keycap_rgb, 1.0),
+        keycap_rim: ui.Color.from_rgb(keycap_rim_rgb, 1.0),
+        ink: ui.Color.from_rgb(ink_rgb, 1.0),
+        muted: ui.Color.from_rgb(muted_rgb, 1.0),
+        subtle: ui.Color.from_rgb(subtle_rgb, 1.0),
+        primary: ui.Color.from_rgb(primary_rgb, 1.0),
+        primary_soft: ui.Color.from_rgb(mix_rgb(canvas_rgb, primary_rgb, 0.17), 1.0),
+        primary_ink: ui.Color.from_rgb(primary_fg_rgb, 1.0),
+        amber: ui.Color.from_rgb(warn_rgb, 1.0),
+        amber_soft: ui.Color.from_rgb(mix_rgb(canvas_rgb, warn_rgb, 0.17), 1.0),
+        emerald: ui.Color.from_rgb(ok_rgb, 1.0),
+        emerald_soft: ui.Color.from_rgb(mix_rgb(canvas_rgb, ok_rgb, 0.17), 1.0),
+        blue: ui.Color.from_rgb(blue_rgb, 1.0),
+        blue_soft: ui.Color.from_rgb(mix_rgb(canvas_rgb, blue_rgb, 0.17), 1.0),
+        red: ui.Color.from_rgb(danger_rgb, 1.0),
+        red_soft: ui.Color.from_rgb(mix_rgb(canvas_rgb, danger_rgb, 0.17), 1.0),
+        code_bg: ui.Color.from_rgb(code_bg_rgb, 1.0),
+        code_ink: ui.Color.from_rgb(ink_rgb, 1.0),
+        is_light,
+    }
+}
+
+/// Default: deep satin obsidian glass with restrained optical-bench tungsten accent.
+pub fn obsidian_optical() -> Palette {
+    derive_palette(0x101216u32, 0x13161bu32, 0xedf0f5u32, 0x7cb8ffu32, 0x0b0e13u32, 0xe8ae52u32, 0x5cc484u32, 0xe0626eu32)
+}
+
+pub fn console_1073() -> Palette {
+    derive_palette(0x141c24u32, 0x18222cu32, 0xece7dcu32, 0xf0a63au32, 0x111318u32, 0xf0a63au32, 0x58b874u32, 0xe05d68u32)
+}
+
+pub fn bb_carbon() -> Palette {
+    derive_palette(0x121214u32, 0x161618u32, 0xe4e4e9u32, 0xe4e4e9u32, 0x121214u32, 0xe5a93cu32, 0x4cb978u32, 0xe05d60u32)
+}
+
+pub fn warm_paper() -> Palette {
+    derive_palette(0xdfd9ceu32, 0xe5e0d6u32, 0x1b1d20u32, 0xc8432cu32, 0xffffffu32, 0xb06e10u32, 0x236140u32, 0xc93326u32)
+}
+
+pub fn parse_bb_theme_css(css: str, prefer_dark: bool) -> Option<Palette> {
+    let block = css.clone()
+    if prefer_dark {
+        if try { css.find(".dark")? } is .Ok(pos) {
+            block = css[pos..css.len()].clone()
+        }
+    }
+    let .Some(canvas) = css_var_in_block(block, "--canvas") else { return .None }
+    let .Some(ink) = css_var_in_block(block, "--ink") else { return .None }
+    let sidebar = css_var_in_block(block, "--sidebar") ?? canvas
+    let primary = css_var_in_block(block, "--primary") ?? 0x7cb8ffu32
+    let primary_fg = css_var_in_block(block, "--primary-foreground") ?? 0x111318u32
+    let warn = css_var_in_block(block, "--warning") ?? primary
+    let ok = css_var_in_block(block, "--success") ?? 0x58b874u32
+    let danger = css_var_in_block(block, "--destructive") ?? 0xe05d68u32
+    .Some(derive_palette(canvas, sidebar, ink, primary, primary_fg, warn, ok, danger))
+}
+
+fn theme_rgb(values: Map<str, str>, key: str) -> Option<u32> {
+    let raw = values.get(key) ?? ""
+    let size = if raw.starts_with("#") { 7u64 } else { 6u64 }
+    if raw.len() != size { return .None }
+    parse_hex_rgb(raw)
+}
+
+/// Flat theme TOML uses single-line quoted strings and numeric layout tokens.
+/// Only treat # as a comment outside the quoted value.
+pub fn parse_theme_toml(toml_txt: str) -> Option<ThemeEntry> {
+    let values: Map<str, str> = Map.new()
+    let lines = toml_txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1u64
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { return .None }
+        let key = line[0u64..eq].trim()
+        if key.is_empty() || values.contains(key) { return .None }
+        let rhs = line[(eq + 1u64)..line.len()].trim()
+        if rhs.is_empty() { return .None }
+        if key == "opacity" || key == "radius" || key == "row_height" || key == "font_size" {
+            let end = rhs.find("#") ?? rhs.len()
+            let _ = values.insert(key.clone(), rhs[0u64..end].trim().clone())
+        } else {
+            let quote = rhs.byte(0u64)
+            if quote != 34u8 && quote != 39u8 { return .None }
+            let end = 1u64
+            while end < rhs.len() && rhs.byte(end) != quote { end += 1u64 }
+            if end == rhs.len() { return .None }
+            let tail = rhs[(end + 1u64)..rhs.len()].trim()
+            if !tail.is_empty() && !tail.starts_with("#") { return .None }
+            let _ = values.insert(key.clone(), rhs[1u64..end].clone())
+        }
+    }
+    let id = values.get("id") ?? ""
+    let name = values.get("name") ?? ""
+    if id.trim().is_empty() || name.trim().is_empty() { return .None }
+    let .Some(canvas) = theme_rgb(values, "canvas") else { return .None }
+    let .Some(surface) = theme_rgb(values, "surface") else { return .None }
+    let .Some(ink) = theme_rgb(values, "ink") else { return .None }
+    let .Some(primary) = theme_rgb(values, "primary") else { return .None }
+    let .Some(primary_ink) = theme_rgb(values, "primary_ink") else { return .None }
+    let .Some(warn) = theme_rgb(values, "warn") else { return .None }
+    let .Some(ok) = theme_rgb(values, "ok") else { return .None }
+    let .Some(danger) = theme_rgb(values, "danger") else { return .None }
+    let palette = derive_palette(canvas, surface, ink, primary, primary_ink, warn, ok, danger)
+    let opacity = theme_number(values, "opacity", 0.96)
+    if !(opacity >= 0.5 && opacity <= 1.0) { return .None }
+    palette.canvas = ui.Color.from_rgb(canvas, opacity)
+    palette.radius = theme_number(values, "radius", palette.radius)
+    palette.row_height = theme_number(values, "row_height", palette.row_height)
+    palette.font_size = theme_number(values, "font_size", palette.font_size)
+    if palette.radius < 0.0 || palette.row_height <= 0.0 || palette.font_size <= 0.0 { return .None }
+    .Some(ThemeEntry { id: id.clone(), name: name.clone(), palette })
+}
+
+fn theme_number(values: Map<str, str>, key: str, fallback: f32) -> f32 {
+    if !values.contains(key) { return fallback }
+    let raw = values.get(key) ?? ""
+    let n = std.num.parse_f64_bytes(std.bytes.of_str(raw).view_of()) ?? -1.0f64
+    if !(n >= 0.0 && n <= 3.4028234e38f64) { return -1.0 }
+    n.to_f32()
+}
+
+fn load_toml_themes(dir: str, mut out: Vec<ThemeEntry>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let file = entries[i].name
+        i += 1u64
+        if file.starts_with(".") || !file.ends_with(".toml") { continue }
+        let txt = std.sys.Fs.read_text("$dir/$file") catch { _ => "" }
+        if parse_theme_toml(txt) is .Some(entry) {
+            if !seen.contains(entry.id) {
+                let _ = seen.insert(entry.id.clone())
+                out.push(move entry)
+            }
+        }
+    }
+}
+
+fn pretty_theme_name(dir_name: str) -> str {
+    dir_name.replace("-", " ")
+}
+
+fn load_themes_from_dir(dir: str, mut out: Vec<ThemeEntry>, mut seen: Set<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let cname = entries[i].name
+        if !cname.starts_with(".") && !seen.contains(cname) {
+            let css_path = "$dir/$cname/theme.css"
+            if std.sys.Fs.exists(css_path) ?? false {
+                let css_opt: Option<str> = try { std.sys.Fs.read_text(css_path)? }
+                if css_opt is .Some(css) {
+                    let prefer_dark = !cname.contains("cream") && !cname.contains("light") && !cname.contains("paper") && !cname.contains("daylight")
+                    if parse_bb_theme_css(css, prefer_dark) is .Some(pal) {
+                        let _ = seen.insert(cname.clone())
+                        out.push(ThemeEntry {
+                            id: cname.clone(),
+                            name: pretty_theme_name(cname),
+                            palette: pal,
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn load_catalog(home: str) -> Vec<ThemeEntry> needs { std.sys.Fs } {
+    let out: Vec<ThemeEntry> = []
+    let seen: Set<str> = Set.new()
+    if !home.is_empty() {
+        load_toml_themes("$home/.config/condenser/themes", mut out, mut seen)
+    }
+    let presets: Vec<ThemeEntry> = [
+        ThemeEntry { id: "obsidian", name: "Obsidian Optical", palette: obsidian_optical() },
+        ThemeEntry { id: "console-1073", name: "Console 1073", palette: console_1073() },
+        ThemeEntry { id: "carbon", name: "Carbon", palette: bb_carbon() },
+        ThemeEntry { id: "warm-paper", name: "Warm Paper", palette: warm_paper() },
+    ]
+    let i: u64 = 0u64
+    while i < presets.len() {
+        let preset = presets[i]
+        if !seen.contains(preset.id) {
+            let _ = seen.insert(preset.id.clone())
+            out.push(ThemeEntry { id: preset.id.clone(), name: preset.name.clone(), palette: preset.palette })
+        }
+        i += 1u64
+    }
+    if home.is_empty() { return out }
+    load_themes_from_dir("$home/.config/condenser/themes", mut out, mut seen)
+    load_themes_from_dir("$home/.bb/theme", mut out, mut seen)
+    out
+}

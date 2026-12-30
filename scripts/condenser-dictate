@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Configurable mic capture and transcription helper for Condenser (Ctrl+M).
+# Usage: condenser-dictate start|stop <state_dir>
+set -euo pipefail
+
+ACTION="${1:-}"
+STATE_DIR="${2:-$HOME/.cache/condenser/voice}"
+export PATH="$HOME/.local/bin:$PATH"
+mkdir -p "$STATE_DIR"
+
+find_bb() {
+  if command -v bb >/dev/null 2>&1; then
+    command -v bb
+    return 0
+  fi
+  local found
+  found="$(ls -dt "$HOME"/.local/opt/bb-custom/*/squashfs-root/resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bb 2>/dev/null | head -n 1 || true)"
+  if [ -n "$found" ] && [ -x "$found" ]; then
+    echo "$found"
+    return 0
+  fi
+  return 1
+}
+
+PID_FILE="$STATE_DIR/rec.pid"
+WAV_FILE="$STATE_DIR/rec.wav"
+TXT_FILE="$STATE_DIR/transcript.txt"
+DONE_FILE="$STATE_DIR/done"
+ERR_FILE="$STATE_DIR/error.txt"
+
+VOCAB_FILE="$HOME/.cache/condenser/voice-vocab.txt"
+VOCAB_TXT=""
+if [ -s "$VOCAB_FILE" ]; then
+  VOCAB_TXT="$(cat "$VOCAB_FILE")"
+fi
+
+voice_cmd() {
+  python3 - "$0" "$1" "$WAV_FILE" "$VOCAB_TXT" <<'PYTHON'
+from pathlib import Path
+import re, shlex, sys, tomllib
+
+script, key, wav, vocab = sys.argv[1:]
+cfg = Path.home() / ".config/condenser"
+command = "pw-record --rate 16000 --channels 1 --format s16 {wav}" if key == "record_cmd" else ""
+for path in (cfg / "config.toml", cfg / "actions.toml",
+             Path(script).resolve().parents[1] / "actions/default.toml"):
+    if path.is_file():
+        voice = tomllib.loads(path.read_text()).get("voice", {})
+        if key in voice:
+            command = voice[key]
+            break
+values = dict(file=wav, wav=wav, mime="audio/wav", vocab=vocab)
+print(re.sub(r"{(file|wav|mime|vocab)}", lambda m: shlex.quote(values[m[1]]), command))
+PYTHON
+}
+
+if [ "$ACTION" = "start" ]; then
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    [ -n "$OLD_PID" ] && kill "$OLD_PID" 2>/dev/null || true
+    rm -f "$PID_FILE"
+  fi
+  rm -f "$WAV_FILE" "$TXT_FILE" "$DONE_FILE" "$ERR_FILE"
+  RECORD="$(voice_cmd record_cmd)"
+  nohup env --default-signal=INT bash -c "exec $RECORD" >/dev/null 2>"$ERR_FILE" &
+  echo "$!" > "$PID_FILE"
+  exit 0
+fi
+
+if [ "$ACTION" = "stop" ]; then
+  if [ -f "$PID_FILE" ]; then
+    REC_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$REC_PID" ]; then
+      kill -INT "$REC_PID" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 "$REC_PID" 2>/dev/null || break
+        sleep 0.05
+      done
+      kill -9 "$REC_PID" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+  fi
+
+  if [ ! -s "$WAV_FILE" ]; then
+    printf "No audio captured\n" > "$ERR_FILE"
+    touch "$DONE_FILE"
+    exit 0
+  fi
+
+  trap 'touch "$DONE_FILE"' EXIT
+  transcribe() {
+    local custom
+    custom="$(voice_cmd transcribe_cmd)" || return 1
+    local prompt=() initial=()
+    if [ -n "$VOCAB_TXT" ]; then
+      prompt=(--prompt "$VOCAB_TXT")
+      initial=(--initial_prompt "$VOCAB_TXT")
+    fi
+    if [[ -n "$custom" && "$custom" != auto ]]; then
+      bash -c "$custom"
+    elif command -v whisper-cli >/dev/null; then
+      whisper-cli -nt -np -f "$WAV_FILE" "${prompt[@]}"
+    elif command -v whisper >/dev/null; then
+      whisper "$WAV_FILE" --output_dir "$STATE_DIR" --output_format txt "${initial[@]}" >/dev/null || return 1
+      cat "$STATE_DIR/rec.txt"
+    elif BB_BIN="$(find_bb)"; then
+      local send_file="$WAV_FILE" mime="audio/wav"
+      if command -v ffmpeg >/dev/null 2>&1; then
+        local webm_file="$STATE_DIR/rec.webm"
+        if ffmpeg -y -loglevel error -i "$WAV_FILE" -c:a libopus -b:a 32k "$webm_file" 2>/dev/null && [ -s "$webm_file" ]; then
+          send_file="$webm_file"
+          mime="audio/webm"
+        fi
+      fi
+      "$BB_BIN" voice transcribe "$send_file" --type "$mime" "${prompt[@]}"
+    else
+      echo "Install whisper-cli, whisper or bb, or configure [voice] transcribe_cmd" >&2
+      return 1
+    fi
+  }
+
+  if ! RAW_OUT="$(transcribe 2>"$ERR_FILE")"; then
+    [ -s "$ERR_FILE" ] || echo "Transcription failed" > "$ERR_FILE"
+    exit 1
+  fi
+  rm -f "$ERR_FILE"
+  CLEAN="$(printf "%s" "$RAW_OUT" | tr '\r\n' '  ' | sed 's/  */ /g; s/^ //; s/ $//')"
+  printf "%s" "$CLEAN" > "$TXT_FILE.tmp"
+  mv "$TXT_FILE.tmp" "$TXT_FILE"
+  exit 0
+fi
+
+echo "Usage: condenser-dictate start|stop <state_dir>" >&2
+exit 1

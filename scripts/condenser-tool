@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""
+condenser-tool — Native toolkit for Condenser and its configured agent runner.
+
+Provides fast read-only machine discovery (plocate + shallow fd + window managers + PipeWire)
+and desktop actuators.
+
+Usage:
+  condenser-tool search <query> [--kind video|image|audio|doc|code|any] [--limit 16]
+  condenser-tool context
+  condenser-tool windows
+  condenser-tool play <path>
+  condenser-tool open <path>
+  condenser-tool reveal <path>
+  condenser-tool focus <address_or_class>
+  condenser-tool copy <text>
+  condenser-tool toast <title> <body>
+"""
+import argparse, json, os, re, shutil, shlex, subprocess, sys, time, tomllib
+from pathlib import Path
+
+HOME = os.path.expanduser("~")
+
+def _load_search_prefs():
+    extra_roots = []
+    excludes = [
+        "node_modules", "/target/", "__pycache__", "/.git/", "/.jj/", "/vendor/",
+        "/.cache/", "/.cargo/", "/.rustup/", "/.local/share/Trash/", "/private/",
+    ]
+    for cfg in (Path(HOME) / ".config" / "condenser" / "config.toml", Path(HOME) / ".config" / "condenser" / "actions.toml"):
+        if not cfg.is_file():
+            continue
+        try:
+            d = tomllib.loads(cfg.read_text(encoding="utf-8"))
+            sec = d.get("search") or {}
+            for r in (sec.get("extra_roots") or []):
+                rp = os.path.expanduser(str(r).strip())
+                if rp and os.path.isdir(rp) and rp not in extra_roots:
+                    extra_roots.append(rp)
+            for ex in (sec.get("exclude") or []):
+                s = str(ex).strip().lower()
+                if s and s not in excludes:
+                    excludes.append(s)
+        except Exception:
+            pass
+    return extra_roots, tuple(excludes)
+
+EXTRA_SEARCH_ROOTS, SKIP_SUBSTRS = _load_search_prefs()
+
+EXT_BY_KIND = {
+    "video": {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"},
+    "image": {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif"},
+    "audio": {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a"},
+    "doc":   {".md", ".txt", ".pdf", ".org", ".rst", ".docx", ".html"},
+    "code":  {".rs", ".blood", ".py", ".ts", ".tsx", ".js", ".mjs", ".c", ".cpp", ".h", ".go", ".lua", ".sh"},
+}
+
+STOPWORDS = {
+    "find", "search", "look", "for", "me", "a", "an", "the", "of", "in", "on", "at",
+    "to", "with", "from", "by", "my", "our", "some", "any", "show", "get", "open",
+    "play", "watch", "please", "can", "you", "where", "is", "are", "that", "this",
+    "one", "ones", "something", "about", "into",
+    "video", "videos", "clip", "clips", "file", "files", "image", "images", "photo",
+    "audio", "recording", "recordings", "log", "development", "testing", "recent",
+    "latest", "newest", "last", "today", "yesterday",
+}
+
+SYNONYMS = {
+    "devlog": ["devlog", "explainer", "demo", "trailer", "teaser", "tour", "film", "reel", "cut", "review"],
+    "development": ["devlog", "explainer", "demo", "engine", "film", "reel", "review", "tour"],
+    "screen": ["screenrecording", "screenshot", "screencast", "recording"],
+    "recording": ["screenrecording", "recording", "capture"],
+    "browser": ["vivaldi", "chromium", "firefox"],
+    "audio": ["sound", "music", "ost", "mix", "stem", "foley"],
+}
+
+def skip_path(p: str) -> bool:
+    lo = p.lower()
+    return any(s in lo for s in SKIP_SUBSTRS)
+
+def fmt_size(sz: int) -> str:
+    if sz >= 1024 ** 3:
+        return f"{sz / (1024 ** 3):.1f} GB"
+    if sz >= 1024 ** 2:
+        return f"{sz / (1024 ** 2):.1f} MB"
+    if sz >= 1024:
+        return f"{sz // 1024} KB"
+    return f"{sz} B"
+
+def fmt_age(mtime: float, now: float) -> str:
+    age_s = max(0, int(now - mtime))
+    if age_s < 3600:
+        return f"{max(1, age_s // 60)}m ago"
+    if age_s < 48 * 3600:
+        return f"{age_s // 3600}h ago"
+    return f"{age_s // 86400}d ago"
+
+def infer_kind(query: str, explicit_kind: str) -> str:
+    if explicit_kind and explicit_kind != "any":
+        return explicit_kind
+    ql = query.lower()
+    if any(w in ql for w in ("video", "mp4", "mkv", "webm", "clip", "film", "reel", "devlog", "recording", "trailer", "watch")):
+        return "video"
+    if any(w in ql for w in ("screenshot", "image", "picture", "photo", "png", "jpg", "jpeg")):
+        return "image"
+    if any(w in ql for w in ("wav", "flac", "mp3", "song", "track", "stem", "sound")):
+        return "audio"
+    if any(w in ql for w in ("markdown", "doc", "pdf", "readme", "notes")):
+        return "doc"
+    return "any"
+
+def extract_terms(query: str):
+    raw_words = re.findall(r"[a-z0-9]+", query.lower())
+    core = []
+    seen = set()
+    for w in raw_words:
+        if len(w) < 2 or w in STOPWORDS:
+            continue
+        stem = w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w
+        if stem not in seen:
+            seen.add(stem)
+            core.append(stem)
+    expanded = set(core)
+    for w in raw_words:
+        for syn in SYNONYMS.get(w, []):
+            expanded.add(syn)
+    return raw_words, core, expanded
+
+def run_plocate_queries(core, expanded, kind, deadline):
+    if not shutil.which("plocate"):
+        return []
+    paths = []
+    seen = set()
+    ext_hint = ".mp4" if kind == "video" else (".png" if kind == "image" else (".wav" if kind == "audio" else ""))
+    queries = []
+    if len(core) >= 2:
+        queries.append(core[:2] + ([ext_hint] if ext_hint else []))
+        queries.append([core[0], core[-1]] + ([ext_hint] if ext_hint else []))
+    for c in core[:3]:
+        queries.append([c] + ([ext_hint] if ext_hint else []))
+    for s in list(expanded)[:4]:
+        if s not in core and len(s) >= 4:
+            queries.append([s] + ([ext_hint] if ext_hint else []))
+    if not queries and ext_hint:
+        queries.append([ext_hint])
+
+    for q_args in queries:
+        if time.time() > deadline:
+            break
+        try:
+            r = subprocess.run(
+                ["plocate", "-i", "-l", "60"] + q_args,
+                capture_output=True, text=True, timeout=0.6
+            )
+            for ln in r.stdout.splitlines():
+                p = ln.strip()
+                if not p or p in seen or skip_path(p):
+                    continue
+                if not (p.startswith(HOME) or p.startswith("/mnt/")):
+                    continue
+                seen.add(p)
+                paths.append(p)
+        except Exception:
+            pass
+    return paths
+
+def run_fast_fd(core, expanded, kind, deadline):
+    if not shutil.which("fd"):
+        return []
+    ssd_roots = [
+        (os.path.join(HOME, "Downloads"), 2),
+        (os.path.join(HOME, "Videos"), 3),
+        (os.path.join(HOME, "Pictures"), 3),
+        (os.path.join(HOME, "Documents"), 3),
+        (os.path.join(HOME, "Desktop"), 2),
+        (os.path.join(HOME, "dev"), 3),
+        (os.path.join(HOME, "Projects"), 3),
+    ] + [(r, 3) for r in EXTRA_SEARCH_ROOTS]
+    pat_terms = [re.escape(t) for t in list(expanded)[:12] if len(t) >= 3]
+    regex = "(" + "|".join(pat_terms) + ")" if pat_terms else "."
+    ext_args = []
+    if kind in EXT_BY_KIND:
+        for e in sorted(EXT_BY_KIND[kind]):
+            ext_args.extend(["-e", e.lstrip(".")])
+
+    paths = []
+    seen = set()
+    for root, depth in ssd_roots:
+        if time.time() > deadline or not os.path.isdir(root):
+            continue
+        rem = max(0.15, min(0.35, deadline - time.time()))
+        try:
+            cmd = ["fd", "--type", "f", "--max-depth", str(depth), "-i", "--max-results", "40"] + ext_args + [regex, root]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=rem)
+            for ln in r.stdout.splitlines():
+                p = ln.strip()
+                if p and p not in seen and not skip_path(p):
+                    seen.add(p)
+                    paths.append(p)
+        except Exception:
+            pass
+
+    return paths
+
+VALID_KINDS = ("any", "video", "image", "audio", "doc", "code")
+
+def cmd_search(args):
+    t0 = time.time()
+    now = t0
+    if args.kind not in VALID_KINDS:
+        print(json.dumps({"error": f"invalid kind: {args.kind}", "valid_kinds": list(VALID_KINDS)}))
+        sys.exit(2)
+    raw_words, core, expanded = extract_terms(args.query)
+    if not core:
+        print(json.dumps({
+            "query": args.query, "inferred_kind": args.kind, "core_terms": [],
+            "elapsed_ms": int((time.time() - t0) * 1000), "files": [], "threads": [],
+        }, ensure_ascii=False))
+        return
+
+    kind = infer_kind(args.query, args.kind)
+    deadline = t0 + 2.2
+    cands = []
+    seen = set()
+    for p in run_plocate_queries(core, expanded, kind, deadline) + run_fast_fd(core, expanded, kind, deadline):
+        if p not in seen:
+            seen.add(p)
+            cands.append(p)
+
+    allowed_exts = EXT_BY_KIND.get(kind)
+    want_recent = any(w in raw_words for w in ("recent", "latest", "newest", "today", "yesterday", "last"))
+
+    EXT_TOKENS = {"mp4", "mkv", "webm", "mov", "avi", "m4v", "png", "jpg", "jpeg", "webp", "wav", "flac", "mp3", "ogg", "m4a", "pdf", "md", "txt", "json", "toml", "rs", "py", "ts", "js", "blood"}
+    name_core = [c for c in core if c not in EXT_TOKENS] or core
+
+    seen_basenames = {}
+    for p in cands:
+        ext = os.path.splitext(p)[1].lower()
+        if allowed_exts and ext not in allowed_exts:
+            continue
+        try:
+            st = os.stat(p)
+            if not os.path.isfile(p) or st.st_size < 1024:
+                continue
+        except Exception:
+            continue
+
+        bn = os.path.basename(p)
+        bn_lo = bn.lower()
+        p_lo = p.lower()
+
+        score = 0.0
+        matched_core = 0
+        for c in name_core:
+            if c in bn_lo:
+                score += 45.0
+                matched_core += 1
+            elif c in p_lo:
+                score += 24.0
+                matched_core += 1
+        for e in expanded:
+            if e in name_core or e in EXT_TOKENS:
+                continue
+            if e in bn_lo:
+                score += 22.0
+            elif e in p_lo:
+                score += 11.0
+
+        # Strict eligibility: require at least one real core-term match (never fabricate hits for missing files!)
+        if matched_core < 1 or score < 24.0:
+            continue
+
+        # Multi-concept bonus
+        if matched_core >= 2:
+            score += 35.0 * (matched_core - 1)
+
+        if "/Downloads/" in p or "/Videos/" in p:
+            score += 18.0
+
+        # Recency bonus
+        age_days = max(0.0, (now - st.st_mtime) / 86400.0)
+        rec = 2.0 ** (-age_days / (7.0 if want_recent else 21.0))
+        score += rec * (48.0 if want_recent else 20.0)
+
+        # Deduplicate identical basenames (keep highest score / newest)
+        prev = seen_basenames.get(bn_lo)
+        if prev is not None and prev[0] >= score:
+            continue
+        item = {
+            "score": round(score, 1),
+            "path": p,
+            "name": bn,
+            "dir": os.path.dirname(p).replace(HOME, "~"),
+            "ext": ext.lstrip("."),
+            "size": fmt_size(st.st_size),
+            "size_bytes": st.st_size,
+            "age": fmt_age(st.st_mtime, now),
+            "mtime": int(st.st_mtime),
+        }
+        seen_basenames[bn_lo] = (score, item)
+
+    scored = [v[1] for v in seen_basenames.values()]
+    scored.sort(key=lambda x: (-x["score"], -x["mtime"]))
+
+    res = {
+        "query": args.query,
+        "inferred_kind": kind,
+        "core_terms": core,
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "files": scored[:args.limit],
+        "threads": [],
+    }
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+def wm_config():
+    cfg = Path(HOME) / ".config/condenser"
+    wm = {}
+    for path in (Path(__file__).resolve().parents[1] / "actions/default.toml",
+                 cfg / "actions.toml", cfg / "config.toml"):
+        if path.is_file():
+            wm.update(tomllib.loads(path.read_text()).get("wm", {}))
+    if wm.get("adapter", "auto") == "auto":
+        for key, adapter in (("HYPRLAND_INSTANCE_SIGNATURE", "hyprland-lua"),
+                             ("SWAYSOCK", "sway"), ("NIRI_SOCKET", "niri")):
+            if os.getenv(key):
+                wm["adapter"] = adapter
+                break
+        else:
+            wm["adapter"] = "custom"
+    return wm
+
+
+def sway_views(node, workspace=""):
+    if node.get("type") == "workspace":
+        workspace = node.get("name", "")
+    if node.get("app_id") or node.get("window") or node.get("pid"):
+        yield dict(address=node["id"], title=node.get("name"), workspace=workspace,
+                   app_id=node.get("app_id") or (node.get("window_properties") or {}).get("class"),
+                   is_focused=node.get("focused"))
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from sway_views(child, workspace)
+
+
+def windows(wm):
+    adapter = wm["adapter"]
+    if wm.get("list_cmd"):
+        cmd = ["sh", "-c", wm["list_cmd"]]
+    elif adapter in ("hyprland", "hyprland-lua"):
+        cmd = ["hyprctl", "clients", "-j"]
+    elif adapter == "sway":
+        cmd = ["swaymsg", "-t", "get_tree"]
+    elif adapter == "niri":
+        cmd = ["niri", "msg", "-j", "windows"]
+    else:
+        raise ValueError("Set [wm] adapter or provide list_cmd and focus_cmd")
+    data = json.loads(subprocess.check_output(cmd, text=True, timeout=1.5))
+    if isinstance(data, dict) and adapter == "sway":
+        data = sway_views(data)
+    result = []
+    for c in data:
+        if c.get("hidden") or not c.get("mapped", True):
+            continue
+        ws = c.get("workspace", c.get("workspace_id", ""))
+        if isinstance(ws, dict):
+            ws = ws.get("name", ws.get("id", ""))
+        result.append({
+            "address": str(c.get("address", c.get("id", ""))),
+            "class": c.get("class") or c.get("app_id") or c.get("initialClass") or "",
+            "initialClass": c.get("initialClass") or "",
+            "title": c.get("title") or "", "workspace": str(ws),
+            "focusHistoryID": c.get("focusHistoryID", 0 if c.get("is_focused") else 99),
+        })
+    return sorted(result, key=lambda w: w["focusHistoryID"])
+
+
+def cmd_windows(_args):
+    try:
+        print(json.dumps(windows(wm_config())[:20], ensure_ascii=False, indent=2))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+
+
+def cmd_context(_args):
+    ctx = {"active_window": {}, "open_windows": []}
+    try:
+        wins = windows(wm_config())
+        if wins and wins[0]["focusHistoryID"] == 0:
+            ctx["active_window"] = {k: wins[0][k] for k in ("class", "title", "workspace")}
+        ctx["open_windows"] = [f"{w['class']} ({w['workspace']}): {w['title'][:60]}" for w in wins[:15]]
+    except Exception:
+        pass
+    try:
+        clip = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=0.5).stdout
+        ctx["clipboard_preview"] = clip[:240]
+    except Exception:
+        ctx["clipboard_preview"] = ""
+    print(json.dumps(ctx, ensure_ascii=False, indent=2))
+
+def spawn_detached(argv):
+    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+def cmd_play(args):
+    spawn_detached(["mpv", "--force-window=yes", args.path])
+    print(json.dumps({"ok": True, "played": args.path}))
+
+def cmd_open(args):
+    spawn_detached(["xdg-open", args.path])
+    print(json.dumps({"ok": True, "opened": args.path}))
+
+def cmd_reveal(args):
+    d = args.path if os.path.isdir(args.path) else os.path.dirname(args.path)
+    spawn_detached(["xdg-open", d])
+    print(json.dumps({"ok": True, "revealed": d}))
+
+def dispatch_focus(wm, address, target):
+    adapter = wm["adapter"]
+    if wm.get("focus_cmd"):
+        values = {"address": address, "id": address, "target": target}
+        script = re.sub(r"{(address|id|target)}", lambda m: shlex.quote(values[m[1]]), wm["focus_cmd"])
+        cmd = ["sh", "-c", script]
+    elif adapter == "sway" and address.isdecimal():
+        cmd = ["swaymsg", f"[con_id={address}]", "focus"]
+    elif adapter == "niri" and address.isdecimal():
+        cmd = ["niri", "msg", "action", "focus-window", "--id", address]
+    elif adapter in ("hyprland", "hyprland-lua") and re.fullmatch("0x[0-9a-fA-F]+", address):
+        base = ["hyprctl", "dispatch"]
+        if adapter == "hyprland-lua":
+            lua = f'hl.dsp.focus({{ window = "address:{address}" }})'
+            r = subprocess.run(base + [lua], capture_output=True, text=True, timeout=1.5)
+            if not r.returncode and (r.stdout or r.stderr).strip().lower() in ("", "ok"):
+                return r.stdout.strip()
+        cmd = base + ["focuswindow", "address:" + address]
+    else:
+        raise ValueError("Invalid window ID or missing [wm] focus_cmd")
+    out = subprocess.check_output(cmd, text=True, timeout=1.5).strip()
+    if cmd[0] == "hyprctl" and out.lower() not in ("", "ok"):
+        raise ValueError(out)
+    return out
+
+
+def cmd_focus(args):
+    try:
+        wm = wm_config()
+        target = args.target.strip()
+        key = target.lower().removeprefix("address:")
+        if not key:
+            raise ValueError("Missing window target")
+        if wm["adapter"] == "custom" and not wm.get("list_cmd"):
+            window = {"address": target}
+        else:
+            wins = windows(wm)
+            window = next((w for field in ("address", "class", "initialClass")
+                           for w in wins if w[field].lower() == key), None)
+            if not window:
+                window = next((w for w in wins if key in w["class"].lower()
+                               or key in w["title"].lower()), None)
+            if not window:
+                raise ValueError(f"No matching window for {target}")
+        out = dispatch_focus(wm, window["address"], target)
+        print(json.dumps(dict(window, ok=True, out=out)))
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}))
+        sys.exit(1)
+
+
+def cmd_copy(args):
+    subprocess.run(["wl-copy"], input=args.text, text=True, timeout=1.5)
+    print(json.dumps({"ok": True, "chars": len(args.text)}))
+
+def cmd_toast(args):
+    subprocess.run(["notify-send", "-a", "Condenser", "-t", "3200", args.title, args.body], timeout=1.5)
+    print(json.dumps({"ok": True}))
+
+def main():
+    ap = argparse.ArgumentParser(prog="condenser-tool")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_s = sub.add_parser("search")
+    p_s.add_argument("query")
+    p_s.add_argument("--kind", default="any")
+    p_s.add_argument("--limit", type=int, default=12)
+    p_s.set_defaults(fn=cmd_search)
+
+    sub.add_parser("context").set_defaults(fn=cmd_context)
+    sub.add_parser("windows").set_defaults(fn=cmd_windows)
+
+    p_p = sub.add_parser("play"); p_p.add_argument("path"); p_p.set_defaults(fn=cmd_play)
+    p_o = sub.add_parser("open"); p_o.add_argument("path"); p_o.set_defaults(fn=cmd_open)
+    p_r = sub.add_parser("reveal"); p_r.add_argument("path"); p_r.set_defaults(fn=cmd_reveal)
+    p_f = sub.add_parser("focus"); p_f.add_argument("target"); p_f.set_defaults(fn=cmd_focus)
+    p_c = sub.add_parser("copy"); p_c.add_argument("text"); p_c.set_defaults(fn=cmd_copy)
+    p_t = sub.add_parser("toast"); p_t.add_argument("title"); p_t.add_argument("body"); p_t.set_defaults(fn=cmd_toast)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,116 @@
+# Personal Condenser Configuration & Custom Actions
+# Location: ~/.config/condenser/actions.toml (or drop-ins in ~/.config/condenser/actions.d/*.toml)
+# After saving, run `condenserctl refresh` or "Reload Actions & Index" to apply live.
+
+[agent]
+# Choose an installed agent CLI or leave detection on auto.
+provider = "auto"
+model = ""
+# cmd = "my-agent --prompt {{prompt}}"
+
+[search]
+# Extra folders to index and path substrings to exclude from launcher search.
+extra_roots = []
+exclude = []
+
+[aliases]
+# Personal spoken/typed aliases (e.g. STT corrections or shorthands):
+# "my app" = "myapp"
+
+# Example custom parameterized widget action:
+# [[action]]
+# id = "check-http"
+# title = "Check HTTP Endpoint"
+# subtitle = "Fetch HTTP status into Condenser"
+# keywords = ["http", "curl", "health", "ping"]
+# triggers = ["check endpoint"]
+# mode = "widget"       # silent | terminal | widget | copy | open | agent
+# blast = "read"        # read | reversible | external | irreversible
+# cmd = """python3 -c '
+# import json, urllib.request, sys
+# url = sys.argv[1]
+# r = urllib.request.urlopen(url, timeout=5)
+# print(json.dumps({"op": "header", "title": url, "subtitle": f"HTTP {r.status}", "badge": "", "tone": "ok"}))
+# print(json.dumps({"op": "done", "toast": ""}))
+# ' {{url}}"""
+#
+#   [[action.arg]]
+#   id = "url"
+#   label = "url"
+#   default = "http://127.0.0.1:4400"
+#   choices = ["http://127.0.0.1:4400"]
+
+[desktop]
+# Leave unset for terminal detection.
+# terminal = "foot"
+# terminal_exec = "{terminal} -e {cmd}"
+launcher_prefix = ""
+file_manager = "xdg-open"
+media_player = "mpv --force-window=yes"
+
+[wm]
+adapter = "auto" # hyprland-lua | hyprland | sway | niri | custom
+# Custom list returns a JSON array with address, class, title and workspace.
+# list_cmd = "my-wm windows --json"
+# focus_cmd = "my-wm focus {address}"
+
+[clipboard]
+adapter = "auto" # cliphist | wl-paste | elephant | custom
+
+[voice]
+record_cmd = "pw-record --rate 16000 --channels 1 --format s16 {wav}"
+# Use unquoted placeholders {file}, {wav}, {mime}, {vocab}. Print plain text.
+transcribe_cmd = ""
+
+# Example runner for trusted shell commands.
+[runners.shell]
+cmd = "sh -c {{cmd}}"
+mode = "silent"
+blast = "irreversible"
+
+[[grammar]]
+id = "focus-window"
+verbs = ["focus", "switch to", "go to"]
+target_kind = "window"
+runner = "wm-focus"
+blast = "reversible"
+auto_threshold = 0.85
+
+[[grammar]]
+id = "open-target"
+verbs = ["open", "launch"]
+target_kind = "any"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "watch-video"
+verbs = ["watch", "play video"]
+target_kind = "video"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "play-app"
+verbs = ["play"]
+target_kind = "app"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "transcribe-clipboard"
+pattern = "transcribe clipboard"
+runner = "agent"
+blast = "external"
+
+[[grammar]]
+id = "save-note"
+pattern = "save note {text}"
+runner = "agent"
+blast = "external"
+
+[[grammar]]
+id = "teach-alias"
+pattern = "alias {spoken} to {target}"
+runner = "memory-learn"
+blast = "reversible"

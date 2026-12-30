@@ -1,0 +1,1047 @@
+namespace condenser.index
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood Search, Phonetic & Semantic Indexing Engine
+//
+// 100% native compiled Blood — zero Python/shell subprocesses per keystroke.
+// Designed to be completely Zoolander-proof / fat-finger-proof:
+//   1. Separator-blind normalization ("screen recording" == "screen-recording" == "screenrecording")
+//   2. Phonetic consonant skeleton ("Scranrakordan" -> "skrnrkrtn" matches "screenrecording" -> "skrnrkrtng"!)
+//   3. Bounded Damerau-Levenshtein (handles transpositions, typos, missing/extra letters)
+//   4. Multi-token independent word matching + word-boundary subsequence bonuses
+//   5. Semantic intent expansion ("browser" -> vivaldi, "daw" -> bitwig, "recording" -> screenrecording/mp4)
+//   6. Recency (mtime) tie-breaking so today's newest recording/screenshot always ranks #1
+//   7. Instant pure-Blood arithmetic calculator ("=1920/16*9", "240 * 1.15")
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum FacetKind {
+    Any
+    Video
+    Image
+    Audio
+    Doc
+    Folder
+    App
+    Window
+    Thread
+}
+
+pub struct ParsedQuery {
+    pub raw_norm: str = ""
+    pub content_norm: str = ""
+    pub content_squish: str = ""
+    pub content_skel: str = ""
+    pub content_tokens: Vec<str> = []
+    pub content_skels: Vec<str> = []
+    pub want_recent: bool = false
+    pub max_age_secs: i64 = 0
+    pub facet: FacetKind = .Any
+    pub modifier_only: bool = false
+}
+
+pub struct IndexedEntry {
+    pub title_norm: str
+    pub title_squish: str
+    pub title_skel: str
+    pub blob_norm: str
+    pub blob_squish: str
+    pub blob_skel: str
+    pub path_lower: str
+}
+
+pub struct SearchIndex {
+    pub entries: Vec<IndexedEntry> = []
+    pub corpus: condenser.semantic.CorpusVectors = condenser.semantic.CorpusVectors {}
+}
+
+fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Lowercase ASCII with separators (`-`, `_`, `.`, `/`, `:`, `,`) collapsed to single spaces.
+pub fn normalize_words(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = lower_byte(s.byte(i))
+        if is_alnum_ascii(ch) {
+            b.push_byte(ch)
+            prev_space = false
+        } else if !prev_space {
+            b.push_byte(32u8)
+            prev_space = true
+        }
+        i += 1u64
+    }
+    let out = b.to_str() ?? ""
+    out.trim().clone()
+}
+
+/// Lowercase alphanumeric-only squish ("Screen-Recording 2026" -> "screenrecording2026").
+pub fn squish_alnum(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = lower_byte(s.byte(i))
+        if is_alnum_ascii(ch) {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn is_vowel(b: u8) -> bool {
+    b == 97u8 || b == 101u8 || b == 105u8 || b == 111u8 || b == 117u8 || b == 121u8 // a e i o u y
+}
+
+fn phonetic_fold(b: u8) -> u8 {
+    if b == 99u8 || b == 113u8 { return 107u8 } // c, q -> k
+    if b == 122u8 { return 115u8 }              // z -> s
+    if b == 100u8 { return 116u8 }              // d -> t
+    if b == 106u8 { return 103u8 }              // j -> g
+    b
+}
+
+/// Consonant phonetic skeleton with deduplication and phonetic folding.
+/// Example:
+///   "screenrecording" -> "skrnrkrtng"
+///   "Scranrakordan"   -> "skrnrkrtn"   (exact prefix match!)
+///   "downlaods"       -> "tnlts"       (exact match with "downloads"!)
+pub fn phonetic_skeleton(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let last: u8 = 0u8
+    let first = true
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = lower_byte(s.byte(i))
+        if is_alnum_ascii(ch) {
+            // Map "ph" -> "f"
+            if ch == 112u8 && (i + 1u64) < s.len() && lower_byte(s.byte(i + 1u64)) == 104u8 {
+                if last != 102u8 {
+                    b.push_byte(102u8)
+                    last = 102u8
+                }
+                first = false
+                i += 2u64
+                continue
+            }
+            if first {
+                let mapped = if is_vowel(ch) { ch } else { phonetic_fold(ch) }
+                b.push_byte(mapped)
+                last = mapped
+                first = false
+            } else if !is_vowel(ch) {
+                let mapped = phonetic_fold(ch)
+                if mapped != last {
+                    b.push_byte(mapped)
+                    last = mapped
+                }
+            }
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn expand_index_compounds(s: str) -> str {
+    let out = s.clone()
+    if out.contains("screenrecording") { out = "$out screen recording" }
+    if out.contains("screenrecord") { out = "$out screen record" }
+    if out.contains("screenshot") { out = "$out screen shot" }
+    if out.contains("screencapture") { out = "$out screen capture" }
+    move out
+}
+
+fn stem_plural(tok: str) -> str {
+    if tok.len() <= 3u64 { return tok.clone() }
+    if tok.ends_with("ies") && tok.len() >= 5u64 {
+        return "${tok[0u64..(tok.len() - 3u64)]}y"
+    }
+    if tok.ends_with("ings") && tok.len() >= 6u64 {
+        return tok[0u64..(tok.len() - 1u64)].clone() // recordings -> recording
+    }
+    if tok.ends_with("s") && !tok.ends_with("ss") && !tok.ends_with("us") && !tok.ends_with("is") {
+        return tok[0u64..(tok.len() - 1u64)].clone()
+    }
+    tok.clone()
+}
+
+fn lower_ascii_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        b.push_byte(lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Builds the precomputed in-memory index (lexical + phonetic + optional blink-8M semantic vectors).
+pub fn build_with_semantic(items: [condenser.contract.Item], model: condenser.semantic.BlinkModel) -> SearchIndex {
+    let entries: Vec<IndexedEntry> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let it = items[i]
+        let t_norm = expand_index_compounds(normalize_words(it.title))
+        let blob_raw = if it.search_text.is_empty() {
+            "${it.title} ${it.subtitle}"
+        } else {
+            "${it.title} ${it.subtitle} ${it.search_text}"
+        }
+        let b_norm = expand_index_compounds(normalize_words(blob_raw))
+        entries.push(IndexedEntry {
+            title_norm: move t_norm,
+            title_squish: squish_alnum(it.title),
+            title_skel: phonetic_skeleton(it.title),
+            blob_norm: move b_norm,
+            blob_squish: squish_alnum(blob_raw),
+            blob_skel: phonetic_skeleton(blob_raw),
+            path_lower: lower_ascii_str(if it.path.is_empty() { it.title } else { it.path }),
+        })
+        i += 1u64
+    }
+    let corpus = condenser.semantic.build_corpus(model, items)
+    SearchIndex { entries: move entries, corpus: move corpus }
+}
+
+pub fn build(items: [condenser.contract.Item]) -> SearchIndex {
+    let empty_m = condenser.semantic.BlinkModel {}
+    build_with_semantic(items, empty_m)
+}
+
+/// Fast incremental index update when only the prefix of open Hyprland windows changed:
+/// re-indexes ONLY `fresh_wins` and reuses all ~1,200 static entries + blink-8M vectors!
+pub fn rebuild_windows_fast(
+    prev: SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    prev_win_n: u64,
+    fresh_wins: [condenser.contract.Item],
+) -> SearchIndex {
+    if prev_win_n > prev.entries.len() {
+        return build_with_semantic(fresh_wins, model)
+    }
+    let entries: Vec<IndexedEntry> = []
+    let wi: u64 = 0u64
+    while wi < fresh_wins.len() {
+        let it = fresh_wins[wi]
+        let t_norm = expand_index_compounds(normalize_words(it.title))
+        let blob_raw = if it.search_text.is_empty() {
+            "${it.title} ${it.subtitle}"
+        } else {
+            "${it.title} ${it.subtitle} ${it.search_text}"
+        }
+        let b_norm = expand_index_compounds(normalize_words(blob_raw))
+        entries.push(IndexedEntry {
+            title_norm: move t_norm,
+            title_squish: squish_alnum(it.title),
+            title_skel: phonetic_skeleton(it.title),
+            blob_norm: move b_norm,
+            blob_squish: squish_alnum(blob_raw),
+            blob_skel: phonetic_skeleton(blob_raw),
+            path_lower: lower_ascii_str(it.path),
+        })
+        wi += 1u64
+    }
+    let ei = prev_win_n
+    while ei < prev.entries.len() {
+        let e = prev.entries[ei]
+        entries.push(IndexedEntry {
+            title_norm: e.title_norm.clone(),
+            title_squish: e.title_squish.clone(),
+            title_skel: e.title_skel.clone(),
+            blob_norm: e.blob_norm.clone(),
+            blob_squish: e.blob_squish.clone(),
+            blob_skel: e.blob_skel.clone(),
+            path_lower: e.path_lower.clone(),
+        })
+        ei += 1u64
+    }
+    let corpus = condenser.semantic.rebuild_windows_prefix(model, prev.corpus, prev_win_n, fresh_wins)
+    SearchIndex { entries: move entries, corpus: move corpus }
+}
+
+/// Bounded Damerau-Levenshtein distance between `a` and `b` (capped at `max_d + 1`).
+fn damerau_bounded(a: str, b: str, max_d: u64) -> u64 {
+    let la = a.len()
+    let lb = b.len()
+    if la == 0u64 { return if lb > max_d { max_d + 1u64 } else { lb } }
+    if lb == 0u64 { return if la > max_d { max_d + 1u64 } else { la } }
+    let diff = if la > lb { la - lb } else { lb - la }
+    if diff > max_d { return max_d + 1u64 }
+
+    // Clamp to reasonable token length to guarantee O(1) microsecond work
+    let na = if la > 28u64 { 28u64 } else { la }
+    let nb = if lb > 28u64 { 28u64 } else { lb }
+    let inf = max_d + 1u64
+
+    let prev2: Vec<u64> = []
+    let prev1: Vec<u64> = []
+    let cur: Vec<u64> = []
+    let j: u64 = 0u64
+    while j <= nb {
+        prev2.push(inf)
+        prev1.push(j)
+        cur.push(inf)
+        j += 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= na {
+        cur[0u64] = i
+        let row_min = i
+        let ai = a.byte(i - 1u64)
+        let j2: u64 = 1u64
+        while j2 <= nb {
+            let bj = b.byte(j2 - 1u64)
+            let cost: u64 = if ai == bj { 0u64 } else { 1u64 }
+            let del = prev1[j2] + 1u64
+            let ins = cur[j2 - 1u64] + 1u64
+            let sub = prev1[j2 - 1u64] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            // Transposition (e.g. "downlaods" <-> "downloads")
+            if i > 1u64 && j2 > 1u64 && ai == b.byte(j2 - 2u64) && a.byte(i - 2u64) == bj {
+                let trans = prev2[j2 - 2u64] + 1u64
+                if trans < best { best = trans }
+            }
+            cur[j2] = best
+            if best < row_min { row_min = best }
+            j2 += 1u64
+        }
+        if row_min > max_d { return inf }
+        // Rotate rows
+        let k: u64 = 0u64
+        while k <= nb {
+            prev2[k] = prev1[k]
+            prev1[k] = cur[k]
+            cur[k] = inf
+            k += 1u64
+        }
+        i += 1u64
+    }
+    prev1[nb]
+}
+
+/// Checks whether `needle` fuzzy-matches a prefix of `hay` within `max_d` edits.
+/// Essential for matching `"scranrakordan"` against `"screenrecording20261229..."`!
+fn prefix_damerau(needle: str, hay: str, max_d: u64) -> u64 {
+    let ln = needle.len()
+    let lh = hay.len()
+    if ln == 0u64 { return 0u64 }
+    if lh == 0u64 { return max_d + 1u64 }
+    let best = max_d + 1u64
+    let lo = if ln > max_d { ln - max_d } else { 1u64 }
+    let hi = ln + max_d
+    let try_len = lo
+    while try_len <= hi {
+        if try_len <= lh {
+            let d = damerau_bounded(needle, hay[0u64..try_len], max_d)
+            if d < best { best = d }
+            if best == 0u64 { return 0u64 }
+        }
+        try_len += 1u64
+    }
+    if lh < lo {
+        let d = damerau_bounded(needle, hay, max_d)
+        if d < best { best = d }
+    }
+    best
+}
+
+fn subseq_score(needle: str, hay: str) -> i64 {
+    if needle.is_empty() || needle.len() > hay.len() { return -1 }
+    let ni: u64 = 0u64
+    let hi: u64 = 0u64
+    let streak: i64 = 0
+    let score: i64 = 0
+    while ni < needle.len() && hi < hay.len() {
+        if needle.byte(ni) == hay.byte(hi) {
+            streak += 1
+            let boundary_bonus: i64 = if hi == 0u64 || hay.byte(hi - 1u64) == 32u8 { 22 } else { 0 }
+            score += 14 + (streak * 7) + boundary_bonus
+            ni += 1u64
+        } else {
+            streak = 0
+        }
+        hi += 1u64
+    }
+    if ni == needle.len() { score } else { -1 }
+}
+
+/// Scores one normalized query token against one normalized candidate string (space-separated words).
+fn score_token_against_words(tok: str, tok_skel: str, cand_norm: str) -> i64 {
+    if tok.is_empty() { return 0 }
+    if cand_norm == tok { return 1100 }
+    if cand_norm.starts_with(tok) { return 880 }
+    if cand_norm.contains(tok) { return 660 }
+
+    let max_d: u64 = if tok.len() >= 9u64 {
+        3u64
+    } else if tok.len() >= 5u64 {
+        2u64
+    } else if tok.len() >= 3u64 {
+        1u64
+    } else {
+        0u64
+    }
+
+    let words = cand_norm.split(" ")
+    let best: i64 = 0
+    let wi: u64 = 0u64
+    while wi < words.len() {
+        let w = words[wi]
+        if !w.is_empty() {
+            if w == tok {
+                return 1020
+            }
+            if w.starts_with(tok) {
+                if 840 > best { best = 840 }
+            } else if w.contains(tok) {
+                if 620 > best { best = 620 }
+            } else if max_d > 0u64 {
+                // Exact/prefix typo tolerance on word
+                let d = prefix_damerau(tok, w, max_d)
+                if d <= max_d {
+                    let s = 540 - (d.to_i64() * 115)
+                    if s > best { best = s }
+                }
+                // Phonetic skeleton match on word (require substantive word skeleton >= 3 chars & >= 60% of token length!)
+                if tok_skel.len() >= 3u64 {
+                    let w_skel = phonetic_skeleton(w)
+                    if w_skel.len() >= 3u64 {
+                        if w_skel == tok_skel {
+                            if 720 > best { best = 720 }
+                        } else if w_skel.starts_with(tok_skel) || (tok_skel.starts_with(w_skel) && w_skel.len() * 5u64 >= tok_skel.len() * 3u64) {
+                            if 610 > best { best = 610 }
+                        } else if w_skel.contains(tok_skel) {
+                            if 520 > best { best = 520 }
+                        } else {
+                            let max_sd: u64 = if tok_skel.len() >= 6u64 { 2u64 } else { 1u64 }
+                            if w_skel.len() + max_sd >= tok_skel.len() {
+                                let sd = prefix_damerau(tok_skel, w_skel, max_sd)
+                                if sd <= max_sd {
+                                    let s = 460 - (sd.to_i64() * 120)
+                                    if s > best { best = s }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wi += 1u64
+    }
+    best
+}
+
+fn is_video_path(lo: str) -> bool {
+    lo.ends_with(".mp4") || lo.ends_with(".mkv") || lo.ends_with(".webm")
+        || lo.ends_with(".mov") || lo.ends_with(".avi") || lo.ends_with(".m4v")
+}
+
+fn is_image_path(lo: str) -> bool {
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg")
+        || lo.ends_with(".webp") || lo.ends_with(".gif") || lo.ends_with(".svg")
+}
+
+fn is_audio_path(lo: str) -> bool {
+    lo.ends_with(".mp3") || lo.ends_with(".wav") || lo.ends_with(".flac")
+        || lo.ends_with(".ogg") || lo.ends_with(".m4a") || lo.ends_with(".opus")
+}
+
+fn is_doc_path(lo: str) -> bool {
+    lo.ends_with(".md") || lo.ends_with(".txt") || lo.ends_with(".pdf")
+        || lo.ends_with(".doc") || lo.ends_with(".docx") || lo.ends_with(".json")
+        || lo.ends_with(".toml") || lo.ends_with(".yaml") || lo.ends_with(".yml")
+        || lo.ends_with(".blood") || lo.ends_with(".rs") || lo.ends_with(".py") || lo.ends_with(".ts")
+}
+
+fn item_matches_facet(facet: FacetKind, it: condenser.contract.Item, path_lo: str) -> bool {
+    match facet {
+        .Any => true
+        .Video => {
+            if it.kind == .AgentMedia { return true }
+            if it.kind == .File && is_video_path(path_lo) { return true }
+            if it.kind == .Window && (path_lo.contains(".mp4") || path_lo.contains(".mkv") || path_lo.contains("screenrecording")) { return true }
+            false
+        }
+        .Image => {
+            if it.kind == .File && is_image_path(path_lo) { return true }
+            if it.kind == .Clipboard && is_image_path(path_lo) { return true }
+            false
+        }
+        .Audio => it.kind == .File && is_audio_path(path_lo)
+        .Doc => it.kind == .File && is_doc_path(path_lo)
+        .Folder => it.kind == .Folder
+        .App => it.kind == .App
+        .Window => it.kind == .Window
+        .Thread => it.kind == .Thread
+    }
+}
+
+/// Structured SOTA query parser: strips temporal modifiers (`recent`, `latest`, `today`, `yesterday`, `week`),
+/// extracts hard type facets (`video`/`recordings`/`screenshot`/`pdf`/`folder`/`window`/`thread`),
+/// strips filler stopwords, and stems plurals BEFORE ranking!
+pub fn parse_query(raw_query: str) -> ParsedQuery {
+    let raw_norm = normalize_words(raw_query)
+    if raw_norm.is_empty() { return ParsedQuery {} }
+
+    let want_recent = false
+    let max_age: i64 = 0
+    let facet = FacetKind.Any
+
+    // Phrase-level temporal & facet detection
+    if raw_norm.contains("this week") || raw_norm.contains("last week") || raw_norm.contains("past week") {
+        want_recent = true
+        max_age = 604_800
+    } else if raw_norm.contains("this month") || raw_norm.contains("last month") {
+        want_recent = true
+        max_age = 2_592_000
+    }
+
+    let raw_toks = raw_norm.split(" ")
+    let toks: Vec<str> = []
+    let skels: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < raw_toks.len() {
+        let t = raw_toks[ti].trim()
+        if t.is_empty() { ti += 1u64; continue }
+
+        // Temporal modifiers -> strip from content tokens!
+        if t == "recent" || t == "recently" || t == "latest" || t == "newest" || t == "fresh" {
+            want_recent = true
+            ti += 1u64
+            continue
+        }
+        if t == "today" {
+            want_recent = true
+            if max_age == 0 || 86_400 < max_age { max_age = 86_400 }
+            ti += 1u64
+            continue
+        }
+        if t == "yesterday" {
+            want_recent = true
+            if max_age == 0 || 172_800 < max_age { max_age = 172_800 }
+            ti += 1u64
+            continue
+        }
+        // Stopwords / filler
+        if t == "the" || t == "a" || t == "an" || t == "my" || t == "of" || t == "in"
+            || t == "on" || t == "from" || t == "for" || t == "me" || t == "show"
+            || t == "find" || t == "all" || t == "this" || t == "last" || t == "past"
+            || t == "week" || t == "month" || t == "file" || t == "files"
+        {
+            ti += 1u64
+            continue
+        }
+
+        let st = stem_plural(t)
+
+        // Facet triggers: set hard facet AND decide whether token is also a useful content term
+        if st == "video" || st == "movie" || st == "clip" || st == "mp4" || st == "mkv" || st == "webm" {
+            if facet == .Any { facet = .Video }
+            // Pure type word ("recent videos") -> facet handles it without needing "video" in filename!
+            if st == "video" || st == "movie" || st == "clip" {
+                ti += 1u64
+                continue
+            }
+        } else if st == "recording" || st == "screenrecording" || st == "screencast" {
+            if facet == .Any { facet = .Video }
+            // Keep "recording" / "screenrecording" as content token so screenrecording-*.mp4 beats unrelated mp4s!
+        } else if st == "screenshot" || st == "screencapture" {
+            if facet == .Any { facet = .Image }
+        } else if st == "image" || st == "photo" || st == "picture" || st == "pic" {
+            if facet == .Any { facet = .Image }
+            ti += 1u64
+            continue
+        } else if st == "pdf" || st == "doc" || st == "document" || st == "note" {
+            if facet == .Any { facet = .Doc }
+            if st == "doc" || st == "document" {
+                ti += 1u64
+                continue
+            }
+        } else if st == "folder" || st == "dir" || st == "directory" {
+            if facet == .Any { facet = .Folder }
+            ti += 1u64
+            continue
+        } else if st == "window" {
+            if facet == .Any { facet = .Window }
+            ti += 1u64
+            continue
+        } else if st == "thread" || st == "agent" {
+            if facet == .Any { facet = .Thread }
+            ti += 1u64
+            continue
+        }
+
+        toks.push(st.clone())
+        skels.push(phonetic_skeleton(st))
+        ti += 1u64
+    }
+
+    let c_norm = ""
+    let ci: u64 = 0u64
+    while ci < toks.len() {
+        if ci > 0u64 { c_norm = "$c_norm ${toks[ci]}" } else { c_norm = toks[ci].clone() }
+        ci += 1u64
+    }
+    let c_squish = squish_alnum(c_norm)
+    let c_skel = phonetic_skeleton(c_norm)
+    let mod_only = toks.is_empty() && (want_recent || facet != .Any)
+
+    ParsedQuery {
+        raw_norm: move raw_norm,
+        content_norm: move c_norm,
+        content_squish: move c_squish,
+        content_skel: move c_skel,
+        content_tokens: move toks,
+        content_skels: move skels,
+        want_recent,
+        max_age_secs: max_age,
+        facet,
+        modifier_only: mod_only,
+    }
+}
+
+/// Scores one indexed entry via SOTA Hybrid Convex Fusion:
+///   Hard Facet & Temporal Gate -> Lexical/Phonetic + Real Blink-8M Cosine + Exponential Recency Decay + Frecency!
+pub fn score_entry_hybrid(
+    pq: ParsedQuery,
+    sem_cos: f32,
+    now_ts: i64,
+    e: IndexedEntry,
+    it: condenser.contract.Item,
+    frecency_bonus: i64,
+) -> i64 {
+    // 1. Hard Facet Gate: a Video query NEVER returns Obsidian / OBS app / non-video files!
+    if !item_matches_facet(pq.facet, it, e.path_lower) {
+        return 0
+    }
+    // 2. Hard Temporal Cutoff when explicit (`today`, `yesterday`, `this week`, `this month`)
+    if pq.max_age_secs > 0 {
+        if it.mtime <= 0 || (now_ts > it.mtime && (now_ts - it.mtime) > pq.max_age_secs) {
+            return 0
+        }
+    }
+
+    // 3. Modifier-only query (e.g. "recent videos", "today screenshots", "recent"):
+    // Rank passing items directly by exponential recency decay + frecency!
+    if pq.modifier_only {
+        if it.mtime <= 0 { return 0 }
+        let age_s = if now_ts > it.mtime { now_ts - it.mtime } else { 0 }
+        let age_days = age_s.to_f32() / 86400.0
+        let rec = std.f32.exp2(-(age_days / 7.0))
+        let base_s = (rec * 4200.0).to_i64() + frecency_bonus + (it.base_rank / 10)
+        return if base_s > 0 { base_s } else { 1 }
+    }
+
+    if pq.content_squish.is_empty() { return 0 }
+
+    let q_norm = pq.content_norm
+    let q_squish = pq.content_squish
+    let q_skel = pq.content_skel
+    let q_tokens = pq.content_tokens.view_of()
+    let q_tok_skels = pq.content_skels.view_of()
+
+    let title_best: i64 = 0
+
+    // A. Direct squished match on title ("screen recording" == "screenrecording" == "screen-recording"!)
+    if e.title_squish == q_squish {
+        title_best = 1600
+    } else if e.title_squish.starts_with(q_squish) {
+        title_best = 1380
+    } else if e.title_squish.contains(q_squish) {
+        title_best = 1120
+    }
+
+    // B. Bounded Damerau-Levenshtein on squished title prefix ("vivalid" -> "vivaldi", "kity" -> "kitty")
+    if title_best < 980 && q_squish.len() >= 3u64 {
+        let max_d: u64 = if q_squish.len() >= 9u64 { 3u64 } else if q_squish.len() >= 6u64 { 2u64 } else { 1u64 }
+        let d = prefix_damerau(q_squish, e.title_squish, max_d)
+        if d <= max_d {
+            let s = 1020 - (d.to_i64() * 140)
+            if s > title_best { title_best = s }
+        }
+    }
+
+    // C. Phonetic skeleton match on squished title ("Scranrakordan" -> "skrnrkrtn" vs "screenrecording"!)
+    if title_best < 940 && q_skel.len() >= 3u64 && !e.title_skel.is_empty() {
+        if e.title_skel == q_skel {
+            if 960 > title_best { title_best = 960 }
+        } else if e.title_skel.starts_with(q_skel) {
+            if 910 > title_best { title_best = 910 }
+        } else if q_skel.len() >= 4u64 && e.title_skel.contains(q_skel) {
+            if 780 > title_best { title_best = 780 }
+        } else {
+            let max_sd: u64 = if q_skel.len() >= 7u64 { 2u64 } else if q_skel.len() >= 5u64 { 1u64 } else { 0u64 }
+            if max_sd > 0u64 {
+                let sd = prefix_damerau(q_skel, e.title_skel, max_sd)
+                if sd <= max_sd {
+                    let s = 840 - (sd.to_i64() * 160)
+                    if s > title_best { title_best = s }
+                }
+            }
+        }
+    }
+
+    // D. Multi-token AND match across compound-expanded title + blob ("screen recording" -> "screenrecording screen recording")
+    let tok_sum: i64 = 0
+    let matched_toks: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < q_tokens.len() {
+        let ts_title = score_token_against_words(q_tokens[ti], q_tok_skels[ti], e.title_norm)
+        let ts_blob = if ts_title >= 800 {
+            ts_title
+        } else {
+            let sb = score_token_against_words(q_tokens[ti], q_tok_skels[ti], e.blob_norm)
+            if sb > ts_title { (sb * 7) / 10 } else { ts_title }
+        }
+        if ts_blob > 0 {
+            tok_sum += ts_blob
+            matched_toks += 1u64
+        }
+        ti += 1u64
+    }
+    let multi_score: i64 = if q_tokens.len() > 0u64 && matched_toks == q_tokens.len() {
+        tok_sum / q_tokens.len().to_i64()
+    } else {
+        0
+    }
+
+    // E. Blob exact phrase / squished match
+    let blob_score: i64 = 0
+    if e.blob_norm.contains(q_norm) {
+        blob_score = 1040
+    } else if e.blob_squish.contains(q_squish) {
+        blob_score = 760
+    } else if q_skel.len() >= 5u64 && e.blob_skel.contains(q_skel) {
+        blob_score = 520
+    }
+
+    // F. Ordered subsequence fallback ONLY for single-token queries ("scrrec" -> "screenrecording")
+    let sub_score: i64 = 0
+    if q_tokens.len() <= 1u64 && title_best == 0 && multi_score == 0 && q_squish.len() >= 3u64 {
+        let ss = subseq_score(q_squish, e.title_squish)
+        if ss > 0 {
+            sub_score = 260 + ss
+        }
+    }
+
+    let lex_best = title_best
+    if multi_score > lex_best { lex_best = multi_score }
+    if blob_score > lex_best { lex_best = blob_score }
+    if sub_score > lex_best { lex_best = sub_score }
+
+    // G. Real Blink-8M Semantic Vector Fusion with STRICT Zero-False-Positive Floor!
+    let has_digits = false
+    let di: u64 = 0u64
+    while di < q_squish.len() {
+        let ch = q_squish.byte(di)
+        if ch >= 48u8 && ch <= 57u8 { has_digits = true; break }
+        di += 1u64
+    }
+    let sem_clamped = if sem_cos > 0.0 { sem_cos } else { 0.0 }
+    let rel_score: i64 = if lex_best > 0 {
+        (lex_best * 4) + (sem_clamped * 1400.0).to_i64()
+    } else if !has_digits && sem_cos >= 0.56 {
+        // Pure semantic recall only on non-ID natural words above strict 0.56 floor!
+        (sem_cos * 3600.0).to_i64()
+    } else {
+        return 0
+    }
+
+    // H. Exponential Recency Decay R = 2^(-age_days / h)
+    let age_days: f32 = if it.mtime > 0 && now_ts > it.mtime {
+        (now_ts - it.mtime).to_f32() / 86400.0
+    } else if it.mtime > 0 {
+        0.0
+    } else {
+        30.0
+    }
+    let rec_mult: f32 = if pq.want_recent {
+        // Strong exponential recency when user asked for "recent" / "latest"!
+        0.12 + (0.88 * std.f32.exp2(-(age_days / 7.0)))
+    } else if it.kind == .File || it.kind == .AgentMedia {
+        // Gentle recency preference on normal file searches
+        0.82 + (0.18 * std.f32.exp2(-(age_days / 21.0)))
+    } else {
+        1.0
+    }
+    let rec_add: i64 = if pq.want_recent && it.mtime > 0 {
+        (std.f32.exp2(-(age_days / 5.0)) * 900.0).to_i64()
+    } else {
+        0
+    }
+
+    // I. Kind bonus (muted when user explicitly asked for recent files/videos so actual files outrank windows/apps!)
+    let kind_bonus: i64 = if pq.want_recent && (pq.facet == .Video || pq.facet == .Image || pq.facet == .Doc) {
+        match it.kind {
+            .File => 220
+            .AgentMedia => 180
+            .Window => 60
+            _ => 0
+        }
+    } else {
+        match it.kind {
+            .Window => 260
+            .App => 220
+            .Folder => if it.id.starts_with("pin:") { 180 } else { 60 }
+            .AgentMedia => 70
+            .Harness => 140
+            .Agent => 120
+            _ => 0
+        }
+    }
+
+    let noise_penalty: i64 = if e.title_norm.contains("pkg tar") || e.title_norm.contains("generated js") || e.title_norm.ends_with(" lock") {
+        -320
+    } else {
+        0
+    }
+
+    let final_sc = (rel_score.to_f32() * rec_mult).to_i64() + rec_add + kind_bonus + noise_penalty + frecency_bonus + (it.base_rank / 12)
+    if final_sc < 400 { 0 } else { final_sc }
+}
+
+/// Searches the full precomputed `SearchIndex` via SOTA Hybrid Retrieval (Temporal/Facet + Lexical/Phonetic + Blink-8M Cosine + Frecency).
+pub fn search_hybrid(
+    idx: SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    items: [condenser.contract.Item],
+    raw_query: str,
+    now_ts: i64,
+    limit: u64,
+    global_boost: Map<str, i64>,
+    query_boost: Map<str, i64>,
+) -> Vec<u64> {
+    let pq = parse_query(raw_query)
+    if pq.raw_norm.is_empty() { return [] }
+
+    let sem_q_text = if !pq.content_norm.is_empty() { pq.content_norm.clone() } else { pq.raw_norm.clone() }
+    // Skip expensive 1,200-doc cosine dot products for 1-2 character prefix typing — pure lexical is <1ms!
+    let q_vec = if model.loaded && idx.corpus.ready && sem_q_text.len() >= 3u64 {
+        condenser.semantic.embed_text(model, sem_q_text)
+    } else {
+        []
+    }
+
+    let has_qb = !query_boost.is_empty()
+    let has_gb = !global_boost.is_empty()
+    let scored: Vec<(i64, u64)> = []
+    let n = if idx.entries.len() < items.len() { idx.entries.len() } else { items.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let it = items[i]
+        let gb: i64 = if has_gb { global_boost.get(it.id) ?? 0 } else { 0 }
+        let qb: i64 = if has_qb {
+            let qk = "${pq.raw_norm}\t${it.id}"
+            query_boost.get(qk) ?? 0
+        } else {
+            0
+        }
+        let cos = if !q_vec.is_empty() {
+            condenser.semantic.score_doc(idx.corpus, i, q_vec.view_of())
+        } else {
+            0.0
+        }
+        let sc = score_entry_hybrid(pq, cos, now_ts, idx.entries[i], it, gb + qb)
+        if sc > 0 {
+            scored.push((sc, i))
+        }
+        i += 1u64
+    }
+
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let out: Vec<u64> = []
+    let lim = if scored.len() < limit { scored.len() } else { limit }
+    let j: u64 = 0u64
+    while j < lim {
+        out.push(scored[j].1)
+        j += 1u64
+    }
+    move out
+}
+
+pub fn search_with_brain(
+    idx: SearchIndex,
+    items: [condenser.contract.Item],
+    raw_query: str,
+    limit: u64,
+    global_boost: Map<str, i64>,
+    query_boost: Map<str, i64>,
+) -> Vec<u64> {
+    let empty_m = condenser.semantic.BlinkModel {}
+    // Estimate current timestamp from max mtime in items when caller doesn't pass wall clock
+    let max_mt: i64 = 1_798_596_000
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].mtime > max_mt { max_mt = items[i].mtime }
+        i += 1u64
+    }
+    search_hybrid(idx, empty_m, items, raw_query, max_mt, limit, global_boost, query_boost)
+}
+
+pub fn search(
+    idx: SearchIndex,
+    items: [condenser.contract.Item],
+    raw_query: str,
+    limit: u64,
+) -> Vec<u64> {
+    let empty_g: Map<str, i64> = Map.new()
+    let empty_q: Map<str, i64> = Map.new()
+    search_with_brain(idx, items, raw_query, limit, empty_g, empty_q)
+}
+
+// ---------------------------------------------------------------------------
+// Instant Pure-Blood Arithmetic Evaluator ("=240*1.15", "1920 / 16 * 9")
+// ---------------------------------------------------------------------------
+
+struct CalcParser {
+    s: str
+    pos: u64 = 0u64
+    ok: bool = true
+    saw_op: bool = false
+}
+
+fn calc_skip_ws(mut p: CalcParser) {
+    while p.pos < p.s.len() && p.s.byte(p.pos) == 32u8 {
+        p.pos += 1u64
+    }
+}
+
+fn calc_parse_num(mut p: CalcParser) -> f64 {
+    calc_skip_ws(mut p)
+    if p.pos >= p.s.len() { p.ok = false; return 0.0 }
+    if p.s.byte(p.pos) == 40u8 { // '('
+        p.pos += 1u64
+        let v = calc_parse_expr(mut p)
+        calc_skip_ws(mut p)
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 41u8 {
+            p.pos += 1u64
+        } else {
+            p.ok = false
+        }
+        return v
+    }
+    let sign: f64 = 1.0
+    if p.s.byte(p.pos) == 45u8 { sign = -1.0; p.pos += 1u64 }
+    let start = p.pos
+    let val: f64 = 0.0
+    let has_digit = false
+    while p.pos < p.s.len() {
+        let ch = p.s.byte(p.pos)
+        if ch >= 48u8 && ch <= 57u8 {
+            val = val * 10.0 + (ch - 48u8).to_f64()
+            has_digit = true
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 46u8 {
+        p.pos += 1u64
+        let frac: f64 = 0.1
+        while p.pos < p.s.len() {
+            let ch = p.s.byte(p.pos)
+            if ch >= 48u8 && ch <= 57u8 {
+                val = val + (ch - 48u8).to_f64() * frac
+                frac = frac * 0.1
+                has_digit = true
+                p.pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if !has_digit || p.pos == start { p.ok = false; return 0.0 }
+    sign * val
+}
+
+fn calc_parse_term(mut p: CalcParser) -> f64 {
+    let left = calc_parse_num(mut p)
+    loop {
+        calc_skip_ws(mut p)
+        if p.pos >= p.s.len() { break }
+        let ch = p.s.byte(p.pos)
+        if ch == 42u8 || ch == 120u8 { // '*' or 'x'
+            p.pos += 1u64
+            p.saw_op = true
+            left = left * calc_parse_num(mut p)
+        } else if ch == 47u8 { // '/'
+            p.pos += 1u64
+            p.saw_op = true
+            let rhs = calc_parse_num(mut p)
+            if rhs == 0.0 { p.ok = false; return 0.0 }
+            left = left / rhs
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn calc_parse_expr(mut p: CalcParser) -> f64 {
+    let left = calc_parse_term(mut p)
+    loop {
+        calc_skip_ws(mut p)
+        if p.pos >= p.s.len() { break }
+        let ch = p.s.byte(p.pos)
+        if ch == 43u8 { // '+'
+            p.pos += 1u64
+            p.saw_op = true
+            left = left + calc_parse_term(mut p)
+        } else if ch == 45u8 { // '-'
+            p.pos += 1u64
+            p.saw_op = true
+            left = left - calc_parse_term(mut p)
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn fmt_calc(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let rounded = (av * 10000.0 + 0.5).to_u64()
+    let whole = rounded / 10000u64
+    let frac = rounded % 10000u64
+    let pfx = if neg && rounded > 0u64 { "-" } else { "" }
+    if frac == 0u64 {
+        return "${pfx}${whole}"
+    }
+    let f4 = frac
+    let d1 = f4 / 1000u64
+    let d2 = (f4 / 100u64) % 10u64
+    let d3 = (f4 / 10u64) % 10u64
+    let d4 = f4 % 10u64
+    if d4 != 0u64 { return "${pfx}${whole}.${d1}${d2}${d3}${d4}" }
+    if d3 != 0u64 { return "${pfx}${whole}.${d1}${d2}${d3}" }
+    if d2 != 0u64 { return "${pfx}${whole}.${d1}${d2}" }
+    "${pfx}${whole}.${d1}"
+}
+
+pub fn eval_math(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let forced = t.starts_with("=")
+    let expr = if forced { t[1u64..t.len()].trim() } else { t }
+    if expr.is_empty() { return .None }
+    let p = CalcParser { s: expr.clone() }
+    let val = calc_parse_expr(mut p)
+    calc_skip_ws(mut p)
+    if !p.ok || p.pos != p.s.len() { return .None }
+    if !forced && !p.saw_op { return .None }
+    .Some(fmt_calc(val))
+}

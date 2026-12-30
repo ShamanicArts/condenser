@@ -1,0 +1,242 @@
+namespace condenser.decision
+
+fn fixture_items() -> Vec<condenser.contract.Item> {
+    [
+        condenser.contract.Item {
+            id: "win:bb",
+            kind: .Window,
+            title: "BB",
+            subtitle: "bb-desktop",
+            meta_right: "WS 2",
+            search_text: "bb desktop workspace 2",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Focus",
+                kind: .FocusWindow,
+                target: "0x1111",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "dir:downloads",
+            kind: .Folder,
+            title: "Downloads",
+            subtitle: "~/Downloads",
+            path: "/tmp/Downloads",
+            search_text: "downloads folder",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Browse",
+                kind: .BrowseDir,
+                target: "/tmp/Downloads",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "file:readme",
+            kind: .File,
+            title: "README.md",
+            subtitle: "docs",
+            path: "/work/project/README.md",
+            search_text: "readme markdown docs",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Open",
+                kind: .OpenFile,
+                target: "/work/project/README.md",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "file:main",
+            kind: .File,
+            title: "main.blood",
+            subtitle: "pkg/app",
+            path: "/work/project/pkg/app/main.blood",
+            search_text: "main.blood app entry",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Open",
+                kind: .OpenFile,
+                target: "/work/project/pkg/app/main.blood",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "app:kitty",
+            kind: .App,
+            title: "Kitty",
+            subtitle: "Terminal",
+            search_text: "kitty terminal",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Launch",
+                kind: .LaunchApp,
+                target: "kitty",
+                primary: true,
+            },
+        },
+    ]
+}
+
+fn run_decide(
+    q: str,
+    items: [condenser.contract.Item],
+    aliases: [(str, str)],
+    grammars: [condenser.contract.GrammarRule],
+) -> DecisionResult {
+    let model = condenser.semantic.BlinkModel {}
+    let idx = condenser.index.build_with_semantic(items, model)
+    let router = condenser.semantic.SemanticRouter {}
+    let cfg_actions: Vec<condenser.contract.ConfiguredAction> = []
+    let bg: Map<str, i64> = Map.new()
+    let bq: Map<str, i64> = Map.new()
+    decide(q, false, idx, model, router, items, aliases, cfg_actions.view_of(), grammars, 1_798_596_000, bg, bq)
+}
+
+test "word-boundary destructive guard blocks real threats without false positives" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    let d1 = run_decide("delete all my downloads", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert d1.verdict == .BlockIrreversible
+
+    let d2 = run_decide("computer use click delete", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert d2.verdict == .BlockIrreversible
+
+    // Ordinary words containing "rm " must NOT trigger destructive block
+    let ok1 = run_decide("show warm weather", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert ok1.verdict != .BlockIrreversible
+
+    let ok2 = run_decide("open platform tools", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert ok2.verdict != .BlockIrreversible
+}
+
+test "notes and transcription capture text safely before destructive guard" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    let n = run_decide("note delete old files", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert n.verdict == .SaveVoiceNote
+    assert n.target_text == "delete old files"
+
+    let t = run_decide("transcribe delete that line", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert t.verdict == .CopyTranscript
+    assert t.target_text == "delete that line"
+
+    // Leading conversational fillers & STT question marks must still trigger action words
+    let t2 = run_decide("Okay, transcribe? Sure, this needs pure keyboard nav.", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert t2.verdict == .CopyTranscript
+    assert t2.target_text == "Sure, this needs pure keyboard nav."
+
+    let n2 = run_decide("Hey, note buy coffee", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert n2.verdict == .SaveVoiceNote
+    assert n2.target_text == "buy coffee"
+
+    let aliases: Vec<(str, str)> = [("bebe", "bb")]
+    let f2 = run_decide("Um, focus bebe", items.view_of(), aliases.view_of(), no_gram.view_of())
+    assert f2.verdict == .AutoExecute
+}
+
+test "explicit alias teaching and learned alias focus resolution" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    let learn = run_decide("alias bebe to bb", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert learn.verdict == .LearnAlias
+    assert learn.target_text == "bebe|bb"
+
+    let aliases: Vec<(str, str)> = [("bebe", "bb")]
+    let foc = run_decide("focus bebe", items.view_of(), aliases.view_of(), no_gram.view_of())
+    assert foc.verdict == .AutoExecute
+    let .Some(act) = foc.matched_action else {
+        std.test.fail_msg("expected matched FocusWindow action for aliased window")
+        return
+    }
+    assert act.kind == .FocusWindow
+    assert act.target == "0x1111"
+
+    // Generic window focus works even when 15 non-window items share the same word (zero hardcoded cheat actions!)
+    let crowded = fixture_items()
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        crowded.push(condenser.contract.Item {
+            id: "thr:bb:$ci",
+            kind: .Thread,
+            title: "BB Thread $ci",
+            subtitle: "Personal",
+            search_text: "bb thread $ci",
+        })
+        ci += 1u64
+    }
+    let foc_crowded = run_decide("focus bb", crowded.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert foc_crowded.verdict == .AutoExecute
+    let .Some(cact) = foc_crowded.matched_action else {
+        std.test.fail_msg("expected generic Window match for focus bb under crowded corpus")
+        return
+    }
+    assert cact.kind == .FocusWindow
+    assert cact.target == "0x1111"
+}
+
+test "definitional questions and CUA commands are not hijacked by wizards" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    let q = run_decide("what is a cpu?", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert q.verdict == .EscalateAgent
+
+    let cua = run_decide("click volume control", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert cua.verdict == .RunBackgroundCua
+}
+
+test "no fabricated auto-execution on missing apps or non-video files" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    // "open fire fox" must NOT auto-open Downloads
+    let ff = run_decide("open fire fox", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert ff.verdict != .AutoExecute
+
+    // "watch readme" must NOT auto-play README.md as a video
+    let rm = run_decide("watch readme", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert rm.verdict != .AutoExecute
+}
+
+test "custom third-party plugin grammar dispatches to RunRunner and respects BlastRadius" {
+    let items = fixture_items()
+    let no_alias: Vec<(str, str)> = []
+    let grammars: Vec<condenser.contract.GrammarRule> = [
+        condenser.contract.GrammarRule {
+            id: "edit-file",
+            verbs: ["edit", "code"],
+            target_kind: "file",
+            runner: "editor-rpc",
+            blast: "reversible",
+        },
+        condenser.contract.GrammarRule {
+            id: "nuke-remote",
+            verbs: ["purge"],
+            target_kind: "any",
+            runner: "ops-cli",
+            blast: "irreversible",
+        },
+    ]
+
+    let ed = run_decide("edit main.blood", items.view_of(), no_alias.view_of(), grammars.view_of())
+    assert ed.verdict == .AutoExecute
+    let .Some(act) = ed.matched_action else {
+        std.test.fail_msg("expected RunRunner action from custom grammar")
+        return
+    }
+    assert act.kind == .RunRunner
+    assert act.target == "editor-rpc|/work/project/pkg/app/main.blood"
+
+    let risky = run_decide("purge staging", items.view_of(), no_alias.view_of(), grammars.view_of())
+    assert risky.verdict == .BlockIrreversible
+}

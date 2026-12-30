@@ -1,0 +1,6 @@
+Package {
+    name: "condenser.theme"
+    deps: [
+        Dep { name: "ui" }
+    ]
+}

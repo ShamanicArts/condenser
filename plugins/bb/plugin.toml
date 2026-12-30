@@ -1,0 +1,38 @@
+[plugin]
+id = "bb"
+name = "BB"
+provider = "./provider"
+enabled = true
+
+[runners.bb-spawn]
+cmd = "bb thread spawn --project {{project}} --prompt {{query}}"
+mode = "silent"
+blast = "reversible"
+
+[[action]]
+id = "bb-promote"
+title = "Promote Handoff to BB"
+mode = "silent"
+blast = "external"
+cmd = 'bb thread spawn --prompt-file "$HOME/.cache/condenser/handoff.json"'
+
+[[action]]
+id = "ai-quotas"
+title = "AI Quotas"
+subtitle = "Provider usage & rate limits"
+keywords = ["quota", "quotas", "usage", "limits"]
+triggers = ["quota", "quotas", "ai quotas", "usage limits"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:quota"
+
+[[action]]
+id = "bb-fleet"
+title = "BB Fleet"
+subtitle = "Active BB threads & agents"
+keywords = ["fleet", "agents", "threads", "bb fleet"]
+triggers = ["bb fleet", "fleet", "my agents"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:fleet"
+

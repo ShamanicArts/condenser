@@ -1,0 +1,10 @@
+Package {
+    name: "condenser.views"
+    deps: [
+        Dep { name: "condenser.contract" }
+        Dep { name: "condenser.theme" }
+        Dep { name: "condenser.semantic" }
+        Dep { name: "condenser.index" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

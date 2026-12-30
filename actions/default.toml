@@ -1,0 +1,284 @@
+# Condenser Default Configuration & Action Pack
+#
+# Customize anything without recompiling Condenser by creating:
+#   ~/.config/condenser/config.toml
+#   ~/.config/condenser/actions.toml
+#   ~/.config/condenser/actions.d/*.toml
+#
+# Reload live with `condenserctl refresh` or the "Reload Actions & Index" action.
+
+[agent]
+# "auto" picks the first installed CLI on PATH and uses its own configured default model.
+# Override via env: CONDENSER_AGENT_PROVIDER, CONDENSER_AGENT_MODEL, CONDENSER_AGENT_CMD.
+provider = "auto"
+model = ""
+cmd = ""
+
+[search]
+# Optional extra directories to scan and path substrings to exclude from search/feeds.
+extra_roots = []
+exclude = []
+
+[aliases]
+# Generic spoken/typed corrections (add personal or project aliases in ~/.config/condenser/actions.toml;
+# Condenser also learns recurring speech-to-target mappings automatically in ~/.cache/condenser/learned-aliases.json).
+"fire fox" = "firefox"
+
+# Supported action modes:
+#   silent   — run command in background
+#   terminal — open in user terminal
+#   widget   — stream Condenser NDJSON onto the native Vulkan canvas (or `WIZARD:<id>`)
+#   copy     — run command and copy stdout (or literal `text`) to clipboard
+#   open     — open a path or URL
+#   agent    — send rendered template prompt to the configured agent runner
+#
+# Supported blast levels:
+#   read | reversible | external | irreversible
+
+[[action]]
+id = "audio-routing"
+title = "Audio Routing"
+subtitle = "PipeWire outputs, inputs & volume"
+keywords = ["audio", "sound", "mic", "mics", "volume", "speakers", "headphones", "pipewire"]
+triggers = ["audio", "audio routing", "sound settings", "audio settings"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:audio"
+
+[[action]]
+id = "system-stats"
+title = "System Stats"
+subtitle = "CPU, GPU, memory & uptime"
+keywords = ["stats", "telemetry", "cpu", "gpu", "temp", "temperature", "system"]
+triggers = ["system stats", "stats", "my stats"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:stats"
+
+[[action]]
+id = "disk-usage"
+title = "Disk Usage"
+subtitle = "Mounted filesystems free space"
+keywords = ["disks", "disk", "storage", "space", "df"]
+triggers = ["disks", "disk usage", "free space"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:disks"
+
+[[action]]
+id = "listening-ports"
+title = "Listening Ports"
+subtitle = "Open local TCP/UDP sockets"
+keywords = ["ports", "sockets", "listening", "servers", "ss"]
+triggers = ["ports", "listening ports"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:ports"
+
+[[action]]
+id = "git-repos"
+title = "Dev Repos"
+subtitle = "Clean/dirty status across ~/dev"
+keywords = ["repos", "git", "jj", "status", "dev"]
+triggers = ["repos", "git repos", "dev repos"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:repos"
+
+[[action]]
+id = "reload-actions"
+title = "Reload Actions & Index"
+subtitle = "Re-read actions.toml and refresh desktop snapshot"
+keywords = ["reload", "refresh", "actions", "config", "toml", "condenser"]
+triggers = ["reload actions", "refresh condenser", "reload condenser"]
+mode = "silent"
+blast = "read"
+cmd = "condenserctl refresh"
+
+[[action]]
+id = "edit-actions"
+title = "Edit Custom Actions"
+subtitle = "Open ~/.config/condenser/actions.toml in editor"
+keywords = ["edit", "configure", "actions", "toml", "settings", "config", "customize"]
+triggers = ["edit actions", "configure actions", "open actions config"]
+mode = "terminal"
+blast = "reversible"
+cmd = "mkdir -p \"$HOME/.config/condenser/actions.d\" && [ -f \"$HOME/.config/condenser/actions.toml\" ] || condenser-actions init-user-config && \"${EDITOR:-nvim}\" \"$HOME/.config/condenser/actions.toml\" && condenserctl refresh"
+
+[[action]]
+id = "learned-aliases"
+title = "Learned Voice Aliases"
+subtitle = "Inspect speech-to-target adaptations Condenser has learned"
+keywords = ["aliases", "learned", "voice", "speech", "adapt", "dictionary", "vocab"]
+triggers = ["learned aliases", "voice aliases", "my aliases"]
+mode = "widget"
+blast = "read"
+cmd = """python3 -c '
+import json, subprocess
+d = json.loads(subprocess.check_output(["condenser-actions", "aliases"], text=True))
+learned = d.get("learned") or {}
+active = d.get("active_aliases") or {}
+print(json.dumps({"op": "header", "title": "Voice Aliases", "subtitle": f"{len(active)} active · {len(learned)} learned", "badge": "", "tone": "accent"}))
+print(json.dumps({"op": "row", "head": "1", "cols": "SPOKEN|TARGET|SOURCE"}))
+for k, rec in sorted(learned.items()):
+    st = rec.get("source", "?")
+    hits = rec.get("hits", 1)
+    print(json.dumps({"op": "row", "cols": f"{k}|{rec.get(\"target\",\"\")}|{st} ({hits}x)"}))
+for k, v in sorted(active.items()):
+    if k not in learned:
+        print(json.dumps({"op": "row", "cols": f"{k}|{v}|config"}))
+print(json.dumps({"op": "done", "toast": ""}))
+'"""
+
+[[action]]
+id = "tail-service-logs"
+title = "Service Logs"
+subtitle = "Inspect recent user systemd journal"
+keywords = ["logs", "journal", "journalctl", "systemd", "service", "debug"]
+mode = "widget"
+blast = "read"
+cmd = """python3 -c '
+import json, subprocess, sys
+svc = sys.argv[1]
+out = subprocess.run(["journalctl", "--user", "-u", svc, "-n", "18", "--no-pager", "-o", "short-iso"], capture_output=True, text=True).stdout.strip()
+print(json.dumps({"op": "header", "title": f"Logs · {svc}", "subtitle": "Last 18 lines", "badge": "", "tone": "accent"}))
+print(json.dumps({"op": "code", "lang": "log", "text": out or "(no log entries)"}))
+print(json.dumps({"op": "action", "key": "C", "label": "Copy logs", "kind": "copy", "text": out}))
+print(json.dumps({"op": "done", "toast": ""}))
+' {{service}}"""
+
+  [[action.arg]]
+  id = "service"
+  label = "service"
+  default = "condenserd.service"
+  choices = ["condenserd.service", "pipewire.service", "wireplumber.service"]
+  choices_cmd = "systemctl --user list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' | head -n 20"
+
+[[action]]
+id = "restart-service"
+title = "Restart User Service"
+subtitle = "systemctl --user restart"
+keywords = ["restart", "systemd", "service", "daemon", "condenserd", "pipewire"]
+mode = "silent"
+blast = "reversible"
+cmd = "systemctl --user restart {{service}} && notify-send -a Condenser 'Restarted' '{{service}}'"
+
+  [[action.arg]]
+  id = "service"
+  label = "service"
+  default = "condenserd.service"
+  choices = ["condenserd.service", "pipewire.service", "wireplumber.service"]
+  choices_cmd = "systemctl --user list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}' | head -n 20"
+
+[[action]]
+id = "cargo-test"
+title = "Run Cargo Test"
+subtitle = "Run tests in terminal for a local Rust project"
+keywords = ["cargo", "test", "rust", "run"]
+mode = "terminal"
+blast = "reversible"
+cwd = "~/dev/{{project}}"
+cmd = "cargo test {{query}}"
+
+  [[action.arg]]
+  id = "project"
+  label = "project"
+  default = ""
+  choices_cmd = "for d in \"$HOME\"/dev/*; do [ -f \"$d/Cargo.toml\" ] && basename \"$d\"; done 2>/dev/null | head -n 25"
+
+[desktop]
+# Leave unset for terminal detection.
+# terminal = "foot"
+# terminal_exec = "{terminal} -e {cmd}"
+launcher_prefix = ""
+file_manager = "xdg-open"
+media_player = "mpv --force-window=yes"
+
+[wm]
+adapter = "auto" # hyprland-lua | hyprland | sway | niri | custom
+# Custom list returns a JSON array with address, class, title and workspace.
+# list_cmd = "my-wm windows --json"
+# focus_cmd = "my-wm focus {address}"
+
+[clipboard]
+adapter = "auto" # cliphist | wl-paste | elephant | custom
+
+[voice]
+record_cmd = "pw-record --rate 16000 --channels 1 --format s16 {wav}"
+# Use unquoted placeholders {file}, {wav}, {mime}, {vocab}. Print plain text.
+transcribe_cmd = ""
+mode = "toggle"        # "toggle" | "continuous" (persistent silence-VAD)
+silence_ms = 800
+
+[window]
+position = "top"       # "top" | "center" | "bottom"
+margin_top = 180
+margin_bottom = 0
+layer = "overlay"      # "overlay" | "top"
+width = 880
+height = 520
+
+[pill]
+position = "top-center"  # "center" | "top-center" | "bottom-center"
+margin_top = 18
+margin_bottom = 18
+exclusive_zone = 0
+keyboard = "on-demand"   # "exclusive" | "on-demand" | "none"
+
+[ui]
+start_mode = "bar"     # "bar" (flat command bar, Ctrl+Right for Bento) | "bento"
+bento_home = true
+pinned_widgets = ["audio-routing", "system-stats", "disk-usage", "listening-ports", "git-repos"]
+
+# Example runner for trusted shell commands.
+[runners.shell]
+cmd = "sh -c {{cmd}}"
+mode = "silent"
+blast = "irreversible"
+
+[[grammar]]
+id = "focus-window"
+verbs = ["focus", "switch to", "go to"]
+target_kind = "window"
+runner = "wm-focus"
+blast = "reversible"
+auto_threshold = 0.85
+
+[[grammar]]
+id = "open-target"
+verbs = ["open", "launch"]
+target_kind = "any"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "watch-video"
+verbs = ["watch", "play video"]
+target_kind = "video"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "play-app"
+verbs = ["play"]
+target_kind = "app"
+runner = "open"
+blast = "reversible"
+
+[[grammar]]
+id = "transcribe-clipboard"
+pattern = "transcribe clipboard"
+runner = "agent"
+blast = "external"
+
+[[grammar]]
+id = "save-note"
+pattern = "save note {text}"
+runner = "agent"
+blast = "external"
+
+[[grammar]]
+id = "teach-alias"
+pattern = "alias {spoken} to {target}"
+runner = "memory-learn"
+blast = "reversible"

@@ -1,0 +1,57 @@
+namespace condenser.theme
+
+test "parse_theme_toml parses dark and light palettes with layout controls" {
+    let dark_toml = "id = \"custom-dark\"\nname = \"Custom Dark\"\ncanvas = \"#101218\"\nsurface = \"#161922\"\nink = \"#e6ebf5\"\nprimary = \"#7aa2f7\"\nprimary_ink = \"#0c111b\"\nwarn = \"#e0af68\"\nok = \"#73daca\"\ndanger = \"#f7768e\"\nopacity = 0.92\nradius = 12\nrow_height = 38\nfont_size = 14\n"
+    let .Some(dark) = parse_theme_toml(dark_toml) else {
+        std.test.fail_msg("expected valid dark TOML theme")
+        return
+    }
+    assert dark.id == "custom-dark"
+    assert dark.name == "Custom Dark"
+    assert !dark.palette.is_light
+    assert dark.palette.radius == 12.0
+    assert dark.palette.row_height == 38.0
+    assert dark.palette.font_size == 14.0
+
+    let light_toml = "id = \"custom-paper\"\nname = \"Custom Paper\"\ncanvas = \"#f6f4ef\"\nsurface = \"#ece8df\"\nink = \"#1c1b19\"\nprimary = \"#2b6cb0\"\nprimary_ink = \"#ffffff\"\nwarn = \"#b7791f\"\nok = \"#2f855a\"\ndanger = \"#c53030\"\n"
+    let .Some(light) = parse_theme_toml(light_toml) else {
+        std.test.fail_msg("expected valid light TOML theme")
+        return
+    }
+    assert light.palette.is_light
+}
+
+test "parse_theme_toml rejects invalid opacity and missing colors" {
+    let bad_opacity = "id = \"bad\"\nname = \"Bad\"\ncanvas = \"#101218\"\nsurface = \"#161922\"\nink = \"#e6ebf5\"\nprimary = \"#7aa2f7\"\nprimary_ink = \"#0c111b\"\nwarn = \"#e0af68\"\nok = \"#73daca\"\ndanger = \"#f7768e\"\nopacity = 0.25\n"
+    assert parse_theme_toml(bad_opacity) is .None
+
+    let missing_primary = "id = \"bad\"\nname = \"Bad\"\ncanvas = \"#101218\"\nsurface = \"#161922\"\nink = \"#e6ebf5\"\n"
+    assert parse_theme_toml(missing_primary) is .None
+}
+
+test "load_catalog prefers user TOML overrides over built-in presets" {
+    provide { std.sys.MemFs } {
+        let dir = "/mem-home/.config/condenser/themes"
+        std.sys.Fs.make_dir_all(dir)?
+        let override_toml = "id = \"obsidian\"\nname = \"My Custom Obsidian\"\ncanvas = \"#0a0b0e\"\nsurface = \"#12141a\"\nink = \"#f0f2f7\"\nprimary = \"#ff9e64\"\nprimary_ink = \"#111111\"\nwarn = \"#e0af68\"\nok = \"#73daca\"\ndanger = \"#f7768e\"\nradius = 10\n"
+        std.sys.Fs.write("$dir/obsidian.toml", std.bytes.of_str(override_toml))?
+
+        let catalog = load_catalog("/mem-home")
+        assert catalog.len() >= 4u64
+        assert catalog[0u64].id == "obsidian"
+        assert catalog[0u64].name == "My Custom Obsidian"
+        assert catalog[0u64].palette.radius == 10.0
+
+        // Built-in presets not overridden remain present and deduplicated by id
+        let obs_count: u64 = 0u64
+        let has_paper = false
+        let i: u64 = 0u64
+        while i < catalog.len() {
+            if catalog[i].id == "obsidian" { obs_count += 1u64 }
+            if catalog[i].id == "warm-paper" { has_paper = true }
+            i += 1u64
+        }
+        assert obs_count == 1u64
+        assert has_paper
+    }
+}

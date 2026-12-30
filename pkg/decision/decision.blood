@@ -1,0 +1,844 @@
+namespace condenser.decision
+
+// ---------------------------------------------------------------------------
+// Pre-Agent Graduated Decision Model (Pure Blood, <1ms, zero LLM latency)
+//
+// Evaluates every spoken or typed intent BEFORE invoking the configured agent runner:
+//   Confidence x BlastRadius (ReadOnly / Reversible / SideEffect / Irreversible)
+//   + Action-Word Triggers (open, focus, play, note, audio/stats/quota/fleet,
+//     computer-use click/type/screenshot, BB tell/spawn, destructive guard).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BlastRadius {
+    ReadOnly
+    Reversible
+    SideEffect
+    Irreversible
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    AutoExecute      // High confidence + ReadOnly/Reversible -> run immediately (<5ms), zero LLM!
+    OpenWidget       // Known instant live mini-wizard (audio/stats/quota/fleet/disks/ram/ports/repos)
+    CopyTranscript   // Action-word clipboard dictation ("transcribe ...", "copy ...", "dictate ...")
+    SaveVoiceNote    // Action-word capture ("note ...", "voice note ...", "remember ...", "todo ...")
+    LearnAlias       // Explicit adaptation ("alias bibi to bb", "when I say X I mean Y")
+    ShowMatches      // Local search ("search ..." or bare words -> open search bar with query!)
+    OpenBbSlots      // Action-word BB dispatch ("bb ...", "spawn ...")
+    RunBackgroundCua // Background Computer Use ("computer use ...", "click ...", "type ...") -> hide UI & run detached!
+    EscalateAgent    // Needs configured agent synthesis with full Condenser Handoff Packet
+    BlockIrreversible // Destructive/privileged phrase -> never auto-run, escalate with confirm gate
+}
+
+pub struct DecisionResult {
+    pub verdict: Verdict = .EscalateAgent
+    pub blast: BlastRadius = .ReadOnly
+    pub confidence: u64 = 0u64       // 0..=100
+    pub reason: str = ""
+    pub target_text: str = ""        // cleaned prompt/note/wizard query
+    pub matched_item_ix: Option<u64> = .None
+    pub matched_action: Option<condenser.contract.Action> = .None
+}
+
+fn has_prefix(lo: str, pfx: str) -> bool {
+    lo.starts_with(pfx) && lo.len() > pfx.len()
+}
+
+fn strip_prefix_raw(raw: str, pfx_len: u64) -> str {
+    if raw.len() <= pfx_len { return "" }
+    let s = raw[pfx_len..raw.len()].trim().clone()
+    // Strip leading STT punctuation left after action words ("Transcribe? hello" / "Transcribe, hello" -> "hello")
+    while !s.is_empty() {
+        let b = s.byte(0u64)
+        if b == 44u8 || b == 58u8 || b == 46u8 || b == 45u8 || b == 59u8 || b == 63u8 || b == 33u8 || b == 32u8 {
+            s = s[1u64..s.len()].trim().clone()
+        } else {
+            break
+        }
+    }
+    move s
+}
+
+fn is_filler_word(w: str) -> bool {
+    w == "okay" || w == "ok" || w == "alright" || w == "hey" || w == "hi"
+        || w == "uh" || w == "um" || w == "erm" || w == "so" || w == "well"
+        || w == "please" || w == "condenser"
+}
+
+fn strip_leading_fillers_raw(raw: str) -> str {
+    let cur = raw.trim().clone()
+    let guard: u64 = 0u64
+    while guard < 4u64 && !cur.is_empty() {
+        guard += 1u64
+        // Extract first ASCII word up to space or punctuation
+        let end: u64 = 0u64
+        while end < cur.len() {
+            let b = cur.byte(end)
+            let is_alnum = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            if !is_alnum { break }
+            end += 1u64
+        }
+        if end == 0u64 || end >= cur.len() { break }
+        let word_lo = condenser.index.normalize_words(cur[0u64..end])
+        if !is_filler_word(word_lo) { break }
+        let rest = strip_prefix_raw(cur, end)
+        if rest.is_empty() { break }
+        cur = move rest
+    }
+    move cur
+}
+
+fn has_word(lo: str, w: str) -> bool {
+    if lo == w { return true }
+    let padded = " $lo "
+    padded.contains(" $w ")
+}
+
+fn apply_word_aliases(lo: str, aliases: [(str, str)]) -> str {
+    let padded = " $lo "
+    let i: u64 = 0u64
+    while i < aliases.len() {
+        let k = aliases[i].0
+        let v = aliases[i].1
+        if !k.is_empty() && !v.is_empty() {
+            padded = padded.replace(" $k ", " $v ")
+        }
+        i += 1u64
+    }
+    padded.trim().clone()
+}
+
+fn normalize_spoken_target(s: str) -> str {
+    let empty: Vec<(str, str)> = []
+    apply_word_aliases(condenser.index.normalize_words(s), empty.view_of())
+}
+
+fn match_configured_action(lo: str, actions: [condenser.contract.ConfiguredAction]) -> Option<condenser.contract.ConfiguredAction> {
+    let i: u64 = 0u64
+    while i < actions.len() {
+        let ca = actions[i]
+        let ti: u64 = 0u64
+        while ti < ca.triggers.len() {
+            if lo == condenser.index.normalize_words(ca.triggers[ti]) {
+                return .Some(ca.clone())
+            }
+            ti += 1u64
+        }
+        if lo == condenser.index.normalize_words(ca.title) {
+            return .Some(ca.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn is_destructive_phrase(lo: str) -> bool {
+    has_word(lo, "delete") || has_word(lo, "remove") || has_word(lo, "rm")
+        || has_word(lo, "wipe") || has_word(lo, "format") || has_word(lo, "nuke")
+        || has_word(lo, "kill") || has_word(lo, "pkill") || has_word(lo, "sudo")
+        || has_word(lo, "reboot") || has_word(lo, "shutdown") || has_word(lo, "poweroff")
+        || has_word(lo, "uninstall") || has_word(lo, "purge") || has_word(lo, "shred")
+        || lo.contains("reset hard") || lo.contains("force push") || has_word(lo, "abandon")
+}
+
+fn is_background_cua_phrase(lo: str) -> bool {
+    lo.starts_with("computer use ") || lo.starts_with("computer ") || lo.starts_with("cua ")
+        || lo.starts_with("gui ") || lo.starts_with("click ") || lo.starts_with("type ")
+        || lo.starts_with("press ") || lo.starts_with("scroll ")
+}
+
+fn is_screen_inspect_phrase(lo: str) -> bool {
+    lo.starts_with("screenshot") || lo.starts_with("take a screenshot")
+        || lo.starts_with("whats on my screen") || lo.starts_with("what is on my screen")
+}
+
+fn word_count(s: str) -> u64 {
+    let parts = s.split(" ")
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if !parts[i].trim().is_empty() { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+fn match_instant_wizard(lo: str) -> str {
+    if lo == "audio" || lo == "audio routing" || lo == "sound" || lo == "volume" || lo == "mic"
+        || lo.contains("my audio") || lo.contains("audio routing") || lo.contains("sound settings")
+        || lo.contains("audio settings") || lo.contains("volume control")
+    {
+        return "WIZARD:audio"
+    }
+    if lo == "stats" || lo == "sys" || lo == "system" || lo == "system stats"
+        || lo.contains("system stats") || lo.contains("my stats") || lo.contains("stats of my system")
+        || lo.contains("telemetry")
+    {
+        return "WIZARD:stats"
+    }
+    if lo == "quota" || lo == "quotas" || lo == "usage" || lo == "limits"
+        || lo.contains("quota") || lo.contains("usage limit") || lo.contains("provider usage")
+        || lo.contains("rate limit") || lo.contains("anti gravity") || lo.contains("antigravity")
+    {
+        return "WIZARD:quota|$lo"
+    }
+    if lo == "fleet" || lo == "agents" || lo == "bb fleet" || lo == "threads"
+        || lo.contains("my agents") || lo.contains("active threads") || lo.contains("bb fleet")
+    {
+        return "WIZARD:fleet"
+    }
+    if lo == "disks" || lo == "disk" || lo == "storage" || lo.contains("free space") || lo.contains("my disks") {
+        return "WIZARD:disks"
+    }
+    if lo == "ram" || lo == "memory" || lo.contains("eating my ram") || lo.contains("memory usage") {
+        return "WIZARD:ram"
+    }
+    if lo == "ports" || lo.contains("listening ports") || lo.contains("open ports") {
+        return "WIZARD:ports"
+    }
+    if lo == "repos" || lo == "dirty repos" || lo.contains("my repos") || lo.contains("dirty repos") {
+        return "WIZARD:repos"
+    }
+    ""
+}
+
+fn item_is_playable_media(it: condenser.contract.Item) -> bool {
+    if it.default_action.kind == .PlayMpv { return true }
+    let p = condenser.index.normalize_words(it.path)
+    p.ends_with(" mp4") || p.ends_with(" mkv") || p.ends_with(" webm")
+        || p.ends_with(" mov") || p.ends_with(" wav") || p.ends_with(" flac") || p.ends_with(" mp3")
+}
+
+fn score_item_target_match(it: condenser.contract.Item, target_norm: str, target_squish: str) -> u64 {
+    let title_norm = condenser.index.normalize_words(it.title)
+    let title_squish = condenser.index.squish_alnum(it.title)
+    let sub_norm = condenser.index.normalize_words(it.subtitle)
+    let sub_squish = condenser.index.squish_alnum(it.subtitle)
+    // Require genuine textual evidence — NEVER auto-execute an unrelated #1 hit by rank alone!
+    if title_norm == target_norm || title_squish == target_squish || sub_norm == target_norm || sub_squish == target_squish {
+        return 98u64
+    }
+    if title_norm.starts_with(target_norm) || title_squish.starts_with(target_squish)
+        || sub_norm.starts_with(target_norm) || sub_squish.starts_with(target_squish)
+        || has_word(title_norm, target_norm) || has_word(sub_norm, target_norm)
+    {
+        return 94u64
+    }
+    if target_norm.len() >= 4u64 && (title_norm.contains(target_norm) || title_squish.contains(target_squish) || sub_norm.contains(target_norm)) {
+        return 88u64
+    }
+    0u64
+}
+
+fn find_best_by_kind(
+    idx: condenser.index.SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    items: [condenser.contract.Item],
+    target_q: str,
+    now_ts: i64,
+    want_windows: bool,
+    want_apps_or_dirs: bool,
+    want_media: bool,
+    brain_g: Map<str, i64>,
+    brain_q: Map<str, i64>,
+) -> Option<(u64, u64)> {
+    let target_norm = normalize_spoken_target(target_q)
+    if target_norm.is_empty() { return .None }
+    let target_squish = condenser.index.squish_alnum(target_norm)
+    let best_ix: Option<u64> = .None
+    let best_conf: u64 = 0u64
+
+    // For windows, scan ALL open Window items directly so threads/files/apps never crowd them out of a top-12 cutoff!
+    if want_windows {
+        let wi: u64 = 0u64
+        while wi < items.len() {
+            let it = items[wi]
+            if it.kind == .Window {
+                let conf = score_item_target_match(it, target_norm, target_squish)
+                if conf > best_conf {
+                    best_conf = conf
+                    best_ix = .Some(wi)
+                }
+            }
+            wi += 1u64
+        }
+        if best_ix is .Some(bix) && best_conf >= 88u64 {
+            return .Some((bix, best_conf))
+        }
+        return .None
+    }
+
+    let hits = condenser.index.search_hybrid(idx, model, items, target_norm, now_ts, 24u64, brain_g, brain_q)
+    let i: u64 = 0u64
+    while i < hits.len() {
+        let ix = hits[i]
+        let it = items[ix]
+        let kind_ok = (want_apps_or_dirs && (it.kind == .App || it.kind == .Folder || it.kind == .Window))
+            || (want_media && item_is_playable_media(it))
+        if kind_ok {
+            let conf = score_item_target_match(it, target_norm, target_squish)
+            if conf > best_conf {
+                best_conf = conf
+                best_ix = .Some(ix)
+            }
+        }
+        i += 1u64
+    }
+    if best_ix is .Some(bix) && best_conf >= 88u64 {
+        return .Some((bix, best_conf))
+    }
+    .None
+}
+
+/// Core Pre-Agent Decision Engine: runs in <1ms locally before any LLM call.
+fn parse_learn_alias(lo_raw: str) -> Option<(str, str)> {
+    // "alias <spoken> to <target>"
+    if has_prefix(lo_raw, "alias ") {
+        let rest = lo_raw[6u64..lo_raw.len()].trim()
+        if try { rest.find(" to ")? } is .Ok(pos) {
+            let lhs = rest[0u64..pos].trim().clone()
+            let rhs = rest[(pos + 4u64)..rest.len()].trim().clone()
+            if !lhs.is_empty() && !rhs.is_empty() && word_count(lhs) <= 3u64 && word_count(rhs) <= 3u64 {
+                return .Some((move lhs, move rhs))
+            }
+        }
+    }
+    // "when i say <spoken> i mean <target>" / "when i say <spoken> mean <target>"
+    if has_prefix(lo_raw, "when i say ") {
+        let rest = lo_raw[11u64..lo_raw.len()].trim()
+        if try { rest.find(" i mean ")? } is .Ok(pos) {
+            let lhs = rest[0u64..pos].trim().clone()
+            let rhs = rest[(pos + 8u64)..rest.len()].trim().clone()
+            if !lhs.is_empty() && !rhs.is_empty() && word_count(lhs) <= 3u64 && word_count(rhs) <= 3u64 {
+                return .Some((move lhs, move rhs))
+            }
+        }
+    }
+    // "remember <spoken> means <target>"
+    if has_prefix(lo_raw, "remember ") {
+        let rest = lo_raw[9u64..lo_raw.len()].trim()
+        if try { rest.find(" means ")? } is .Ok(pos) {
+            let lhs = rest[0u64..pos].trim().clone()
+            let rhs = rest[(pos + 7u64)..rest.len()].trim().clone()
+            if !lhs.is_empty() && !rhs.is_empty() && word_count(lhs) <= 3u64 && word_count(rhs) <= 3u64 {
+                return .Some((move lhs, move rhs))
+            }
+        }
+    }
+    .None
+}
+
+fn item_matches_grammar_kind(it: condenser.contract.Item, tk: str) -> bool {
+    if tk.is_empty() || tk == "any" { return true }
+    if tk == "window" { return it.kind == .Window }
+    if tk == "app" { return it.kind == .App }
+    if tk == "file" || tk == "buffer" { return it.kind == .File || it.kind == .Folder }
+    if tk == "video" { return item_is_playable_media(it) }
+    if tk == "thread" { return it.kind == .Thread }
+    true
+}
+
+fn match_custom_grammar(
+    lo: str,
+    raw: str,
+    grammars: [condenser.contract.GrammarRule],
+    idx: condenser.index.SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    items: [condenser.contract.Item],
+    now_ts: i64,
+    brain_g: Map<str, i64>,
+    brain_q: Map<str, i64>,
+) -> Option<DecisionResult> {
+    let gi: u64 = 0u64
+    while gi < grammars.len() {
+        let g = grammars[gi]
+        // Skip built-in core runners handled by dedicated branches below; run custom plugin runners!
+        if !g.runner.is_empty() && g.runner != "wm-focus" && g.runner != "open" && g.runner != "agent" && g.runner != "memory-learn" {
+            let vi: u64 = 0u64
+            while vi < g.verbs.len() {
+                let verb = condenser.index.normalize_words(g.verbs[vi])
+                if !verb.is_empty() && has_prefix(lo, "$verb ") {
+                    let tgt_q = strip_prefix_raw(raw, verb.len() + 1u64)
+                    if !tgt_q.is_empty() {
+                        if g.blast == "external" || g.blast == "irreversible" {
+                            return .Some(DecisionResult {
+                                verdict: .BlockIrreversible,
+                                blast: .Irreversible,
+                                confidence: 92u64,
+                                reason: "grammar_confirm",
+                                target_text: raw.clone(),
+                            })
+                        }
+                        let resolved = tgt_q.clone()
+                        let matched_ix: Option<u64> = .None
+                        let hits = condenser.index.search_hybrid(idx, model, items, tgt_q, now_ts, 8u64, brain_g, brain_q)
+                        let hi: u64 = 0u64
+                        while hi < hits.len() {
+                            let it = items[hits[hi]]
+                            if item_matches_grammar_kind(it, g.target_kind) {
+                                resolved = if !it.path.is_empty() { it.path.clone() } else { it.title.clone() }
+                                matched_ix = .Some(hits[hi])
+                                break
+                            }
+                            hi += 1u64
+                        }
+                        return .Some(DecisionResult {
+                            verdict: .AutoExecute,
+                            blast: if g.blast == "read" { .ReadOnly } else { .Reversible },
+                            confidence: 93u64,
+                            reason: "grammar:${g.id}",
+                            target_text: resolved.clone(),
+                            matched_item_ix: matched_ix,
+                            matched_action: .Some(condenser.contract.Action {
+                                key_hint: "RET",
+                                label: g.id.clone(),
+                                kind: .RunRunner,
+                                target: "${g.runner}|$resolved",
+                                primary: true,
+                            }),
+                        })
+                    }
+                }
+                vi += 1u64
+            }
+        }
+        gi += 1u64
+    }
+    .None
+}
+
+pub fn decide(
+    raw_utterance: str,
+    is_question: bool,
+    idx: condenser.index.SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    router: condenser.semantic.SemanticRouter,
+    items: [condenser.contract.Item],
+    aliases: [(str, str)],
+    cfg_actions: [condenser.contract.ConfiguredAction],
+    grammars: [condenser.contract.GrammarRule],
+    now_ts: i64,
+    brain_g: Map<str, i64>,
+    brain_q: Map<str, i64>,
+) -> DecisionResult {
+    let raw = strip_leading_fillers_raw(raw_utterance)
+    let lo_raw = condenser.index.normalize_words(raw)
+    if lo_raw.is_empty() {
+        return DecisionResult { verdict: .ShowMatches, reason: "empty" }
+    }
+    let lo = apply_word_aliases(lo_raw, aliases)
+
+    // 0.5. Explicit Voice Alias Teaching ("alias X to Y", "when I say X I mean Y", "remember X means Y")
+    if parse_learn_alias(lo_raw) is .Some((spoken, target)) {
+        return DecisionResult {
+            verdict: .LearnAlias,
+            blast: .Reversible,
+            confidence: 99u64,
+            reason: "learn_alias",
+            target_text: "$spoken|$target",
+        }
+    }
+
+    // 1. Action-Word: Direct Transcribe -> Clipboard ("transcribe ...", "dictate ...", "copy ...")
+    // Checked BEFORE destructive guard so saying "transcribe delete that line" copies text safely without triggering!
+    if has_prefix(lo, "transcribe ") || has_prefix(lo, "dictate ") || has_prefix(lo, "copy ") {
+        let pfx_n = if has_prefix(lo, "transcribe ") { 11u64 } else if has_prefix(lo, "dictate ") { 8u64 } else { 5u64 }
+        let body = strip_prefix_raw(raw, pfx_n)
+        return DecisionResult {
+            verdict: .CopyTranscript,
+            blast: .ReadOnly,
+            confidence: 99u64,
+            reason: "AUTO · Copied transcript to clipboard",
+            target_text: move body,
+        }
+    }
+
+    // 2. Action-Word: Explicit Search in Bar ("search ...", "find ...", "look for ...")
+    if lo == "search" || lo == "find" || lo == "look for" {
+        return DecisionResult {
+            verdict: .ShowMatches,
+            blast: .ReadOnly,
+            confidence: 96u64,
+            reason: "search_empty",
+            target_text: "",
+        }
+    }
+    if has_prefix(lo, "search ") || has_prefix(lo, "find ") || has_prefix(lo, "look for ") {
+        let pfx_n = if has_prefix(lo, "look for ") { 9u64 } else if has_prefix(lo, "search ") { 7u64 } else { 5u64 }
+        let body = strip_prefix_raw(raw, pfx_n)
+        let body_lo = condenser.index.normalize_words(body)
+        let wc = word_count(body_lo)
+        let conversational = body_lo.starts_with("me ") || body_lo.starts_with("all ") || body_lo.starts_with("my ") || wc > 4u64
+        if !conversational && !body.is_empty() {
+            return DecisionResult {
+                verdict: .ShowMatches,
+                blast: .ReadOnly,
+                confidence: 96u64,
+                reason: "search",
+                target_text: move body,
+            }
+        }
+        return DecisionResult {
+            verdict: .EscalateAgent,
+            blast: .ReadOnly,
+            confidence: 88u64,
+            reason: "discovery",
+            target_text: move raw,
+        }
+    }
+
+    // 2.5. Action-Word: Voice Note Capture ("note ...", "voice note ...", "remember ...", "todo ...")
+    // Checked BEFORE destructive guard so "note delete old files" saves text instead of blocking!
+    if has_prefix(lo, "voice note ") {
+        let body = strip_prefix_raw(raw, 11u64)
+        return DecisionResult { verdict: .SaveVoiceNote, blast: .Reversible, confidence: 96u64, reason: "voice_note", target_text: move body }
+    }
+    if has_prefix(lo, "note ") {
+        let body = strip_prefix_raw(raw, 5u64)
+        return DecisionResult { verdict: .SaveVoiceNote, blast: .Reversible, confidence: 95u64, reason: "voice_note", target_text: move body }
+    }
+    if has_prefix(lo, "remember ") {
+        let body = strip_prefix_raw(raw, 9u64)
+        return DecisionResult { verdict: .SaveVoiceNote, blast: .Reversible, confidence: 92u64, reason: "voice_note", target_text: move body }
+    }
+    if has_prefix(lo, "todo ") || has_prefix(lo, "to do ") {
+        let pfx_n = if has_prefix(lo, "to do ") { 6u64 } else { 5u64 }
+        let body = strip_prefix_raw(raw, pfx_n)
+        return DecisionResult { verdict: .SaveVoiceNote, blast: .Reversible, confidence: 93u64, reason: "voice_note", target_text: move body }
+    }
+
+    // 3. Hard Irreversible / Destructive Guard (word-boundary matched — never blocks "warm" or "platform"!)
+    if is_destructive_phrase(lo) {
+        return DecisionResult {
+            verdict: .BlockIrreversible,
+            blast: .Irreversible,
+            confidence: 95u64,
+            reason: "blocked_destructive",
+            target_text: move raw,
+        }
+    }
+
+    // 3.5. Background Computer Use checked BEFORE wizards so "click volume control" stays CUA!
+    if is_background_cua_phrase(lo) {
+        let body = if has_prefix(lo, "computer use ") {
+            strip_prefix_raw(raw, 13u64)
+        } else if has_prefix(lo, "computer ") {
+            strip_prefix_raw(raw, 9u64)
+        } else if has_prefix(lo, "cua ") {
+            strip_prefix_raw(raw, 4u64)
+        } else if has_prefix(lo, "gui ") {
+            strip_prefix_raw(raw, 4u64)
+        } else {
+            raw.clone()
+        }
+        return DecisionResult {
+            verdict: .RunBackgroundCua,
+            blast: .SideEffect,
+            confidence: 92u64,
+            reason: "background_cua",
+            target_text: move body,
+        }
+    }
+
+    // 3.6. Definitional questions ("what is a cpu?") go to Agent, NOT a stats wizard!
+    if lo.starts_with("what is ") || lo.starts_with("what are ") || lo.starts_with("explain ") || lo.starts_with("why ") {
+        return DecisionResult {
+            verdict: .EscalateAgent,
+            blast: .ReadOnly,
+            confidence: 85u64,
+            reason: "question",
+            target_text: move raw,
+        }
+    }
+
+    // 3.7. Configured Declarative Actions (`actions/default.toml` + `~/.config/condenser/actions*.toml`)
+    if match_configured_action(lo, cfg_actions) is .Some(ca) {
+        let is_risky = ca.blast == "external" || ca.blast == "irreversible"
+        if is_risky {
+            return DecisionResult {
+                verdict: .BlockIrreversible,
+                blast: .Irreversible,
+                confidence: 96u64,
+                reason: "configured_action_confirm",
+                target_text: move raw,
+            }
+        }
+        let act = if !ca.args.is_empty() {
+            condenser.contract.Action {
+                key_hint: "RET",
+                label: "Configure",
+                kind: .OpenSlots,
+                target: "act:${ca.id}",
+                primary: true,
+            }
+        } else {
+            condenser.contract.Action {
+                key_hint: "RET",
+                label: ca.title.clone(),
+                kind: .RunConfigured,
+                target: ca.id.clone(),
+                primary: true,
+            }
+        }
+        return DecisionResult {
+            verdict: .AutoExecute,
+            blast: if ca.blast == "read" { .ReadOnly } else { .Reversible },
+            confidence: 97u64,
+            reason: "configured_action",
+            target_text: ca.title.clone(),
+            matched_action: .Some(move act),
+        }
+    }
+
+    // 3.8. Custom Plugin Action Grammars (`[[grammar]]` with custom `[runners.<name>]`, e.g. editor-rpc!)
+    if match_custom_grammar(lo, raw, grammars, idx, model, items, now_ts, brain_g, brain_q) is .Some(gr_res) {
+        return move gr_res
+    }
+
+    // 4. Instant Live Mini-Wizards (explicit WIZARD:<id> route!)
+    let wiz = match_instant_wizard(lo)
+    if !wiz.is_empty() {
+        return DecisionResult {
+            verdict: .OpenWidget,
+            blast: .ReadOnly,
+            confidence: 95u64,
+            reason: "wizard",
+            target_text: move wiz,
+        }
+    }
+
+    // 4. Action-Word: Focus / Switch To Open Window (Reversible, <5ms, zero LLM!)
+    let focus_tgt = if has_prefix(lo, "focus ") {
+        apply_word_aliases(condenser.index.normalize_words(strip_prefix_raw(raw, 6u64)), aliases)
+    } else if has_prefix(lo, "switch to ") {
+        apply_word_aliases(condenser.index.normalize_words(strip_prefix_raw(raw, 10u64)), aliases)
+    } else if has_prefix(lo, "go to ") {
+        apply_word_aliases(condenser.index.normalize_words(strip_prefix_raw(raw, 6u64)), aliases)
+    } else {
+        ""
+    }
+    if !focus_tgt.is_empty() {
+        if find_best_by_kind(idx, model, items, focus_tgt, now_ts, true, false, false, brain_g, brain_q) is .Some((bix, conf)) {
+            if conf >= 80u64 {
+                return DecisionResult {
+                    verdict: .AutoExecute,
+                    blast: .Reversible,
+                    confidence: conf,
+                    reason: "AUTO · p=0.${conf} · Reversible window focus",
+                    target_text: items[bix].title.clone(),
+                    matched_item_ix: .Some(bix),
+                    matched_action: .Some(items[bix].default_action.clone()),
+                }
+            }
+        }
+    }
+
+    // 5. Action-Word: Open / Launch / Start App or Folder (Reversible, <5ms, zero LLM!)
+    let open_tgt = if has_prefix(lo, "open ") {
+        strip_prefix_raw(raw, 5u64)
+    } else if has_prefix(lo, "launch ") {
+        strip_prefix_raw(raw, 7u64)
+    } else if has_prefix(lo, "start ") {
+        strip_prefix_raw(raw, 6u64)
+    } else {
+        ""
+    }
+    if !open_tgt.is_empty() {
+        if find_best_by_kind(idx, model, items, open_tgt, now_ts, false, true, false, brain_g, brain_q) is .Some((bix, conf)) {
+            if conf >= 82u64 {
+                return DecisionResult {
+                    verdict: .AutoExecute,
+                    blast: .Reversible,
+                    confidence: conf,
+                    reason: "AUTO · p=0.${conf} · Reversible local open",
+                    target_text: items[bix].title.clone(),
+                    matched_item_ix: .Some(bix),
+                    matched_action: .Some(items[bix].default_action.clone()),
+                }
+            }
+        }
+    }
+
+    // 6. Action-Word: Watch Video / Play App or Game (never opens a random mp4 on "play <game>")
+    if has_prefix(lo, "watch ") || has_prefix(lo, "play video ") || has_prefix(lo, "play clip ") {
+        let pfx_n = if has_prefix(lo, "play video ") { 11u64 } else if has_prefix(lo, "play clip ") { 10u64 } else { 6u64 }
+        let play_tgt = strip_prefix_raw(raw, pfx_n)
+        if find_best_by_kind(idx, model, items, play_tgt, now_ts, false, false, true, brain_g, brain_q) is .Some((bix, conf)) {
+            if conf >= 80u64 {
+                return DecisionResult {
+                    verdict: .AutoExecute,
+                    blast: .Reversible,
+                    confidence: conf,
+                    reason: "AUTO · p=0.${conf} · Reversible video play",
+                    target_text: items[bix].title.clone(),
+                    matched_item_ix: .Some(bix),
+                    matched_action: .Some(items[bix].default_action.clone()),
+                }
+            }
+        }
+    }
+    if has_prefix(lo, "play ") {
+        let game_tgt = strip_prefix_raw(raw, 5u64)
+        // Prefer launching an App/Game or focusing an open Window, NEVER a random video clip!
+        if find_best_by_kind(idx, model, items, game_tgt, now_ts, false, true, false, brain_g, brain_q) is .Some((bix, conf)) {
+            if conf >= 85u64 && items[bix].kind != .Folder {
+                return DecisionResult {
+                    verdict: .AutoExecute,
+                    blast: .Reversible,
+                    confidence: conf,
+                    reason: "AUTO · p=0.${conf} · Launch app/game",
+                    target_text: items[bix].title.clone(),
+                    matched_item_ix: .Some(bix),
+                    matched_action: .Some(items[bix].default_action.clone()),
+                }
+            }
+        }
+    }
+
+    // 7. Action-Word: Spawn BB Thread ("bb ...", "spawn ...")
+    if has_prefix(lo, "spawn ") || has_prefix(lo, "new thread ") || has_prefix(lo, "ask bb ") {
+        let pfx_n = if has_prefix(lo, "new thread ") { 11u64 } else if has_prefix(lo, "ask bb ") { 7u64 } else { 6u64 }
+        let body = strip_prefix_raw(raw, pfx_n)
+        return DecisionResult {
+            verdict: .OpenBbSlots,
+            blast: .SideEffect,
+            confidence: 90u64,
+            reason: "CONFIRM · SideEffect BB thread spawn",
+            target_text: move body,
+        }
+    }
+
+    // 8. Screen inspection ("screenshot", "what's on my screen")
+    if is_screen_inspect_phrase(lo) {
+        return DecisionResult {
+            verdict: .EscalateAgent,
+            blast: .ReadOnly,
+            confidence: 88u64,
+            reason: "screen_inspect",
+            target_text: move raw,
+        }
+    }
+
+    // 8.4. Adaptive Dynamic Blink-8M Route Exemplars (`learned-routes.jsonl` + configured action triggers)
+    if model.loaded && !router.dyn_protos.is_empty() {
+        let dh = condenser.semantic.route_dynamic(router, model, lo)
+        if !dh.route_id.is_empty() && dh.score >= 0.72 && (dh.runner_up.is_empty() || dh.margin >= 0.10) {
+            if dh.route_id.starts_with("action:") {
+                let aid = dh.route_id[7u64..dh.route_id.len()].clone()
+                let ci: u64 = 0u64
+                while ci < cfg_actions.len() {
+                    if cfg_actions[ci].id == aid {
+                        let ca = cfg_actions[ci]
+                        let is_risky = ca.blast == "external" || ca.blast == "irreversible"
+                        if is_risky {
+                            return DecisionResult {
+                                verdict: .BlockIrreversible,
+                                blast: .Irreversible,
+                                confidence: (dh.score * 100.0).to_u64(),
+                                reason: "dynamic_route_confirm",
+                                target_text: raw.clone(),
+                            }
+                        }
+                        let act = if !ca.args.is_empty() {
+                            condenser.contract.Action {
+                                key_hint: "RET", label: "Configure", kind: .OpenSlots, target: "act:${ca.id}", primary: true,
+                            }
+                        } else {
+                            condenser.contract.Action {
+                                key_hint: "RET", label: ca.title.clone(), kind: .RunConfigured, target: ca.id.clone(), primary: true,
+                            }
+                        }
+                        return DecisionResult {
+                            verdict: .AutoExecute,
+                            blast: if ca.blast == "read" { .ReadOnly } else { .Reversible },
+                            confidence: (dh.score * 100.0).to_u64(),
+                            reason: "semantic_action",
+                            target_text: ca.title.clone(),
+                            matched_action: .Some(move act),
+                        }
+                    }
+                    ci += 1u64
+                }
+            }
+        }
+    }
+
+    // 8.5. Pure-Blood Blink-8M Semantic Prototype Intent Router
+    if model.loaded && router.ready {
+        let rm = condenser.semantic.route_intent(model, router, raw)
+        let pct = if rm.top1 > 0.0 { (rm.top1 * 100.0).to_u64() } else { 0u64 }
+        if rm.route == "destructive_guard" && rm.top1 >= 0.56 && rm.margin >= 0.05 {
+            return DecisionResult {
+                verdict: .BlockIrreversible,
+                blast: .Irreversible,
+                confidence: pct,
+                reason: "semantic_block",
+                target_text: move raw,
+            }
+        }
+        if rm.top1 >= 0.52 && rm.margin >= 0.05 {
+            if rm.route == "audio_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_audio", target_text: "WIZARD:audio" }
+            }
+            if rm.route == "stats_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_stats", target_text: "WIZARD:stats" }
+            }
+            if rm.route == "quota_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_quota", target_text: "WIZARD:quota|$raw" }
+            }
+            if rm.route == "fleet_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_fleet", target_text: "WIZARD:fleet" }
+            }
+            if rm.route == "disks_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_disks", target_text: "WIZARD:disks" }
+            }
+            if rm.route == "ram_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_ram", target_text: "WIZARD:ram" }
+            }
+            if rm.route == "ports_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_ports", target_text: "WIZARD:ports" }
+            }
+            if rm.route == "repos_wizard" {
+                return DecisionResult { verdict: .OpenWidget, blast: .ReadOnly, confidence: pct, reason: "semantic_repos", target_text: "WIZARD:repos" }
+            }
+        }
+    }
+
+    // 9. Explicit question or multi-word command -> Escalate to configured Agent
+    if is_question || lo.starts_with("what ") || lo.starts_with("how ") || lo.starts_with("who ")
+        || lo.starts_with("why ") || lo.starts_with("where ") || lo.starts_with("show ")
+        || lo.starts_with("check ") || lo.starts_with("fix ") || lo.starts_with("tell ")
+        || lo.starts_with("run ") || lo.starts_with("set ") || lo.starts_with("mute ")
+        || lo.starts_with("unmute ") || lo.starts_with("turn ")
+    {
+        return DecisionResult {
+            verdict: .EscalateAgent,
+            blast: .ReadOnly,
+            confidence: 75u64,
+            reason: "AGENT · Freeform intent synthesis",
+            target_text: move raw,
+        }
+    }
+
+    // 10. Direct hybrid local search check: if local index matches cleanly, show matches; otherwise escalate to Agent!
+    let hits = condenser.index.search_hybrid(idx, model, items, raw, now_ts, 8u64, brain_g, brain_q)
+    if !hits.is_empty() {
+        return DecisionResult {
+            verdict: .ShowMatches,
+            blast: .ReadOnly,
+            confidence: 85u64,
+            reason: "LOCAL · Matched ${hits.len()} local items",
+            target_text: move raw,
+            matched_item_ix: .Some(hits[0u64]),
+        }
+    }
+
+    DecisionResult {
+        verdict: .EscalateAgent,
+        blast: .ReadOnly,
+        confidence: 60u64,
+        reason: "AGENT · Zero local matches — escalating",
+        target_text: move raw,
+    }
+}

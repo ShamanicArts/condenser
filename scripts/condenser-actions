@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""
+condenser-actions — Authoritative Configurable Action Runner for Condenser.
+
+Loads declarative TOML packs in precedence order (later `id` overrides earlier):
+  1. <repo>/actions/default.toml (plus any *.toml except user-template.toml)
+  2. ~/.config/condenser/config.toml
+  3. ~/.config/condenser/actions.toml
+  4. ~/.config/condenser/actions.d/*.toml
+
+Subcommands:
+  dump                       Emit merged {aliases, actions} JSON for Condenser UI / MCP
+  list                       Print compact JSON list of configured actions
+  validate                   Lint all loaded TOML packs and report issues
+  run <id> [--arg k=v ...]   Execute an action through the unified BlastRadius gate
+           [--query TEXT]    Pass freeform prompt/query into {{query}}
+           [--stream PATH]   Write widget NDJSON stream to PATH (for widget/agent modes)
+           [--confirm]       Explicit confirmation for external/irreversible actions
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+HOME = os.path.expanduser("~")
+CACHE_DIR = Path(HOME) / ".cache" / "condenser"
+REPO_ACTIONS_DIR = Path(__file__).resolve().parent.parent / "actions"
+USER_CONFIG_DIR = Path(HOME) / ".config" / "condenser"
+USER_CONFIG_FILE = USER_CONFIG_DIR / "config.toml"
+USER_ACTIONS_FILE = USER_CONFIG_DIR / "actions.toml"
+USER_ACTIONS_DIR = USER_CONFIG_DIR / "actions.d"
+LEARNED_ALIASES_FILE = CACHE_DIR / "learned-aliases.json"
+AGENT_RUNNER = Path(__file__).resolve().parent / "condenser-agent"
+
+VALID_MODES = ("silent", "terminal", "widget", "copy", "open", "agent")
+VALID_BLAST = ("read", "reversible", "external", "irreversible")
+
+
+def discover_pack_files() -> list[Path]:
+    files: list[Path] = []
+    if REPO_ACTIONS_DIR.is_dir():
+        default_f = REPO_ACTIONS_DIR / "default.toml"
+        if default_f.is_file():
+            files.append(default_f)
+        for p in sorted(REPO_ACTIONS_DIR.glob("*.toml")):
+            if p.name in ("default.toml", "user-template.toml"):
+                continue
+            files.append(p)
+    for root in (REPO_ACTIONS_DIR.parent, USER_CONFIG_DIR):
+        files.extend(sorted((root / "plugins").glob("*/plugin.toml")))
+    if USER_CONFIG_FILE.is_file():
+        files.append(USER_CONFIG_FILE)
+    layout_file = USER_CONFIG_DIR / "layout.toml"
+    if layout_file.is_file():
+        files.append(layout_file)
+    if USER_ACTIONS_FILE.is_file():
+        files.append(USER_ACTIONS_FILE)
+    if USER_ACTIONS_DIR.is_dir():
+        for p in sorted(USER_ACTIONS_DIR.glob("*.toml")):
+            files.append(p)
+    return files
+
+
+def resolve_dynamic_choices(arg_spec: dict[str, Any]) -> list[str]:
+    choices = [str(c) for c in (arg_spec.get("choices") or []) if str(c).strip()]
+    cmd = (arg_spec.get("choices_cmd") or "").strip()
+    if cmd:
+        try:
+            r = subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=0.6)
+            if r.returncode == 0:
+                for ln in r.stdout.splitlines():
+                    v = ln.strip()
+                    if v and v not in choices:
+                        choices.append(v)
+                        if len(choices) >= 40:
+                            break
+        except Exception:
+            pass
+    default = str(arg_spec.get("default") or "")
+    if default and default not in choices:
+        choices.insert(0, default)
+    if not choices:
+        choices = [""]
+    return choices
+
+
+def load_learned_aliases_raw() -> dict[str, Any]:
+    if not LEARNED_ALIASES_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(LEARNED_ALIASES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_learned_aliases_raw(data: dict[str, Any]) -> None:
+    LEARNED_ALIASES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f"{LEARNED_ALIASES_FILE}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, LEARNED_ALIASES_FILE)
+
+
+def active_learned_aliases() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, rec in load_learned_aliases_raw().items():
+        if not isinstance(rec, dict):
+            continue
+        tgt = str(rec.get("target") or "").strip().lower()
+        src = str(rec.get("source") or "")
+        hits = int(rec.get("hits") or 0)
+        # Explicit / agent-resolved aliases activate immediately; implicit picks activate after 2 confirmations
+        if tgt and (src in ("explicit", "agent") or hits >= 2):
+            out[k.strip().lower()] = tgt
+    return out
+
+
+def desktop_defaults():
+    env = os.getenv("TERMINAL")
+    terminal = env if env and env != "auto" else next((t for t in
+        ("kitty", "alacritty", "ghostty", "foot", "wezterm") if shutil.which(t)), "x-terminal-emulator")
+    return dict(terminal=terminal, launcher_prefix="uwsm-app --" if shutil.which("uwsm-app") else "",
+                file_manager="xdg-open", media_player="mpv --force-window=yes")
+
+
+def terminal_command(desktop, command):
+    term = shlex.split(desktop["terminal"])
+    flag = {"xdg-terminal-exec": "--", "kitty": "", "foot": "", "wezterm": "start --"}.get(Path(term[0]).name, "-e")
+    template = desktop.get("terminal_exec") or "{terminal} " + flag + " {cmd}"
+    parts = shlex.split(template)
+    if "{cmd}" not in parts:
+        raise ValueError("terminal_exec requires a {cmd} token")
+    tokens = {"{terminal}": term, "{cmd}": ["bash", "-lc", command]}
+    return shlex.split(desktop["launcher_prefix"]) + [v for part in parts for v in tokens.get(part, [part])]
+
+
+def load_config(resolve_choices=True):
+    config = dict(
+        desktop=desktop_defaults(),
+        wm={},
+        clipboard={},
+        voice={"mode": "toggle", "silence_ms": 800},
+        window={"position": "top", "margin_top": 180, "margin_bottom": 0, "layer": "overlay", "width": 880, "height": 520},
+        pill={"position": "top-center", "margin_top": 18, "margin_bottom": 18, "exclusive_zone": 0, "keyboard": "on-demand"},
+        ui={
+            "start_mode": "bar",
+            "bento_home": True,
+            "pinned_widgets": ["audio-routing", "system-stats", "disk-usage", "listening-ports", "git-repos"],
+            "left_kinds": ["window", "media", "thread", "file"],
+            "right_kinds": ["clipboard", "folder", "app", "harness"],
+            "right_clip_max": 3,
+            "emoji_cols": 8,
+            "gif_cols": 4,
+        },
+        providers=[],
+        runners={},
+    )
+    grammar = {}
+    runners = config["runners"]
+    # Learned aliases load first so explicit TOML [aliases] always take precedence if user overrides
+    aliases: dict[str, str] = active_learned_aliases()
+    actions_by_id: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for path in discover_pack_files():
+        try:
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+        except Exception as e:
+            errors.append(f"{path}: TOML parse error: {e}")
+            continue
+
+        if path.name == "plugin.toml" and path.parent.parent.name == "plugins":
+            plugin = data.get("plugin", {})
+            if not isinstance(plugin, dict) or plugin.get("enabled") is False:
+                continue
+            provider = plugin.get("provider", data.get("provider", "provider"))
+            if isinstance(provider, dict):
+                provider = provider.get("cmd")
+            if isinstance(provider, str) and provider:
+                exe = path.parent / provider
+                if exe.is_file() and os.access(exe, os.X_OK):
+                    config["providers"].append(dict(name=plugin.get("id") or plugin.get("name") or path.parent.name,
+                                                    path=str(exe)))
+        for section in ("desktop", "wm", "clipboard", "voice", "window", "pill", "ui"):
+            if isinstance(data.get(section), dict):
+                config[section].update(data[section])
+        if isinstance(data.get("layout"), dict):
+            lay = data["layout"]
+            if "dock" in lay and isinstance(lay["dock"], list):
+                config["ui"]["pinned_widgets"] = lay["dock"]
+            for k in ("start_mode", "bento_home", "pinned_widgets", "left_kinds", "right_kinds", "right_clip_max", "emoji_cols", "gif_cols"):
+                if k in lay:
+                    config["ui"][k] = lay[k]
+        for name, spec in data.get("runners", {}).items():
+            runner = dict(mode="silent", blast="reversible")
+            if isinstance(spec, dict):
+                runner.update(spec)
+            if (not isinstance(runner.get("cmd"), str) or not runner["cmd"].strip()
+                    or runner["mode"] not in VALID_MODES or runner["blast"] not in VALID_BLAST):
+                errors.append(f"{path}: invalid runner {name}")
+                runners.pop(name, None)
+                continue
+            runners[name] = runner
+        for rule in data.get("grammar", []):
+            if isinstance(rule, dict) and rule.get("id") and rule.get("runner"):
+                grammar[rule["id"]] = rule
+
+        raw_aliases = data.get("aliases") or {}
+        if isinstance(raw_aliases, dict):
+            for k, v in raw_aliases.items():
+                ks = str(k).strip().lower()
+                vs = str(v).strip().lower()
+                if ks and vs:
+                    aliases[ks] = vs
+
+        raw_actions = data.get("action") or []
+        if not isinstance(raw_actions, list):
+            errors.append(f"{path}: [[action]] must be a list of tables")
+            continue
+
+        for raw in raw_actions:
+            if not isinstance(raw, dict):
+                continue
+            aid = str(raw.get("id") or "").strip()
+            title = str(raw.get("title") or "").strip()
+            cmd = str(raw.get("cmd") or "").strip()
+            text_val = str(raw.get("text") or "")
+            mode = str(raw.get("mode") or "silent").strip().lower()
+            blast = str(raw.get("blast") or "reversible").strip().lower()
+
+            if not aid or not title:
+                errors.append(f"{path}: action missing required id/title")
+                continue
+            if mode not in VALID_MODES:
+                errors.append(f"{path}: action '{aid}' invalid mode '{mode}' (allowed: {VALID_MODES})")
+                continue
+            if blast not in VALID_BLAST:
+                errors.append(f"{path}: action '{aid}' invalid blast '{blast}' (allowed: {VALID_BLAST})")
+                continue
+            if not cmd and not text_val and not raw.get("runner"):
+                errors.append(f"{path}: action '{aid}' must define 'cmd' or 'text'")
+                continue
+
+            args_out = []
+            for a in (raw.get("arg") or []):
+                if not isinstance(a, dict):
+                    continue
+                arg_id = str(a.get("id") or "").strip()
+                if not arg_id:
+                    continue
+                choices = resolve_dynamic_choices(a) if resolve_choices else [str(c) for c in (a.get("choices") or [])]
+                default = str(a.get("default") or (choices[0] if choices else ""))
+                args_out.append({
+                    "id": arg_id,
+                    "label": str(a.get("label") or arg_id),
+                    "default": default,
+                    "choices": choices,
+                    "placeholder": str(a.get("placeholder") or ""),
+                })
+
+            norm = {
+                "id": aid,
+                "title": title,
+                "subtitle": str(raw.get("subtitle") or ""),
+                "keywords": [str(x).strip() for x in (raw.get("keywords") or []) if str(x).strip()],
+                "triggers": [str(x).strip().lower() for x in (raw.get("triggers") or []) if str(x).strip()],
+                "mode": mode,
+                "blast": blast,
+                "runner": str(raw.get("runner") or ""),
+                "target": str(raw.get("target") or ""),
+                "cmd": cmd,
+                "text": text_val,
+                "cwd": str(raw.get("cwd") or ""),
+                "args": args_out,
+                "source": str(path),
+            }
+            actions_by_id[aid] = norm
+
+    if config["desktop"]["terminal"] in ("", "auto"):
+        config["desktop"]["terminal"] = desktop_defaults()["terminal"]
+    actions = []
+    for action in actions_by_id.values():
+        name = action["runner"]
+        if name in runners:
+            runner = runners[name]
+            action["mode"] = runner["mode"]
+            action["blast"] = max(action["blast"], runner["blast"], key=VALID_BLAST.index)
+        elif name in VALID_MODES:
+            action["mode"] = name
+        elif name:
+            errors.append(f"Unknown runner {name} for {action['id']}")
+            continue
+        actions.append(action)
+    config.update(actions=actions, aliases=aliases, errors=errors, grammar=list(grammar.values()))
+    return config
+
+
+def render_template(tmpl: str, values: dict[str, str], shell_quote: bool) -> str:
+    def repl(m: re.Match[str]) -> str:
+        key = m.group(1).strip()
+        val = values.get(key, "")
+        if shell_quote:
+            # Allow empty {{query}} to collapse cleanly without emitting ''
+            if not val:
+                return ""
+            return shlex.quote(val)
+        return val
+
+    return re.sub(r"\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}", repl, tmpl)
+
+
+def atomic_write(path: str, lines: list[str]) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for ln in lines:
+            f.write(ln + "\n")
+    os.replace(tmp, path)
+
+
+def run_widget_stream(action: dict[str, Any], rendered_cmd: str, cwd: str | None, stream_path: str) -> dict[str, Any]:
+    if rendered_cmd.startswith("WIZARD:"):
+        agent = subprocess.run([str(AGENT_RUNNER), rendered_cmd, stream_path, ""], check=False)
+        return {"ok": agent.returncode == 0, "mode": "widget", "stream": stream_path}
+
+    atomic_write(stream_path, [
+        json.dumps({"op": "header", "title": action["title"], "subtitle": "Running…", "badge": "", "tone": "accent"})
+    ])
+    p = subprocess.run(
+        ["bash", "-lc", rendered_cmd],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    raw = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    lines = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and "op" in obj:
+                    lines.append(json.dumps(obj, ensure_ascii=False))
+                    continue
+            except Exception:
+                pass
+        lines.append(json.dumps({"op": "text", "body": s}, ensure_ascii=False))
+
+    if not lines:
+        lines = [
+            json.dumps({
+                "op": "header",
+                "title": action["title"],
+                "subtitle": "" if p.returncode == 0 else f"Exit {p.returncode}",
+                "badge": "" if p.returncode == 0 else "Error",
+                "tone": "accent" if p.returncode == 0 else "warn",
+            }),
+            json.dumps({"op": "code", "lang": "output", "text": err or "(no output)"}),
+        ]
+    elif not any('"op": "done"' in ln or '"op":"done"' in ln for ln in lines):
+        lines.append(json.dumps({"op": "done", "toast": ""}))
+
+    if not any('"op": "done"' in ln or '"op":"done"' in ln for ln in lines):
+        lines.append(json.dumps({"op": "done", "toast": ""}))
+
+    atomic_write(stream_path, lines)
+    return {"ok": p.returncode == 0, "mode": "widget", "stream": stream_path, "returncode": p.returncode}
+
+
+def cmd_dump(_args: argparse.Namespace) -> None:
+    config = load_config(resolve_choices=True)
+    print(json.dumps(config, ensure_ascii=False))
+
+
+def _esc(s: str) -> str:
+    return s.replace("\t", " ").replace("\n", " ").replace("\r", " ").strip()
+
+
+def cmd_dump_tsv(_args: argparse.Namespace) -> None:
+    config = load_config(resolve_choices=True)
+    aliases, actions, _errors = config["aliases"], config["actions"], config["errors"]
+    for key in ("terminal", "launcher_prefix", "file_manager", "media_player"):
+        print("DESKTOP", key, _esc(config["desktop"][key]), sep="\t")
+    print("DESKTOP", "clipboard_adapter", _esc(config["clipboard"].get("adapter", "auto")), sep="\t")
+    for key in ("position", "margin_top", "margin_bottom", "layer", "width", "height"):
+        print("WINDOW", key, _esc(str(config["window"].get(key, ""))), sep="\t")
+    for key in ("position", "margin_top", "margin_bottom", "exclusive_zone", "keyboard"):
+        print("PILL", key, _esc(str(config["pill"].get(key, ""))), sep="\t")
+    print("VOICE", "mode", _esc(str(config["voice"].get("mode", "toggle"))), sep="\t")
+    print("VOICE", "silence_ms", _esc(str(config["voice"].get("silence_ms", 800))), sep="\t")
+    print("UI", "start_mode", _esc(str(config["ui"].get("start_mode", "bar"))), sep="\t")
+    print("UI", "bento_home", "1" if config["ui"].get("bento_home", True) else "0", sep="\t")
+    pins = [str(x).strip() for x in (config["ui"].get("pinned_widgets") or []) if str(x).strip()]
+    print("UI", "pinned_widgets", "|".join(_esc(x) for x in pins), sep="\t")
+    lk = [str(x).strip().lower() for x in (config["ui"].get("left_kinds") or []) if str(x).strip()]
+    rk = [str(x).strip().lower() for x in (config["ui"].get("right_kinds") or []) if str(x).strip()]
+    print("UI", "left_kinds", "|".join(_esc(x) for x in lk), sep="\t")
+    print("UI", "right_kinds", "|".join(_esc(x) for x in rk), sep="\t")
+    print("UI", "right_clip_max", str(config["ui"].get("right_clip_max", 3)), sep="\t")
+    print("UI", "emoji_cols", str(config["ui"].get("emoji_cols", 8)), sep="\t")
+    print("UI", "gif_cols", str(config["ui"].get("gif_cols", 4)), sep="\t")
+    for k, v in aliases.items():
+        print(f"ALIAS\t{_esc(k)}\t{_esc(v)}")
+    for rec in route_records(actions):
+        if rec["active"]:
+            print("ROUTE", _esc(rec["route"]), _esc(rec["phrase"]), sep="\t")
+    for g in config["grammar"]:
+        fields = (g["id"], "|".join(g.get("verbs", [])), g.get("target_kind", ""), g["runner"],
+                  g.get("blast", "reversible"), g.get("auto_threshold", 0.9))
+        print("GRAMMAR", *(_esc(str(v)) for v in fields), sep="\t")
+    for name, runner in config["runners"].items():
+        print("RUNNER", _esc(name), runner["mode"], runner["blast"], sep="\t")
+    for a in actions:
+        kw = " ".join(_esc(x) for x in a["keywords"])
+        tr = "|".join(_esc(x) for x in a["triggers"])
+        print(f"ACT\t{_esc(a['id'])}\t{_esc(a['title'])}\t{_esc(a['subtitle'])}\t{_esc(a['runner'] or a['mode'])}\t{_esc(a['blast'])}\t{kw}\t{tr}")
+        for arg in a["args"]:
+            ch = "|".join(_esc(c) for c in arg["choices"])
+            print(f"ARG\t{_esc(a['id'])}\t{_esc(arg['id'])}\t{_esc(arg['label'])}\t{_esc(arg['default'])}\t{ch}")
+
+
+def cmd_list(_args: argparse.Namespace) -> None:
+    config = load_config(resolve_choices=False)
+    aliases, actions, errors = config["aliases"], config["actions"], config["errors"]
+    compact = [
+        {
+            "id": a["id"],
+            "title": a["title"],
+            "subtitle": a["subtitle"],
+            "mode": a["mode"], "runner": a["runner"],
+            "blast": a["blast"],
+            "triggers": a["triggers"],
+            "args": [x["id"] for x in a["args"]],
+            "source": a["source"],
+        }
+        for a in actions
+    ]
+    print(json.dumps({"count": len(compact), "aliases": aliases, "actions": compact, "errors": errors}, ensure_ascii=False, indent=2))
+
+
+def cmd_validate(_args: argparse.Namespace) -> None:
+    config = load_config(resolve_choices=False)
+    aliases, actions, errors = config["aliases"], config["actions"], config["errors"]
+    print(json.dumps({
+        "ok": len(errors) == 0,
+        "files": [str(p) for p in discover_pack_files()],
+        "actions": len(actions),
+        "aliases": len(aliases),
+        "errors": errors,
+    }, ensure_ascii=False, indent=2))
+    if errors:
+        sys.exit(1)
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    config = load_config(resolve_choices=False)
+    _aliases, actions, _errors = config["aliases"], config["actions"], config["errors"]
+    by_id = {a["id"]: a for a in actions}
+    action = by_id.get(args.id)
+    if args.kind == "runner":
+        spec = config["runners"].get(args.id)
+        action = spec and dict(id=args.id, title=args.id, runner=args.id, mode=spec["mode"],
+                               blast=spec["blast"], args=[], cmd="")
+    elif args.kind != "action":
+        action = dict(id=args.kind, title=args.kind, blast="reversible")
+    if not action:
+        print(json.dumps({"ok": False, "error": f"Unknown action id '{args.id}'"}))
+        sys.exit(1)
+
+    if action["blast"] in ("external", "irreversible") and not args.confirm:
+        print(json.dumps({
+            "ok": False,
+            "needs_confirm": True,
+            "id": action["id"],
+            "title": action["title"],
+            "blast": action["blast"],
+            "error": f"Action '{action['id']}' has blast='{action['blast']}' and requires explicit confirmation (--confirm).",
+        }))
+        sys.exit(2)
+
+    if args.kind in ("focus", "open", "play"):
+        tool = Path(__file__).resolve().with_name("condenser-tool")
+        sys.exit(subprocess.call([str(tool), args.kind, "--", args.target]))
+
+    values: dict[str, str] = {a["id"]: a["default"] for a in action["args"]}
+    for pair in (args.arg or []):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            values[k.strip()] = v
+    payload = json.dumps(values, ensure_ascii=False)
+    values["query"] = args.query.strip()
+    runner = config["runners"].get(action["runner"])
+    if runner:
+        cmd = render_template(action["cmd"], values, shell_quote=True)
+        target = render_template(action.get("target") or action["cmd"] or action.get("text", ""), values, False)
+        values.update(target=args.target or target or values.get("target") or values["query"],
+                      cmd=cmd or args.target or target, args_json=payload)
+        action = dict(action, cmd=runner["cmd"], text="")
+
+    raw_cwd = render_template(action.get("cwd") or "", values, shell_quote=False).strip()
+    cwd = os.path.expanduser(raw_cwd) if raw_cwd else None
+    if cwd and not os.path.isdir(cwd):
+        cwd = None
+
+    mode = action["mode"]
+    if mode == "copy" and action.get("text"):
+        txt = render_template(action["text"], values, shell_quote=False)
+        subprocess.run(["wl-copy"], input=txt, text=True, timeout=2.0, check=True)
+        print(json.dumps({"ok": True, "id": action["id"], "mode": "copy", "chars": len(txt)}))
+        return
+
+    rendered_cmd = render_template(action["cmd"], values, shell_quote=(mode != "agent" and mode != "open"))
+
+    if mode == "widget":
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        stream_path = args.stream or str(CACHE_DIR / f"action_{time.time_ns()}.jsonl")
+        res = run_widget_stream(action, rendered_cmd, cwd, stream_path)
+        print(json.dumps(res, ensure_ascii=False))
+        return
+
+    if mode == "agent":
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        stream_path = args.stream or str(CACHE_DIR / f"action_{time.time_ns()}.jsonl")
+        agent = subprocess.run([str(AGENT_RUNNER), rendered_cmd, stream_path, ""], check=False)
+        print(json.dumps({"ok": agent.returncode == 0, "id": action["id"], "mode": "agent", "stream": stream_path}))
+        return
+
+    if mode == "copy":
+        p = subprocess.run(["bash", "-lc", rendered_cmd], cwd=cwd, capture_output=True, text=True, timeout=15)
+        out = (p.stdout or "").strip()
+        if p.returncode == 0:
+            subprocess.run(["wl-copy"], input=out, text=True, timeout=2.0, check=True)
+        print(json.dumps({"ok": p.returncode == 0, "id": action["id"], "mode": "copy", "chars": len(out)}))
+        return
+
+    if mode == "open":
+        target = os.path.expanduser(rendered_cmd.strip())
+        opener = shlex.split(config["desktop"]["media_player"]) + [target] if target.lower().endswith((".mp4", ".mkv", ".webm", ".mov")) else shlex.split(config["desktop"]["file_manager"]) + [target]
+        subprocess.Popen(opener, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print(json.dumps({"ok": True, "id": action["id"], "mode": "open", "target": target}))
+        return
+
+    if mode == "terminal":
+        cd_part = f"cd {shlex.quote(cwd)} && " if cwd else ""
+        full = f"{cd_part}{rendered_cmd}; exec bash"
+        subprocess.Popen(
+            terminal_command(config["desktop"], full),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        print(json.dumps({"ok": True, "id": action["id"], "mode": "terminal", "cmd": rendered_cmd}))
+        return
+
+    # mode == "silent"
+    p = subprocess.run(["bash", "-lc", rendered_cmd], cwd=cwd, capture_output=True, text=True, timeout=10)
+    print(json.dumps({
+        "ok": p.returncode == 0,
+        "id": action["id"],
+        "mode": "silent",
+        "out": (p.stdout or "").strip()[:300],
+        "err": (p.stderr or "").strip()[:300],
+    }))
+    if p.returncode != 0:
+        sys.exit(1)
+
+
+def cmd_learn(args: argparse.Namespace) -> None:
+    spoken = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", args.spoken.lower())).strip()
+    target = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9._ -]+", " ", args.target.lower())).strip()
+    if not spoken or not target or spoken == target or len(spoken) < 2 or len(spoken) > 40:
+        print(json.dumps({"ok": False, "error": "invalid spoken/target pair"}))
+        sys.exit(1)
+    data = load_learned_aliases_raw()
+    prev = data.get(spoken) if isinstance(data.get(spoken), dict) else {}
+    same = prev.get("target") == target
+    hits = (int(prev.get("hits") or 0) + 1) if same else 1
+    src = args.source
+    # Upgrade source if explicit/agent overrides an earlier implicit observation
+    if same and prev.get("source") in ("explicit", "agent") and src == "implicit":
+        src = prev["source"]
+    data[spoken] = {
+        "target": target,
+        "hits": hits,
+        "source": src,
+        "updated_at": int(time.time()),
+    }
+    save_learned_aliases_raw(data)
+    active = src in ("explicit", "agent") or hits >= 2
+    print(json.dumps({"ok": True, "spoken": spoken, "target": target, "hits": hits, "source": src, "active": active}))
+
+
+def cmd_forget(args: argparse.Namespace) -> None:
+    spoken = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", args.spoken.lower())).strip()
+    data = load_learned_aliases_raw()
+    existed = spoken in data
+    if existed:
+        del data[spoken]
+        save_learned_aliases_raw(data)
+    print(json.dumps({"ok": True, "spoken": spoken, "removed": existed}))
+
+
+def cmd_aliases(_args: argparse.Namespace) -> None:
+    learned = load_learned_aliases_raw()
+    config = load_config(resolve_choices=False)
+    aliases, _actions, _errors = config["aliases"], config["actions"], config["errors"]
+    print(json.dumps({"active_aliases": aliases, "learned": learned}, ensure_ascii=False, indent=2))
+
+
+def cmd_init_user_config(_args: argparse.Namespace) -> None:
+    USER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    USER_ACTIONS_DIR.mkdir(parents=True, exist_ok=True)
+    tmpl = REPO_ACTIONS_DIR / "user-template.toml"
+    if not USER_ACTIONS_FILE.exists() and tmpl.is_file():
+        shutil.copyfile(tmpl, USER_ACTIONS_FILE)
+    print(json.dumps({"ok": True, "path": str(USER_ACTIONS_FILE)}))
+
+
+ROUTES = CACHE_DIR / "learned-routes.jsonl"
+
+
+def learned_routes():
+    records = {}
+    if ROUTES.exists():
+        with ROUTES.open() as stream:
+            for line in stream:
+                try:
+                    rec = json.loads(line)
+                    phrase = rec["phrase"]
+                    if rec.get("removed"):
+                        records.pop(phrase, None)
+                    elif isinstance(phrase, str) and isinstance(rec.get("route"), str):
+                        rec["active"] = rec.get("source", "explicit") != "implicit" or int(rec.get("hits", 1)) >= 2
+                        records[phrase] = rec
+                except (KeyError, ValueError, TypeError):
+                    continue
+    return records
+
+
+def route_records(actions):
+    yield from learned_routes().values()
+    for action in actions:
+        for phrase in action["triggers"]:
+            yield dict(phrase=phrase, route="action:" + action["id"], source="action", active=True)
+
+
+def cmd_routes(args):
+    if args.subcmd == "routes":
+        print(json.dumps(list(route_records(load_config(False)["actions"]))))
+        return
+    phrase = " ".join(args.phrase.lower().split())
+    if not phrase or (hasattr(args, "route") and not args.route.strip()):
+        sys.exit("Missing phrase or route")
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with ROUTES.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        prev = learned_routes().get(phrase, {})
+        rec = dict(phrase=phrase, updated_at=int(time.time()))
+        if args.subcmd == "forget-route":
+            rec.update(removed=bool(prev))
+        else:
+            route = args.route.strip()
+            same = prev.get("route") == route
+            hits = int(prev.get("hits", 1)) + 1 if same else 1
+            source = args.source
+            if same and source == "implicit":
+                source = prev.get("source", source)
+            rec.update(route=route, hits=hits, source=source, active=source != "implicit" or hits >= 2)
+        print(json.dumps(rec), file=stream)
+    print(json.dumps(dict(ok=True, **rec)))
+
+
+def flat_item(item):
+    if not isinstance(item, dict):
+        return
+    action = item.pop("action", {})
+    if not isinstance(action, dict):
+        return
+    for key in ("runner", "target", "cmd", "blast", "args"):
+        if key in action:
+            item[key] = action[key]
+    if isinstance(item.get("keywords"), list):
+        item["keywords"] = " ".join(item["keywords"])
+    if isinstance(item.get("args"), dict):
+        item["args_json"] = json.dumps(item.pop("args"), allow_nan=False)
+    if not all(isinstance(item.get(k), str) and item[k].strip() for k in ("id", "kind", "title", "runner")):
+        return
+    if not (item.get("target") or item.get("cmd")) or item.get("blast", "reversible") not in VALID_BLAST:
+        return
+    if all(isinstance(v, (str, int, float)) for v in item.values()):
+        return json.dumps(item, allow_nan=False)
+
+
+def cmd_providers(args):
+    config = load_config(False)
+    if args.list:
+        print(json.dumps({k: config[k] for k in ("providers", "runners")}))
+        return
+    for provider in config["providers"]:
+        exe = Path(provider["path"])
+        try:
+            result = subprocess.run([str(exe)], cwd=exe.parent, timeout=1.2, check=True,
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in result.stdout.splitlines():
+            try:
+                item = flat_item(json.loads(line))
+                if item:
+                    print(item)
+            except (TypeError, ValueError, RecursionError):
+                continue
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="condenser-actions")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    sub.add_parser("dump").set_defaults(fn=cmd_dump)
+    sub.add_parser("dump-tsv").set_defaults(fn=cmd_dump_tsv)
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    sub.add_parser("validate").set_defaults(fn=cmd_validate)
+    sub.add_parser("aliases").set_defaults(fn=cmd_aliases)
+    sub.add_parser("init-user-config").set_defaults(fn=cmd_init_user_config)
+
+    providers = sub.add_parser("providers")
+    providers.add_argument("--list", action="store_true")
+    providers.set_defaults(fn=cmd_providers)
+    for name in ("learn-route", "forget-route", "routes"):
+        route = sub.add_parser(name)
+        route.set_defaults(fn=cmd_routes)
+        if name != "routes":
+            route.add_argument("phrase")
+        if name == "learn-route":
+            route.add_argument("route")
+            route.add_argument("--source", choices=("explicit", "agent", "implicit"), default="explicit")
+
+    pl = sub.add_parser("learn")
+    pl.add_argument("spoken")
+    pl.add_argument("target")
+    pl.add_argument("--source", choices=("explicit", "agent", "implicit"), default="explicit")
+    pl.set_defaults(fn=cmd_learn)
+
+    pf = sub.add_parser("forget")
+    pf.add_argument("spoken")
+    pf.set_defaults(fn=cmd_forget)
+
+    pr = sub.add_parser("run")
+    pr.add_argument("id")
+    pr.add_argument("--kind", choices=("action", "runner", "focus", "open", "play"), default="action")
+    pr.add_argument("--target", default="")
+    pr.add_argument("--arg", action="append", default=[])
+    pr.add_argument("--query", default="")
+    pr.add_argument("--stream", default="")
+    pr.add_argument("--confirm", action="store_true")
+    pr.set_defaults(fn=cmd_run)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

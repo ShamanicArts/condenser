@@ -1,0 +1,7 @@
+Package {
+    name: "condenser.index"
+    deps: [
+        Dep { name: "condenser.contract" }
+        Dep { name: "condenser.semantic" }
+    ]
+}

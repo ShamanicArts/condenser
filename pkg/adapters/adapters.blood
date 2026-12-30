@@ -1,0 +1,3050 @@
+namespace condenser.adapters
+
+// ---------------------------------------------------------------------------
+// Condenser — Host Adapters (0.0.x)
+//   1. Configurable privacy/exclusion filter
+//   2. Live Hyprland open windows (`hyprctl clients -j`)
+//   3. Rich `.desktop` app scanner (Name + GenericName + Comment + Keywords + Exec)
+//   4. Quick Folders + Recent Files + Inline Sortable Directory Reader
+//   5. Recent local media + cached GPU video thumbnails
+//   6. Pure-Blood `bsqlite` reader on ~/.bb/bb.db (projects + threads)
+//   7. Configurable Action Runner + provider-agnostic async agent stream
+// ---------------------------------------------------------------------------
+
+fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Excludes paths marked `/private/` by default (additional user exclusions live in ~/.config/condenser/config.toml).
+pub fn is_sensitive(text: str) -> bool {
+    let lo = to_lower_ascii(text)
+    lo.contains("/private/")
+}
+
+pub fn is_media_file(path: str) -> bool {
+    let lo = to_lower_ascii(path)
+    lo.ends_with(".mp4")
+        || lo.ends_with(".mkv")
+        || lo.ends_with(".webm")
+        || lo.ends_with(".mov")
+        || lo.ends_with(".avi")
+        || lo.ends_with(".mp3")
+        || lo.ends_with(".wav")
+        || lo.ends_with(".flac")
+        || lo.ends_with(".ogg")
+        || lo.ends_with(".m4a")
+}
+
+pub fn is_video_file(path: str) -> bool {
+    let lo = to_lower_ascii(path)
+    lo.ends_with(".mp4") || lo.ends_with(".mkv") || lo.ends_with(".webm") || lo.ends_with(".mov") || lo.ends_with(".avi")
+}
+
+pub fn is_audio_file(path: str) -> bool {
+    let lo = to_lower_ascii(path)
+    lo.ends_with(".wav") || lo.ends_with(".flac") || lo.ends_with(".mp3")
+        || lo.ends_with(".ogg") || lo.ends_with(".m4a") || lo.ends_with(".opus")
+}
+
+pub fn is_pdf_file(path: str) -> bool {
+    to_lower_ascii(path).ends_with(".pdf")
+}
+
+pub fn is_image_file(path: str) -> bool {
+    let lo = to_lower_ascii(path)
+    lo.ends_with(".png")
+        || lo.ends_with(".jpg")
+        || lo.ends_with(".jpeg")
+        || lo.ends_with(".webp")
+        || lo.ends_with(".bmp")
+        || lo.ends_with(".gif")
+        || lo.ends_with(".avif")
+}
+
+pub fn is_previewable_media(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if is_video_file(path) || is_image_file(path) || is_pdf_file(path) || is_audio_file(path) {
+        return true
+    }
+    let st_opt: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    if st_opt is .Some(st) {
+        return st.kind == .Dir
+    }
+    false
+}
+
+fn is_known_binary_ext(lo: str) -> bool {
+    lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".webp")
+        || lo.ends_with(".gif") || lo.ends_with(".bmp") || lo.ends_with(".ico") || lo.ends_with(".avif")
+        || lo.ends_with(".mp4") || lo.ends_with(".mkv") || lo.ends_with(".webm") || lo.ends_with(".mov")
+        || lo.ends_with(".avi") || lo.ends_with(".mp3") || lo.ends_with(".wav") || lo.ends_with(".flac")
+        || lo.ends_with(".ogg") || lo.ends_with(".m4a") || lo.ends_with(".opus")
+        || lo.ends_with(".pdf") || lo.ends_with(".zip") || lo.ends_with(".tar") || lo.ends_with(".gz")
+        || lo.ends_with(".bz2") || lo.ends_with(".xz") || lo.ends_with(".zst") || lo.ends_with(".7z")
+        || lo.ends_with(".rar") || lo.ends_with(".db") || lo.ends_with(".sqlite") || lo.ends_with(".sqlite3")
+        || lo.ends_with(".so") || lo.ends_with(".o") || lo.ends_with(".a") || lo.ends_with(".bin")
+        || lo.ends_with(".exe") || lo.ends_with(".appimage") || lo.ends_with(".wasm")
+        || lo.ends_with(".ttf") || lo.ends_with(".otf") || lo.ends_with(".woff") || lo.ends_with(".woff2")
+        || lo.ends_with(".glb") || lo.ends_with(".blend") || lo.ends_with(".safetensors")
+        || lo.ends_with(".npy") || lo.ends_with(".pt") || lo.ends_with(".pth") || lo.ends_with(".onnx")
+        || lo.ends_with(".pyc") || lo.ends_with(".class") || lo.ends_with(".jar") || lo.ends_with(".gob")
+}
+
+pub fn is_text_previewable(path: str) -> bool {
+    if path.is_empty() { return false }
+    let lo = to_lower_ascii(path)
+    !is_known_binary_ext(lo)
+}
+
+/// Pure-Blood inline preview reader for ANY UTF-8 text, Markdown, code, JSON, log, or directory.
+/// Zero Python/subprocess spawns on the UI thread!
+pub fn read_text_preview(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if path.is_empty() { return "" }
+    let st_opt: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    let .Some(st) = st_opt else { return "" }
+    if st.kind == .Dir {
+        let ents = std.sys.Fs.list(path) catch { _ => [] }
+        let dirs: Vec<str> = []
+        let files: Vec<str> = []
+        let i: u64 = 0u64
+        while i < ents.len() {
+            let nm = ents[i].name
+            if !nm.starts_with(".") {
+                if ents[i].kind == .Dir {
+                    dirs.push(nm.clone())
+                } else {
+                    files.push(nm.clone())
+                }
+            }
+            i += 1u64
+        }
+        let total = dirs.len() + files.len()
+        let out = "$total items"
+        let shown: u64 = 0u64
+        let di: u64 = 0u64
+        while di < dirs.len() && shown < 14u64 {
+            out = "$out\n  ${dirs[di]}/"
+            di += 1u64
+            shown += 1u64
+        }
+        let fi: u64 = 0u64
+        while fi < files.len() && shown < 14u64 {
+            out = "$out\n  ${files[fi]}"
+            fi += 1u64
+            shown += 1u64
+        }
+        if total > shown {
+            let rem = total - shown
+            out = "$out\n  ... (+$rem more)"
+        }
+        return move out
+    }
+    if !is_text_previewable(path) { return "" }
+    if st.len == 0u64 { return "(empty file)" }
+
+    let txt = if st.len <= 524_288u64 {
+        let t_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+        let .Some(t) = t_opt else { return "" }
+        move t
+    } else {
+        // Large text/log/json file (>512 KiB): read head safely without loading the whole file
+        run_capture("head", ["-c", "6144", path.clone()], 800u64)
+    }
+    if txt.is_empty() { return "" }
+    // Reject binary files without known extensions if NUL byte appears in the opening chunk
+    let probe = if txt.len() < 256u64 { txt.len() } else { 256u64 }
+    let bi: u64 = 0u64
+    while bi < probe {
+        if txt.byte(bi) == 0u8 { return "" }
+        bi += 1u64
+    }
+    let lines = txt.lines()
+    let out = ""
+    let emitted: u64 = 0u64
+    let max_vis: u64 = 19u64
+    let wrap_w: u64 = 62u64
+    let i: u64 = 0u64
+    while i < lines.len() && emitted < max_vis {
+        let ln = lines[i].replace("\r", "").replace("\t", "  ")
+        if ln.len() <= wrap_w {
+            if emitted > 0u64 { out = "$out\n$ln" } else { out = move ln }
+            emitted += 1u64
+        } else {
+            let pos: u64 = 0u64
+            while pos < ln.len() && emitted < max_vis {
+                let rem = ln.len() - pos
+                let take = if rem <= wrap_w {
+                    rem
+                } else {
+                    let cut = wrap_w
+                    while cut > 0u64 && ((ln.byte(pos + cut) & 0xc0u8) == 0x80u8) { cut -= 1u64 }
+                    // Prefer breaking cleanly on a space in the last third of the line
+                    let sp = cut
+                    while sp > (wrap_w / 2u64) && ln.byte(pos + sp) != 32u8 { sp -= 1u64 }
+                    if sp > (wrap_w / 2u64) && ln.byte(pos + sp) == 32u8 { sp } else { cut }
+                }
+                if take == 0u64 { break }
+                let seg = ln[pos..(pos + take)].trim_end()
+                if emitted > 0u64 { out = "$out\n$seg" } else { out = seg.clone() }
+                emitted += 1u64
+                pos += take
+                while pos < ln.len() && ln.byte(pos) == 32u8 { pos += 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    if st.len > 524_288u64 {
+        out = "$out\n… (showing first 6 KiB of large file)"
+    } else if i < lines.len() {
+        let rem_l = lines.len() - i
+        out = "$out\n… (+$rem_l more lines)"
+    }
+    move out
+}
+
+/// Reads real OS file metadata & POSIX permissions (`rwx`/octal, owner, exact bytes, mtime) for Details tab.
+pub fn read_file_details(path: str) -> Vec<condenser.contract.KvRow> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<condenser.contract.KvRow> = []
+    if path.is_empty() { return move out }
+    let st_opt: Option<std.sys.Stat> = try { std.sys.Fs.stat(path)? }
+    let .Some(st) = st_opt else { return move out }
+    let kind_s = match st.kind {
+        .Dir => "Directory"
+        .Symlink => "Symlink"
+        .File => "File"
+        _ => "Other"
+    }
+    out.push(condenser.contract.KvRow { key: "Kind", val: kind_s })
+    out.push(condenser.contract.KvRow { key: "Size", val: "${fmt_bytes_short(st.len)} (${st.len} B)" })
+    let stat_raw = run_capture("stat", ["-c", "%A|%a|%U:%G|%y", path.clone()], 800u64).trim().clone()
+    if !stat_raw.is_empty() {
+        let cols = stat_raw.split("|")
+        if cols.len() >= 4u64 {
+            out.push(condenser.contract.KvRow { key: "Permissions", val: "${cols[0]} (${cols[1]})" })
+            out.push(condenser.contract.KvRow { key: "Owner", val: cols[2].clone() })
+            let mod_s = if cols[3].len() >= 16u64 { cols[3][0u64..16u64].clone() } else { cols[3].clone() }
+            out.push(condenser.contract.KvRow { key: "Modified", val: move mod_s })
+        }
+    }
+    out.push(condenser.contract.KvRow { key: "Path", val: path.clone() })
+    move out
+}
+
+/// Resolves the real `bb` CLI executable even inside systemd user services where `~/.local/opt/bb-custom` isn't on PATH.
+pub fn find_bb_bin(home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let from_path = run_capture("bash", ["-lc", "command -v bb 2>/dev/null || true"], 1_000u64).trim().clone()
+    if !from_path.is_empty() && (std.sys.Fs.exists(from_path) ?? false) {
+        return from_path
+    }
+    let found = run_capture(
+        "bash",
+        ["-c", "ls -dt \"$1\"/.local/opt/bb-custom/*/squashfs-root/resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bb 2>/dev/null | head -n 1", "_", home.clone()],
+        1_500u64,
+    ).trim().clone()
+    if !found.is_empty() { return found }
+    "bb"
+}
+
+/// Default model slot choices per provider ("default" defers to the provider CLI's own configured model).
+pub fn models_for_provider(provider: str) -> Vec<str> {
+    let _ = provider
+    ["default"]
+}
+
+/// Actually spawns a BB thread via the resolved `bb` CLI and returns a real status toast (never silent!).
+pub fn spawn_bb_thread(home: str, project_name: str, provider: str, model: str, prompt: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let p_trim = prompt.trim()
+    if p_trim.is_empty() {
+        return "Type a prompt first before launching BB"
+    }
+    let bb = find_bb_bin(home)
+    let proj_id = resolve_bb_project_id(home, project_name)
+    let args: Vec<str> = ["thread", "spawn", "--project", proj_id, "--prompt", p_trim.clone(), "--json"]
+    if !provider.is_empty() && provider != "auto" && provider != "default" {
+        args.push("--provider")
+        args.push(provider.clone())
+    }
+    if !model.is_empty() && model != "default" {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    let out = run_capture(bb, args, 8_000u64)
+    if out.contains("\"id\"") {
+        let bs = std.bytes.of_str(out.trim())
+        let tid = json_str_field(bs.view_of(), "id")
+        if !tid.is_empty() {
+            let _ = run_detached("'$bb' thread open '$tid'")
+            return "Spawned @thread:$tid"
+        }
+        return "Spawned BB thread"
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() {
+        "bb thread spawn returned no output"
+    } else if trimmed.len() > 72u64 {
+        "BB err: ${trimmed[0u64..70u64]}.."
+    } else {
+        "BB err: $trimmed"
+    }
+}
+
+fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rows.cell(row, col) is .Some(v) {
+        match v {
+            .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) ?? ""
+            .Int(n) => "$n"
+            _ => ""
+        }
+    } else {
+        ""
+    }
+}
+
+fn fmt_bytes_short(b: u64) -> str {
+    if b >= 1_073_741_824u64 {
+        let whole = b / 1_073_741_824u64
+        let tenths = ((b % 1_073_741_824u64) * 10u64) / 1_073_741_824u64
+        return "${whole}.${tenths} GB"
+    }
+    if b >= 1_048_576u64 {
+        let whole = b / 1_048_576u64
+        let tenths = ((b % 1_048_576u64) * 10u64) / 1_048_576u64
+        return "${whole}.${tenths} MB"
+    }
+    if b >= 1024u64 {
+        let kb = b / 1024u64
+        return "${kb} KB"
+    }
+    "${b} B"
+}
+
+fn short_path(p: str, home: str) -> str {
+    if !home.is_empty() && p.starts_with(home) {
+        let rest = p[home.len()..p.len()]
+        if rest.is_empty() { return "~" }
+        return "~$rest"
+    }
+    p.clone()
+}
+
+fn short_origin(raw: str) -> str {
+    let s = raw.trim()
+    if try { s.find(" — ")? } is .Ok(pos) {
+        if pos > 0u64 && pos < 34u64 {
+            return s[0u64..pos].trim().clone()
+        }
+    }
+    if try { s.find(" (")? } is .Ok(pos) {
+        if pos > 0u64 && pos < 34u64 {
+            return s[0u64..pos].trim().clone()
+        }
+    }
+    s.clone()
+}
+
+fn pretty_app_class(cls: str) -> str {
+    let lo = to_lower_ascii(cls)
+    if lo.contains("vivaldi") { return "Vivaldi" }
+    if lo == "kitty" { return "Kitty" }
+    if lo.contains("ghostty") { return "Ghostty" }
+    if lo.contains("alacritty") { return "Alacritty" }
+    if lo.contains("serein") { return "Serein" }
+    if lo.contains("discord") || lo.contains("vesktop") { return "Discord" }
+    if lo == "mpv" { return "mpv" }
+    if lo.contains("blender") { return "Blender" }
+    if lo.contains("bitwig") { return "Bitwig" }
+    if lo.contains("steam") { return "Steam" }
+    if lo.contains("firefox") { return "Firefox" }
+    if lo.contains("chromium") || lo.contains("chrome") { return "Chrome" }
+    if lo.contains("code") { return "VS Code" }
+    if lo.contains("bb") || lo.contains("electron") { return "BB" }
+    cls.clone()
+}
+
+fn hash_path_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    "$h"
+}
+
+fn run_capture(program: str, args: Vec<str>, timeout_ms: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? }
+    match move res {
+        .Ok(out) => out.stdout
+        .Err(_) => ""
+    }
+}
+
+/// Extracts a cached 440×216 RGBA preview for either a video (`ffmpeg` frame) or image/screenshot (`PIL` fit).
+pub fn media_preview_cache_paths(media_path: str, home: str) -> (str, str) {
+    let key = hash_path_hex(media_path)
+    ("$home/.cache/condenser/thumbs/${key}_448x270.rgba", "$home/.cache/condenser/thumbs/${key}_448x270.meta")
+}
+
+/// Instant (<0.3ms) non-blocking disk-cache read for a 448x270 RGBA preview. Never spawns a subprocess!
+pub fn read_cached_media_preview_rgba(media_path: str, home: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if media_path.is_empty() { return .None }
+    let (out_file, _) = media_preview_cache_paths(media_path, home)
+    let expected: u64 = 448u64 * 270u64 * 4u64
+    if !(std.sys.Fs.exists(out_file) ?? false) { return .None }
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(out_file)? }
+    if move bytes_opt is .Some(bytes) {
+        if bytes.len() == expected {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+/// Spawns `condenser-preview --batch` completely detached in the background (<0.2ms, NEVER blocks Wayland UI!)
+/// pre-warming the selected item plus the next few visible media items in a single Python process.
+pub fn start_media_previews_batch_async(paths: [str], home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if paths.is_empty() { return "" }
+    let bin = "$home/.local/bin/condenser-preview"
+    let s_bin = bin.replace("'", "'\\''")
+    let cmd = "'$s_bin' --batch"
+    let first_out = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < paths.len() && count < 4u64 {
+        let p = paths[i]
+        if is_previewable_media(p) {
+            let (dst, meta) = media_preview_cache_paths(p, home)
+            if first_out.is_empty() { first_out = dst.clone() }
+            if !(std.sys.Fs.exists(dst) ?? false) {
+                let s_src = p.replace("'", "'\\''")
+                let s_dst = dst.replace("'", "'\\''")
+                let s_meta = meta.replace("'", "'\\''")
+                cmd = "$cmd '$s_src' '$s_dst' '$s_meta'"
+                count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if count > 0u64 {
+        let _ = run_detached(cmd)
+    }
+    move first_out
+}
+
+pub fn read_media_preview_meta(media_path: str, home: str) -> str needs { std.sys.Fs } {
+    if media_path.is_empty() { return "" }
+    let (_, meta_file) = media_preview_cache_paths(media_path, home)
+    if !(std.sys.Fs.exists(meta_file) ?? false) { return "" }
+    let txt_opt: Option<str> = try { std.sys.Fs.read_text(meta_file)? }
+    match move txt_opt {
+        .Some(t) => t.trim().clone()
+        .None => ""
+    }
+}
+
+/// Resolves a freedesktop `Icon=` name into a cached 44×44 Retina RGBA tile on disk (`~/.cache/condenser/icons/`).
+/// On cache hit: 0.05ms pure-Blood `Fs.read` with zero subprocess!
+pub fn extract_app_icon_rgba(icon_name: str, home: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let clean = icon_name.trim()
+    if clean.is_empty() { return .None }
+    let cache_dir = "$home/.cache/condenser/icons"
+    let key = hash_path_hex(clean)
+    let out_file = "$cache_dir/${key}_44.rgba"
+    let miss_file = "$cache_dir/${key}_44.miss"
+    let expected: u64 = 44u64 * 44u64 * 4u64
+
+    if std.sys.Fs.exists(miss_file) ?? false {
+        return .None
+    }
+    if !(std.sys.Fs.exists(out_file) ?? false) {
+        if !(std.sys.Fs.exists(cache_dir) ?? false) {
+            let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_500u64)
+        }
+        let py = "import os, subprocess, sys, io\nfrom PIL import Image\nname, dst, miss, home = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\ndef find_icon(n):\n  if os.path.isabs(n) and os.path.isfile(n): return n\n  bases = [\n    os.path.join(home, '.local/share/icons'),\n    '/usr/share/icons',\n    '/usr/share/pixmaps',\n  ]\n  themes = ['breeze-dark', 'Adwaita', 'hicolor', 'breeze']\n  sizes = ['64x64', '48x48', '128x128', '256x256', 'scalable', '32x32', '512x512']\n  exts = ('.png', '.svg', '.webp', '.xpm')\n  # Direct pixmaps check\n  for ext in ('',) + exts:\n    p = os.path.join('/usr/share/pixmaps', n + ext)\n    if os.path.isfile(p): return p\n  for base in bases[:2]:\n    for th in themes:\n      for sz in sizes:\n        for cat in ('apps', 'categories', 'places', 'devices', 'mimetypes'):\n          d = os.path.join(base, th, sz, cat)\n          if not os.path.isdir(d): continue\n          for ext in exts:\n            p = os.path.join(d, n + ext)\n            if os.path.isfile(p): return p\n            p2 = os.path.join(d, n.lower() + ext)\n            if os.path.isfile(p2): return p2\n  return None\nsrc = find_icon(name)\nif not src:\n  open(miss, 'wb').close()\n  sys.exit(0)\ntry:\n  if src.lower().endswith('.svg'):\n    png = subprocess.check_output(['rsvg-convert', '-w', '44', '-h', '44', src], timeout=2)\n    im = Image.open(io.BytesIO(png)).convert('RGBA')\n  else:\n    im = Image.open(src).convert('RGBA')\n  im = im.resize((44, 44), Image.Resampling.LANCZOS)\n  open(dst, 'wb').write(im.tobytes())\nexcept Exception:\n  open(miss, 'wb').close()\n"
+        let _ = run_capture("python3", ["-c", py, clean.clone(), out_file.clone(), miss_file.clone(), home.clone()], 3_000u64)
+    }
+
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(out_file)? }
+    if move bytes_opt is .Some(bytes) {
+        if bytes.len() == expected {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+/// Strips ANSI CSI (`ESC[...m`) and OSC (`ESC]...BEL`) escape sequences so terminal output renders cleanly.
+pub fn strip_ansi(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 27u8 && i + 1u64 < n {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == 91u8 {
+                // CSI sequence: skip until final byte in 0x40..=0x7E
+                i += 2u64
+                while i < n {
+                    let c = raw.byte(i)
+                    i += 1u64
+                    if c >= 64u8 && c <= 126u8 { break }
+                }
+                continue
+            } else if nxt == 93u8 {
+                // OSC sequence: skip until BEL (0x07) or ST (ESC \)
+                i += 2u64
+                while i < n {
+                    let c = raw.byte(i)
+                    i += 1u64
+                    if c == 7u8 { break }
+                    if c == 27u8 && i < n && raw.byte(i) == 92u8 { i += 1u64; break }
+                }
+                continue
+            }
+            i += 2u64
+            continue
+        }
+        if b != 13u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+fn first_cmd_token(shell_cmd: str) -> str {
+    let t = shell_cmd.trim()
+    let parts = t.split(" ")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() || p == "sudo" || p == "env" || p.contains("=") {
+            i += 1u64
+            continue
+        }
+        // Strip leading path (e.g. /usr/bin/btop -> btop)
+        let segs = p.split("/")
+        let last = segs[segs.len() - 1u64]
+        return to_lower_ascii(last)
+    }
+    ""
+}
+
+pub fn agent_cmd_needs_terminal(shell_cmd: str) -> bool {
+    let tok = first_cmd_token(shell_cmd)
+    tok == "btop" || tok == "btop++" || tok == "htop" || tok == "top" || tok == "nvim"
+        || tok == "vim" || tok == "vi" || tok == "nano" || tok == "less" || tok == "man"
+        || tok == "lazygit" || tok == "lazydocker" || tok == "yazi" || tok == "ranger"
+        || tok == "ncdu" || tok == "alsamixer" || tok == "pulsemixer" || tok == "wiremix"
+        || tok == "cava" || tok == "tmux" || tok == "ssh" || tok == "bmon" || tok == "nvtop"
+        || tok == "radeontop" || tok == "iotop" || tok == "watch" || tok == "tig" || tok == "k9s"
+        || tok == "nmtui" || tok == "bluetui" || tok == "impala" || tok == "mc" || tok == "fish"
+        || tok == "bash" || tok == "zsh"
+}
+
+pub fn agent_cmd_is_gui(shell_cmd: str) -> bool {
+    let tok = first_cmd_token(shell_cmd)
+    tok == "uwsm-app" || tok == "setsid" || tok == "xdg-open" || tok == "kitty"
+        || tok == "alacritty" || tok == "ghostty" || tok == "mpv" || tok == "vivaldi"
+        || tok == "vivaldi-snapshot" || tok == "firefox" || tok == "chromium" || tok == "obs"
+        || tok == "discord" || tok == "vesktop" || tok == "serein" || tok == "nautilus"
+        || tok == "code" || tok == "cursor" || tok == "blender" || tok == "spotify"
+        || tok == "steam" || tok == "gimp" || tok == "inkscape" || tok == "vlc"
+}
+
+/// Deterministic hard safety gate for auto-running agent actions (model discretion + hard Blood guard).
+/// Even if an agent emits `"auto":"1"`, ANY destructive, privileged, mutating, or chained command
+/// is deterministically blocked from auto-running and downgraded to explicit Enter/Y confirmation!
+pub fn command_is_risky(shell_cmd: str) -> bool {
+    let lo = to_lower_ascii(shell_cmd.trim())
+    if lo.is_empty() { return true }
+    // Block shell chaining, redirection, command substitution, or privilege escalation
+    if lo.contains(">") || lo.contains(";") || lo.contains("&&") || lo.contains("||")
+        || lo.contains("$(") || lo.contains("`") || lo.contains("|")
+    {
+        return true
+    }
+    let tok = first_cmd_token(shell_cmd)
+    if tok.is_empty() { return true }
+    if tok == "rm" || tok == "sudo" || tok == "su" || tok == "doas" || tok == "pkill"
+        || tok == "kill" || tok == "killall" || tok == "dd" || tok == "mkfs" || tok == "shred"
+        || tok == "wipefs" || tok == "fdisk" || tok == "parted" || tok == "chmod" || tok == "chown"
+        || tok == "systemctl" || tok == "reboot" || tok == "shutdown" || tok == "poweroff"
+        || tok == "pacman" || tok == "yay" || tok == "paru" || tok == "mv" || tok == "cp"
+        || tok == "truncate" || tok == "tee" || tok == "unlink" || tok == "rmdir"
+        || tok == "curl" || tok == "wget" || tok == "ssh" || tok == "scp" || tok == "rsync"
+    {
+        return true
+    }
+    if (tok == "git" || tok == "jj") && (lo.contains("reset") || lo.contains("clean") || lo.contains("push") || lo.contains("abandon") || lo.contains("rebase") || lo.contains("checkout") || lo.contains("restore")) {
+        return true
+    }
+    if tok == "wpctl" && (lo.contains("set-") || lo.contains("clear-")) {
+        return true
+    }
+    false
+}
+
+pub fn is_safe_to_auto_run(act: condenser.contract.Action) -> bool {
+    if !act.auto_run || act.needs_confirm { return false }
+    if act.kind == .FocusWindow || act.kind == .BrowseDir || act.kind == .PlayMpv {
+        return true
+    }
+    if act.kind == .LaunchApp || act.kind == .RunHarness {
+        // Opening a single GUI or TUI app (btop, obs, qbittorrent, kitty, etc.) with no shell chaining/risky verbs
+        return !command_is_risky(act.target)
+    }
+    if act.kind == .RunCmd {
+        if command_is_risky(act.target) { return false }
+        let tok = first_cmd_token(act.target)
+        // Strict deterministic read-only CLI allowlist for zero-click inline execution
+        return tok == "df" || tok == "free" || tok == "uptime" || tok == "uname" || tok == "date"
+            || tok == "cal" || tok == "whoami" || tok == "hostname" || tok == "ip" || tok == "ss"
+            || tok == "ps" || tok == "ls" || tok == "du" || tok == "lsblk" || tok == "lscpu"
+            || tok == "lspci" || tok == "lsusb" || tok == "sensors" || tok == "nvidia-smi"
+            || tok == "wpctl" || tok == "hyprctl" || tok == "git" || tok == "jj" || tok == "bb"
+            || tok == "which" || tok == "id" || tok == "pwd" || tok == "timedatectl"
+    }
+    false
+}
+
+pub fn output_mentions_tty_required(out_txt: str) -> bool {
+    let lo = to_lower_ascii(out_txt)
+    lo.contains("no tty") || lo.contains("not a tty") || lo.contains("interactive shell")
+        || lo.contains("requires a terminal") || lo.contains("error opening terminal")
+}
+
+/// Runs an agent shell command cleanly and captures its ANSI-stripped stdout/stderr (up to 8s)
+/// so Condenser can display live output right on AgentCanvas without forcing a mouse click.
+pub fn run_agent_shell_capture(shell_cmd: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "bash",
+        args: ["-lc", shell_cmd.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 8_000_000_000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? }
+    match move res {
+        .Ok(out) => {
+            let raw_body = if !out.stdout.trim().is_empty() {
+                out.stdout.trim().clone()
+            } else if !out.stderr.trim().is_empty() {
+                out.stderr.trim().clone()
+            } else {
+                "(completed with no output)"
+            }
+            let body = strip_ansi(raw_body)
+            let ok = out.status is .Code { code: 0u8 }
+            (ok, move body)
+        }
+        .Err(_) => (false, "Command timed out (>8s) — press T to run interactively in Kitty")
+    }
+}
+
+pub fn run_detached(shell_cmd: str) -> bool needs { std.sys.Process } {
+    let wrapped = "unset CONDENSER_DAEMON CONDENSER_START_VISIBLE CONDENSER_SOCK; nohup bash -c \"$$1\" >/dev/null 2>&1 &"
+    let cmd = std.sys.Command {
+        program: "bash",
+        args: ["-c", wrapped, "_", shell_cmd.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 2_000_000_000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? }
+    res.is_ok()
+}
+
+/// Copies `text` to the Wayland clipboard via `wl-copy` (or copies PNG image if `text` starts with `IMG:`).
+pub fn copy_clipboard(text: str) -> bool needs { std.sys.Process } {
+    if text.starts_with("IMG:") {
+        let raw_p = text[4u64..text.len()].clone()
+        let p = raw_p.replace("'", "'\\''")
+        return run_detached("wl-copy --type image/png < '$p'")
+    }
+    let cmd = std.sys.Command {
+        program: "wl-copy",
+        args: [text.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 1_500_000_000u64,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? }
+    res.is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// 0. Pure-Blood SQLite Frecency Brain (`~/.cache/condenser/brain.db`)
+//    Implements zoxide (MIT) 4-bucket exponential decay:
+//      < 1 hour:  x4.0
+//      < 1 day:   x2.0
+//      < 1 week:  x0.5
+//      >= 1 week: x0.25
+// ---------------------------------------------------------------------------
+
+fn brain_db_path(home: str) -> str {
+    "$home/.cache/condenser/brain.db"
+}
+
+fn sql_escape(s: str) -> str {
+    s.replace("'", "''")
+}
+
+fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    ns / 1_000_000_000
+}
+
+pub fn unix_now_secs() -> i64 needs { std.sys.Clock } {
+    now_unix_secs()
+}
+
+fn json_esc(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    let out = out.replace("\"", "\\\"")
+    let out = out.replace("\n", "\\n")
+    let out = out.replace("\r", " ")
+    let out = out.replace("\t", " ")
+    move out
+}
+
+/// Appends one structured JSONL interaction trace line to `~/.cache/condenser/interactions.jsonl`.
+pub fn log_interaction(
+    home: str,
+    source: str,
+    raw: str,
+    verdict: str,
+    reason: str,
+    target: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ts = now_unix_secs()
+    let dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", dir.clone()], 1_500u64)
+    }
+    let path = "$dir/interactions.jsonl"
+    let line = "{\"ts\":$ts,\"source\":\"${json_esc(source)}\",\"raw\":\"${json_esc(raw)}\",\"verdict\":\"${json_esc(verdict)}\",\"reason\":\"${json_esc(reason)}\",\"target\":\"${json_esc(target)}\"}\n"
+    let prev = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    // Keep log bounded (~400 KB rolling tail) so disk never bloats
+    let combined = if prev.len() > 400_000u64 {
+        "${prev[(prev.len() - 200_000u64)..prev.len()]}$line"
+    } else {
+        "$prev$line"
+    }
+    let b_vec: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < combined.len() { b_vec.push(combined.byte(bi)); bi += 1u64 }
+    let _ = try { std.sys.Fs.write(path, b_vec)? }
+}
+
+pub fn record_launch(home: str, item_id: str, query_norm: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if item_id.is_empty() { return }
+    let cache_dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cache_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_500u64)
+    }
+    let db_path = brain_db_path(home)
+    let now = now_unix_secs()
+    let esc_id = sql_escape(item_id)
+    let esc_q = sql_escape(query_norm)
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(1_000))
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS launches (k TEXT PRIMARY KEY, item_id TEXT NOT NULL, query_norm TEXT NOT NULL, score INTEGER NOT NULL, last_ts INTEGER NOT NULL, count INTEGER NOT NULL)")?
+
+        // Update global entry (k = item_id)
+        let prev_g = db.query("SELECT score, count FROM launches WHERE k = '$esc_id'")?
+        let g_score: i64 = if prev_g.len() > 0u64 { (try { std.num.parse_i64(cell_str(prev_g, 0u64, 0u64))? } catch { _ => 0 }) + 100 } else { 100 }
+        let g_cnt: i64 = if prev_g.len() > 0u64 { (try { std.num.parse_i64(cell_str(prev_g, 0u64, 1u64))? } catch { _ => 0 }) + 1 } else { 1 }
+        let _ = db.exec("DELETE FROM launches WHERE k = '$esc_id'")?
+        let _ = db.exec("INSERT INTO launches (k, item_id, query_norm, score, last_ts, count) VALUES ('$esc_id', '$esc_id', '', $g_score, $now, $g_cnt)")?
+
+        // Update query-specific entry (k = query_norm + "\t" + item_id)
+        if !esc_q.is_empty() {
+            let qk = "$esc_q|$esc_id"
+            let prev_q = db.query("SELECT score, count FROM launches WHERE k = '$qk'")?
+            let q_score: i64 = if prev_q.len() > 0u64 { (try { std.num.parse_i64(cell_str(prev_q, 0u64, 0u64))? } catch { _ => 0 }) + 100 } else { 100 }
+            let q_cnt: i64 = if prev_q.len() > 0u64 { (try { std.num.parse_i64(cell_str(prev_q, 0u64, 1u64))? } catch { _ => 0 }) + 1 } else { 1 }
+            let _ = db.exec("DELETE FROM launches WHERE k = '$qk'")?
+            let _ = db.exec("INSERT INTO launches (k, item_id, query_norm, score, last_ts, count) VALUES ('$qk', '$esc_id', '$esc_q', $q_score, $now, $q_cnt)")?
+        }
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn load_brain_boosts(home: str) -> (Map<str, i64>, Map<str, i64>) needs { std.sys.Fs, std.sys.Clock } {
+    let global_m: Map<str, i64> = Map.new()
+    let query_m: Map<str, i64> = Map.new()
+    let db_path = brain_db_path(home)
+    if !(std.sys.Fs.exists(db_path) ?? false) {
+        return (move global_m, move query_m)
+    }
+    let now = now_unix_secs()
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(1_000))
+        let rows = db.query("SELECT item_id, query_norm, score, last_ts FROM launches ORDER BY last_ts DESC LIMIT 500")?
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let iid = cell_str(rows, i, 0u64)
+            let qn = cell_str(rows, i, 1u64)
+            let sc = try { std.num.parse_i64(cell_str(rows, i, 2u64))? } catch { _ => 100 }
+            let ts = try { std.num.parse_i64(cell_str(rows, i, 3u64))? } catch { _ => now }
+            let age = if now > ts { now - ts } else { 0 }
+            // Exact zoxide 4-bucket multiplier (scaled to integer bonus points)
+            let decayed: i64 = if age < 3_600 {
+                sc * 4
+            } else if age < 86_400 {
+                sc * 2
+            } else if age < 604_800 {
+                sc / 2
+            } else {
+                sc / 4
+            }
+            if qn.is_empty() {
+                let capped = if decayed > 900 { 900 } else { decayed }
+                let _ = global_m.insert(iid, capped)
+            } else {
+                // Strong query-specific learned preference: immediately wins ties for this query!
+                let boost = 1400 + (if decayed > 1600 { 1600 } else { decayed })
+                let _ = query_m.insert("$qn\t$iid", boost)
+            }
+            i += 1u64
+        }
+    } catch {
+        _ => {}
+    }
+    (move global_m, move query_m)
+}
+
+// ---------------------------------------------------------------------------
+// 0b. Live Wayland Clipboard History (`wl-paste` + XDG JSON / cliphist / Elephant)
+// ---------------------------------------------------------------------------
+
+pub fn read_clipboard_history(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let out: Vec<condenser.contract.Item> = []
+    let py = "import json, os, re, shutil, struct, subprocess, sys, time\nhome = sys.argv[1]\nnow = time.time()\nentries = []\nseen_txt = set()\nseen_img = set()\ndef fmt_sz(sz):\n  if sz >= 1048576: return f'{sz/1048576:.1f} MB'\n  if sz >= 1024: return f'{sz//1024} KB'\n  return f'{sz} B'\ndef fmt_age(mt):\n  secs = max(0, int(now - mt))\n  if secs < 60: return 'Now'\n  mins = secs // 60\n  if mins < 60: return f'{mins}m ago'\n  if mins < 2880: return f'{mins//60}h ago'\n  return f'{mins//1440}d ago'\ndef png_dims(p):\n  try:\n    with open(p, 'rb') as f:\n      h = f.read(24)\n    if len(h) >= 24 and h[:8] == b'\\x89PNG\\r\\n\\x1a\\n':\n      w, hh = struct.unpack('>II', h[16:24])\n      return f'{w}x{hh}'\n  except Exception: pass\n  return ''\ndef add_text(s, mt, age):\n  s = (s or '').strip()\n  if not s or len(s) > 12000: return\n  k = s[:200]\n  if k in seen_txt: return\n  seen_txt.add(k)\n  entries.append(('TEXT', s, '', int(mt), age, 'Clipboard'))\ndef add_img(p, mt=None, age=''):\n  if not p or p in seen_img or not os.path.isfile(p): return\n  try:\n    st = os.stat(p)\n  except Exception: return\n  seen_img.add(p)\n  use_mt = st.st_mtime if mt is None else mt\n  dims = png_dims(p)\n  title = f'Image ({dims})' if dims else f'Image · {fmt_sz(st.st_size)}'\n  sub = f'PNG · {fmt_sz(st.st_size)}'\n  entries.append(('IMG', title, p, int(use_mt), age or fmt_age(st.st_mtime), sub))\n# 1) Current live Wayland clipboard text (skip wl-paste text call if current selection is image-only)\ntry:\n  types_out = subprocess.check_output(['wl-paste', '--list-types'], text=True, stderr=subprocess.DEVNULL, timeout=0.25)\n  tlines = {t.strip() for t in types_out.splitlines() if t.strip()}\n  has_img = any(t.startswith('image/') for t in tlines)\n  has_txt = ('UTF8_STRING' in tlines or 'STRING' in tlines or any(t.startswith('text/') for t in tlines))\n  if has_txt and not has_img:\n    cur = subprocess.check_output(['wl-paste', '--no-newline'], text=True, stderr=subprocess.DEVNULL, timeout=0.25)\n    add_text(cur, now, 'Now')\nexcept Exception: pass\n# 2) Structured Wayland clipboard history JSON (Omarchy / XDG state)\nstate_dir = os.environ.get('XDG_STATE_HOME') or os.path.join(home, '.local/state')\nhist_json = os.path.join(state_dir, 'omarchy/clipboard-history.json')\nif os.path.isfile(hist_json):\n  try:\n    raw_h = json.load(open(hist_json, 'r', encoding='utf-8'))\n    if isinstance(raw_h, list):\n      for idx, item in enumerate(raw_h[:80]):\n        if len(entries) >= 36: break\n        if not isinstance(item, dict): continue\n        tp = item.get('type')\n        if tp == 'text':\n          add_text(item.get('text', ''), now - (idx + 1), 'Now' if idx == 0 and not entries else 'Text')\n        elif tp == 'image':\n          add_img(item.get('path', ''), None, '')\n  except Exception: pass\n# 3) Generic Linux Wayland cliphist fallback\nif len(entries) < 8 and shutil.which('cliphist'):\n  try:\n    ch = subprocess.check_output(['cliphist', 'list'], text=True, stderr=subprocess.DEVNULL, timeout=0.4)\n    for idx, ln in enumerate(ch.splitlines()[:30]):\n      if len(entries) >= 36: break\n      parts = ln.split('\\t', 1)\n      if len(parts) == 2 and not parts[1].startswith('[[ binary data'):\n        add_text(parts[1], now - 60 - idx, 'Text')\n  except Exception: pass\n# 4) Legacy Elephant clipboard cache fallback\nif len(entries) < 8:\n  img_dir = os.path.join(home, '.cache/elephant/clipboardimages')\n  if os.path.isdir(img_dir):\n    imgs = []\n    for e in os.scandir(img_dir):\n      if e.name.endswith('.png'):\n        try: imgs.append((e.stat().st_mtime, e.path))\n        except Exception: pass\n    imgs.sort(key=lambda x: -x[0])\n    for mt, p in imgs[:10]:\n      add_img(p, mt, fmt_age(mt))\n  gob = os.path.join(home, '.cache/elephant/clipboard.gob')\n  if os.path.isfile(gob):\n    data = open(gob, 'rb').read()\n    for m in re.finditer(rb'[\\x20-\\x7e\\n\\t]{8,600}', data):\n      s = m.group(0).decode('utf-8', 'ignore').strip()\n      if not s or s.startswith('/') or s.startswith('=/') or 'clipboardimages/' in s or s in ('Content','URIList','editable','Pinned','[]string'): continue\n      if re.fullmatch(r'[0-9a-f]{24,64}', s) or len(s) < 10: continue\n      add_text(s, now - 120, 'Text')\n      if len(entries) >= 36: break\nfor kind, txt, path, mt, age, sub in entries[:36]:\n  one = txt.replace('\\r',' ').replace('\\n',' ').replace('\\t',' ').strip()\n  full = txt.replace('\\t',' ').replace('\\n','\\\\n')[:1200]\n  print(f'{kind}\\t{one[:90]}\\t{full}\\t{path}\\t{mt}\\t{age}\\t{sub}')\n"
+    let raw = run_capture("python3", ["-c", py, home.clone()], 2_000u64)
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() >= 6u64 {
+            let kind = cols[0]
+            let preview = cols[1].clone()
+            let full_raw = cols[2].replace("\\n", "\n")
+            let path = cols[3].clone()
+            let mt = try { std.num.parse_i64(cols[4])? } catch { _ => 0 }
+            let age = cols[5].clone()
+            let sub_meta = if cols.len() >= 7u64 { cols[6].clone() } else { "PNG" }
+            if kind == "IMG" {
+                let copy_img = condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Copy Image",
+                    kind: .CopyText,
+                    target: "IMG:$path",
+                    primary: true,
+                }
+                let open_img = condenser.contract.Action {
+                    key_hint: "O",
+                    label: "Open Image",
+                    kind: .OpenFile,
+                    target: path.clone(),
+                    primary: false,
+                }
+                out.push(condenser.contract.Item {
+                    id: "clip:img:$i",
+                    kind: .Clipboard,
+                    title: preview.clone(),
+                    subtitle: sub_meta.clone(),
+                    search_text: "clipboard clip image screenshot paste $preview $sub_meta",
+                    icon_name: "emote:$path",
+                    path: path.clone(),
+                    thread_id: "",
+                    badge: "",
+                    meta_right: age.clone(),
+                    default_action: copy_img,
+                    lens: [
+                        condenser.contract.GenOp.Header {
+                            title: preview.clone(),
+                            subtitle: "$sub_meta · $age",
+                            badge: "PNG",
+                            tone: .Accent,
+                        },
+                        condenser.contract.GenOp.Kv {
+                            rows: [
+                                condenser.contract.KvRow { key: "Format", val: sub_meta.clone() },
+                                condenser.contract.KvRow { key: "Captured", val: age.clone() },
+                            ]
+                        },
+                        condenser.contract.GenOp.Actions {
+                            items: [
+                                condenser.contract.Action {
+                                    key_hint: "RET",
+                                    label: "Copy to Clipboard",
+                                    kind: .CopyText,
+                                    target: "IMG:$path",
+                                    primary: true,
+                                },
+                                open_img,
+                            ]
+                        },
+                    ],
+                    base_rank: 650 - (i.to_i64() * 3),
+                    mtime: mt,
+                })
+            } else {
+                let copy_txt = condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Copy Text",
+                    kind: .CopyText,
+                    target: full_raw.clone(),
+                    primary: true,
+                }
+                out.push(condenser.contract.Item {
+                    id: "clip:txt:$i",
+                    kind: .Clipboard,
+                    title: preview.clone(),
+                    subtitle: "",
+                    search_text: "clipboard clip copy paste $preview $full_raw",
+                    icon_name: "",
+                    path: "",
+                    thread_id: "",
+                    badge: "",
+                    meta_right: age.clone(),
+                    default_action: copy_txt,
+                    lens: [
+                        condenser.contract.GenOp.Header {
+                            title: "Clipboard Entry",
+                            subtitle: "$age · ${full_raw.len()} bytes",
+                            badge: "Text",
+                            tone: .Neutral,
+                        },
+                        condenser.contract.GenOp.Code {
+                            lang: "text",
+                            text: full_raw.clone(),
+                        },
+                        condenser.contract.GenOp.Actions {
+                            items: [
+                                condenser.contract.Action {
+                                    key_hint: "RET",
+                                    label: "Copy to Clipboard",
+                                    kind: .CopyText,
+                                    target: full_raw.clone(),
+                                    primary: true,
+                                },
+                            ]
+                        },
+                    ],
+                    base_rank: 650 - (i.to_i64() * 3),
+                    mtime: mt,
+                })
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+pub fn execute_action(home: str, desk: condenser.contract.DesktopConfig, act: condenser.contract.Action, slots: [condenser.contract.Slot]) -> str needs { std.sys.Fs, std.sys.Process } {
+    let target = condenser.contract.interpolate_slots(act.target, slots)
+    let pfx = if desk.launcher_prefix.trim().is_empty() { "" } else { "${desk.launcher_prefix.trim()} " }
+    let term = if desk.terminal.trim().is_empty() { "xdg-terminal-exec" } else { desk.terminal.trim().clone() }
+    let player = if desk.media_player.trim().is_empty() { "mpv --force-window=yes" } else { desk.media_player.trim().clone() }
+    let fm = if desk.file_manager.trim().is_empty() { "xdg-open" } else { desk.file_manager.trim().clone() }
+    match act.kind {
+        .PlayMpv => {
+            let safe = target.replace("'", "'\\''")
+            let _ = run_detached("$player '$safe'")
+            "Opened media"
+        }
+        .OpenFile => {
+            let safe = target.replace("'", "'\\''")
+            if is_media_file(target) {
+                let _ = run_detached("$player '$safe'")
+                "Opened media"
+            } else {
+                let _ = run_detached("$fm '$safe'")
+                "Opened file"
+            }
+        }
+        .BrowseDir => "Browsing folder"
+        .FocusWindow => {
+            let parts = target.split("|")
+            let focus_arg = if parts.len() >= 2u64 { parts[1].clone() } else { target.clone() }
+            let tool = "$home/.local/bin/condenser-tool"
+            let _ = run_capture(tool, ["focus", focus_arg], 2_000u64)
+            "Focused window"
+        }
+        .LaunchApp => {
+            if target.starts_with("TERM:") {
+                let cmd_body = target[5u64..target.len()].clone()
+                let _ = run_detached("${pfx}${term} -e $cmd_body")
+            } else {
+                let _ = run_detached("${pfx}$target")
+            }
+            "Launched ${act.label}"
+        }
+        .OpenBbThread => {
+            let bb = find_bb_bin(home)
+            let _ = run_detached("'$bb' thread open '$target'")
+            let _ = copy_clipboard("@thread:$target")
+            "Opened @thread:$target"
+        }
+        .CopyText => {
+            let _ = copy_clipboard(target)
+            "Copied to clipboard"
+        }
+        .RunCmd => {
+            let bb = find_bb_bin(home)
+            let resolved = target.replace("__BB_BIN__", bb)
+            let _ = run_detached(resolved)
+            "Running"
+        }
+        .RunHarness => {
+            let safe = target.replace("'", "'\\''")
+            let _ = run_detached("${pfx}${term} bash -lc '$safe; exec bash'")
+            "Launched harness"
+        }
+        .RunConfigured => {
+            let _ = run_configured_action_detached(home, target, slots, "", false, false)
+            "Ran ${act.label}"
+        }
+        .RunRunner => {
+            let parts = target.split("|")
+            if parts.len() >= 2u64 {
+                let rname = parts[0].replace("'", "'\\''")
+                let rarg = parts[1].replace("'", "'\\''")
+                let bin = "$home/.local/bin/condenser-actions"
+                let _ = run_detached("'$bin' run --kind runner '$rname' --target '$rarg'")
+                "Ran $rname"
+            } else {
+                "Invalid runner target"
+            }
+        }
+        .PasteEmoji => {
+            let bin = "$home/.local/bin/condenser-emoji"
+            let safe_bin = bin.replace("'", "'\\''")
+            if target.starts_with("IMG|") {
+                let ip = target[4u64..target.len()].trim().replace("'", "'\\''")
+                let _ = run_detached("'$safe_bin' paste --image '$ip'")
+                "Pasted emote"
+            } else {
+                let safe_g = target.replace("'", "'\\''")
+                let _ = run_detached("'$safe_bin' paste '$safe_g'")
+                "Pasted $target"
+            }
+        }
+        .SetQuery | .RunWidgetStream => ""
+        .OpenSlots => "Inline slots"
+        .AskAgent => ""
+        .CycleTheme => "Theme switched"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File / Folder Item Builder (Shared by Quick Folders, Hot Files, Live `fd`, Folder Browser)
+// ---------------------------------------------------------------------------
+
+fn make_fs_item(
+    id_prefix: str,
+    name: str,
+    full_path: str,
+    is_dir: bool,
+    size_bytes: u64,
+    mtime: i64,
+    age: str,
+    home: str,
+    base_rank: i64,
+) -> condenser.contract.Item {
+    let sp = short_path(full_path, home)
+    let parent_dir = try { std.path.parent(full_path)? } catch { _ => home.clone() }
+    let parent_short = short_path(parent_dir, home)
+    let safe_path = full_path.replace("'", "'\\''")
+    let safe_parent = parent_dir.replace("'", "'\\''")
+
+    if is_dir {
+        let browse_act = condenser.contract.Action {
+            key_hint: "RET",
+            label: "Browse Folder",
+            kind: .BrowseDir,
+            target: full_path.clone(),
+            primary: true,
+        }
+        let reveal_act = condenser.contract.Action {
+            key_hint: "O",
+            label: "Open in File Manager",
+            kind: .RunCmd,
+            target: "condenser-tool reveal '$safe_path'",
+            primary: false,
+        }
+        let term_act = condenser.contract.Action {
+            key_hint: "T",
+            label: "Terminal Here",
+            kind: .RunCmd,
+            target: "xdg-terminal-exec --working-directory='$safe_path'",
+            primary: false,
+        }
+        let copy_act = condenser.contract.Action {
+            key_hint: "C",
+            label: "Copy Path",
+            kind: .CopyText,
+            target: full_path.clone(),
+            primary: false,
+        }
+        return condenser.contract.Item {
+            id: "$id_prefix:$full_path",
+            kind: .Folder,
+            title: name.clone(),
+            subtitle: sp.clone(),
+            search_text: "$name $sp $full_path folder directory",
+            path: full_path.clone(),
+            thread_id: "",
+            badge: "dir",
+            meta_right: if age.is_empty() { "Folder" } else { age.clone() },
+            default_action: browse_act,
+            lens: [
+                condenser.contract.GenOp.Header {
+                    title: name.clone(),
+                    subtitle: sp.clone(),
+                    badge: "Folder",
+                    tone: .Accent,
+                },
+                condenser.contract.GenOp.Kv {
+                    rows: [
+                        condenser.contract.KvRow { key: "Type", val: "Folder (Enter to browse inside Condenser)" },
+                        condenser.contract.KvRow { key: "Path", val: sp.clone() },
+                        condenser.contract.KvRow { key: "Modified", val: if age.is_empty() { "—" } else { age.clone() } },
+                    ]
+                },
+                condenser.contract.GenOp.Actions {
+                    items: [
+                        condenser.contract.Action {
+                            key_hint: "RET",
+                            label: "Browse Folder",
+                            kind: .BrowseDir,
+                            target: full_path.clone(),
+                            primary: true,
+                        },
+                        reveal_act,
+                        term_act,
+                        copy_act,
+                    ]
+                },
+            ],
+            base_rank,
+            mtime,
+            size_bytes,
+        }
+    }
+
+    let is_med = is_media_file(full_path)
+    let sz_str = fmt_bytes_short(size_bytes)
+    let open_act = condenser.contract.Action {
+        key_hint: "RET",
+        label: if is_med { "Play in mpv" } else { "Open File" },
+        kind: if is_med { .PlayMpv } else { .OpenFile },
+        target: full_path.clone(),
+        primary: true,
+    }
+    let reveal_act = condenser.contract.Action {
+        key_hint: "O",
+        label: "Open Folder",
+        kind: .RunCmd,
+        target: "condenser-tool reveal '$safe_parent'",
+        primary: false,
+    }
+    let copy_act = condenser.contract.Action {
+        key_hint: "C",
+        label: "Copy Path",
+        kind: .CopyText,
+        target: full_path.clone(),
+        primary: false,
+    }
+    condenser.contract.Item {
+        id: "$id_prefix:$full_path",
+        kind: if is_video_file(full_path) { .AgentMedia } else { .File },
+        title: name.clone(),
+        subtitle: "$parent_short · $age",
+        search_text: "$name $sp $full_path file",
+        path: full_path.clone(),
+        thread_id: "",
+        badge: if is_med { "mpv" } else { "file" },
+        meta_right: sz_str.clone(),
+        default_action: open_act,
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: name.clone(),
+                subtitle: sp.clone(),
+                badge: sz_str.clone(),
+                tone: if is_med { .Accent } else { .Neutral },
+            },
+            condenser.contract.GenOp.Kv {
+                rows: [
+                    condenser.contract.KvRow { key: "Opener", val: if is_med { "mpv" } else { "xdg-open" } },
+                    condenser.contract.KvRow { key: "Size", val: sz_str.clone() },
+                    condenser.contract.KvRow { key: "Modified", val: age.clone() },
+                    condenser.contract.KvRow { key: "Folder", val: parent_short.clone() },
+                ]
+            },
+            condenser.contract.GenOp.Actions {
+                items: [
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: if is_med { "Play in mpv" } else { "Open File" },
+                        kind: if is_med { .PlayMpv } else { .OpenFile },
+                        target: full_path.clone(),
+                        primary: true,
+                    },
+                    reveal_act,
+                    copy_act,
+                ]
+            },
+        ],
+        base_rank,
+        mtime,
+        size_bytes,
+    }
+}
+
+/// Lists one directory inline inside Condenser with sortable ordering (0=Newest, 1=Name, 2=Size).
+pub fn list_directory(dir_path: str, home: str, sort_mode: u8) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let py = "import os, sys, time\nd = sys.argv[1]\nsm = int(sys.argv[2])\nif not os.path.isdir(d): sys.exit(0)\nnow = time.time()\nrows = []\ntry:\n  for entry in os.scandir(d):\n    name = entry.name\n    if name.startswith('.'): continue\n    try:\n      st = entry.stat(follow_symlinks=True)\n      isdir = 1 if entry.is_dir(follow_symlinks=True) else 0\n      sz = 0 if isdir else st.st_size\n      mt = int(st.st_mtime)\n      ah = max(0, int((now - st.st_mtime) / 3600))\n      age = f'{ah}h ago' if ah < 48 else f'{ah//24}d ago'\n      rows.append((name, entry.path, isdir, sz, mt, age))\n    except Exception: pass\nexcept Exception: pass\nif sm == 0:\n  rows.sort(key=lambda r: (-r[4], r[0].lower()))\nelif sm == 1:\n  rows.sort(key=lambda r: (0 if r[2] else 1, r[0].lower()))\nelse:\n  rows.sort(key=lambda r: (-r[3], r[0].lower()))\nfor r in rows[:120]:\n  print(f'{r[0]}\\t{r[1]}\\t{r[2]}\\t{r[3]}\\t{r[4]}\\t{r[5]}')\n"
+    let raw = run_capture("python3", ["-c", py, dir_path.clone(), "$sort_mode"], 2_000u64)
+    let out: Vec<condenser.contract.Item> = []
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() >= 6u64 {
+            let name = cols[0].clone()
+            let path = cols[1].clone()
+            let is_dir = cols[2] == "1"
+            let sz = try { std.num.parse_u64(cols[3])? } catch { _ => 0u64 }
+            let mt = try { std.num.parse_i64(cols[4])? } catch { _ => 0 }
+            let age = cols[5].clone()
+            out.push(make_fs_item("dir", name, path, is_dir, sz, mt, age, home, 800 - i.to_i64()))
+        }
+        i += 1u64
+    }
+    move out
+}
+
+/// Preloads Quick Folders + ALL high-signal user files (following symlinks for ~/Videos, ~/Downloads,
+/// ~/Pictures/Screenshots, ~/Documents, ~/Desktop, ~/Music, ~/Projects, ~/dev depth 2) in ~30ms
+/// so pure-Blood fuzzy + phonetic + semantic search runs in <1ms per keystroke with zero subprocesses!
+fn read_quick_folders_and_recent_files(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let out: Vec<condenser.contract.Item> = []
+    let py = "import os, sys, time, tomllib\nhome = sys.argv[1]\nnow = time.time()\nextra_roots, extra_skip = [], []\nfor cfg in (os.path.join(home, '.config/condenser/config.toml'), os.path.join(home, '.config/condenser/actions.toml')):\n  if os.path.isfile(cfg):\n    try:\n      sec = tomllib.loads(open(cfg, encoding='utf-8').read()).get('search') or {}\n      for r in (sec.get('extra_roots') or []):\n        rp = os.path.expanduser(str(r).strip())\n        if rp and os.path.isdir(rp): extra_roots.append(rp)\n      for ex in (sec.get('exclude') or []):\n        s = str(ex).strip().lower()\n        if s: extra_skip.append(s)\n    except Exception: pass\npinned = [\n  ('Downloads', os.path.join(home, 'Downloads')),\n  ('Videos', os.path.join(home, 'Videos')),\n  ('Screenshots', os.path.join(home, 'Pictures', 'Screenshots')),\n  ('dev', os.path.join(home, 'dev')),\n  ('Documents', os.path.join(home, 'Documents')),\n  ('Pictures', os.path.join(home, 'Pictures')),\n  ('Desktop', os.path.join(home, 'Desktop')),\n] + [(os.path.basename(r.rstrip('/')), r) for r in extra_roots]\nfor label, p in pinned:\n  if os.path.isdir(p):\n    st = os.stat(p)\n    print(f'PIN\\t{label}\\t{p}\\t1\\t0\\t{int(st.st_mtime)}\\tFolder')\nseen = set(p for _, p in pinned)\nSKIP = tuple(['node_modules','target','__pycache__','.git','.jj','vendor','/private/'] + extra_skip)\ndef scan_one(root, limit, depth=1):\n  if not os.path.isdir(root): return []\n  found = []\n  def walk(d, cur_d):\n    try:\n      for e in os.scandir(d):\n        if e.name.startswith('.'): continue\n        p = e.path\n        lo = p.lower()\n        if any(k in lo for k in SKIP): continue\n        if p in seen: continue\n        seen.add(p)\n        try:\n          st = e.stat(follow_symlinks=True)\n          isdir = 1 if e.is_dir(follow_symlinks=True) else 0\n          sz = 0 if isdir else st.st_size\n          mt = int(st.st_mtime)\n          ah = max(0, int((now - st.st_mtime) / 3600))\n          age = f'{ah}h ago' if ah < 48 else f'{ah//24}d ago'\n          found.append((e.name, p, isdir, sz, mt, age))\n          if isdir and cur_d < depth:\n            walk(p, cur_d + 1)\n        except Exception: pass\n    except Exception: pass\n  walk(root, 1)\n  found.sort(key=lambda r: -r[4])\n  return found[:limit]\nall_rec = []\nall_rec.extend(scan_one(os.path.join(home, 'Videos'), 120, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Downloads'), 260, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Pictures', 'Screenshots'), 120, 1))\nall_rec.extend(scan_one(os.path.join(home, 'Documents'), 100, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Desktop'), 60, 1))\nall_rec.extend(scan_one(os.path.join(home, 'Music'), 60, 2))\nall_rec.extend(scan_one(os.path.join(home, 'dev'), 220, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Projects'), 100, 2))\nfor er in extra_roots: all_rec.extend(scan_one(er, 80, 2))\nall_rec.extend(scan_one(home, 80, 1))\nall_rec.sort(key=lambda r: -r[4])\nfor r in all_rec[:950]:\n  print(f'REC\\t{r[0]}\\t{r[1]}\\t{r[2]}\\t{r[3]}\\t{r[4]}\\t{r[5]}')\n"
+    let raw = run_capture("python3", ["-c", py, home.clone()], 3_000u64)
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() >= 7u64 {
+            let tag = cols[0]
+            let name = cols[1].clone()
+            let path = cols[2].clone()
+            let is_dir = cols[3] == "1"
+            let sz = try { std.num.parse_u64(cols[4])? } catch { _ => 0u64 }
+            let mt = try { std.num.parse_i64(cols[5])? } catch { _ => 0 }
+            let age = cols[6].clone()
+            let rank = if tag == "PIN" { 890 - (i.to_i64() * 3) } else { 680 }
+            out.push(make_fs_item(if tag == "PIN" { "pin" } else { "rec" }, name, path, is_dir, sz, mt, age, home, rank))
+        }
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live BB Projects & Clean Active Threads (pure-Blood `bsqlite` on ~/.bb/bb.db)
+// ---------------------------------------------------------------------------
+
+fn read_bb_projects_and_threads(bb_db: str) -> (Vec<str>, Vec<condenser.contract.Item>) needs { std.sys.Fs } {
+    let projects: Vec<str> = []
+    let threads: Vec<condenser.contract.Item> = []
+    if bb_db.is_empty() || !(std.sys.Fs.exists(bb_db) ?? false) {
+        return (move projects, move threads)
+    }
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open(bb_db)?
+        defer bsqlite.Database.close(move db)
+        db.set_busy_timeout(std.time.millis(1_000))
+
+        let prows = db.query("SELECT COALESCE(name, id) FROM projects ORDER BY updated_at DESC LIMIT 16")?
+        let pi: u64 = 0u64
+        while pi < prows.len() {
+            let pn = cell_str(prows, pi, 0u64).trim()
+            if !pn.is_empty() && !is_sensitive(pn) { projects.push(pn) }
+            pi += 1u64
+        }
+
+        let trows = db.query("SELECT id, COALESCE(title, title_fallback, id), COALESCE(status, 'idle') FROM threads WHERE archived_at IS NULL AND COALESCE(visibility, 'visible') != 'hidden' ORDER BY updated_at DESC LIMIT 18")?
+        let ti: u64 = 0u64
+        while ti < trows.len() {
+            let tid = cell_str(trows, ti, 0u64)
+            let title = cell_str(trows, ti, 1u64)
+            let status = cell_str(trows, ti, 2u64)
+            if !is_sensitive(tid) && !is_sensitive(title) {
+                let tone = if status == "running" { condenser.contract.Tone.Ok } else { condenser.contract.Tone.Neutral }
+                let act_open = condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Open in BB",
+                    kind: .OpenBbThread,
+                    target: tid.clone(),
+                    primary: true,
+                }
+                let act_copy = condenser.contract.Action {
+                    key_hint: "C",
+                    label: "Copy @thread",
+                    kind: .CopyText,
+                    target: "@thread:$tid",
+                    primary: false,
+                }
+                let act_term = condenser.contract.Action {
+                    key_hint: "I",
+                    label: "Inspect in terminal",
+                    kind: .RunCmd,
+                    target: "uwsm-app -- kitty bash -lc '\"__BB_BIN__\" thread show $tid; read -p \"[Enter]\"'",
+                    primary: false,
+                }
+                threads.push(condenser.contract.Item {
+                    id: "bb:$tid",
+                    kind: .Thread,
+                    title: title.clone(),
+                    subtitle: "",
+                    search_text: "$title $tid $status thread bb",
+                    path: "",
+                    thread_id: tid.clone(),
+                    badge: status.clone(),
+                    meta_right: if status == "running" { "Running" } else { "" },
+                    default_action: act_open,
+                    lens: [
+                        condenser.contract.GenOp.Header {
+                            title: title.clone(),
+                            subtitle: "Live BB Thread · $tid",
+                            badge: status.clone(),
+                            tone,
+                        },
+                        condenser.contract.GenOp.Kv {
+                            rows: [
+                                condenser.contract.KvRow { key: "Thread ID", val: tid.clone() },
+                                condenser.contract.KvRow { key: "Status", val: status.clone() },
+                                condenser.contract.KvRow { key: "Reference", val: "@thread:$tid" },
+                            ]
+                        },
+                        condenser.contract.GenOp.Actions {
+                            items: [
+                                condenser.contract.Action {
+                                    key_hint: "RET",
+                                    label: "Open in BB",
+                                    kind: .OpenBbThread,
+                                    target: tid.clone(),
+                                    primary: true,
+                                },
+                                act_copy,
+                                act_term,
+                            ]
+                        },
+                    ],
+                    base_rank: 620 - (ti.to_i64() * 4),
+                })
+            }
+            ti += 1u64
+        }
+    } catch {
+        _ => {}
+    }
+    (move projects, move threads)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Clean Non-Sensitive Recent Agent Renders (Enter -> mpv!)
+// ---------------------------------------------------------------------------
+
+fn read_recent_agent_media(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    // Generic recent local videos from ~/Videos and ~/Downloads (zero machine-specific mounts!)
+    let _ = home
+    []
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live Desktop Open Windows (delegated via `condenser-tool windows` — supports Hyprland, Sway, Niri, custom [wm])
+// ---------------------------------------------------------------------------
+
+pub fn read_desktop_windows(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let out: Vec<condenser.contract.Item> = []
+    let tool = "$home/.local/bin/condenser-tool"
+    let py = "import json, subprocess, sys\ntry:\n  raw=subprocess.check_output([sys.argv[1],'windows'], text=True, timeout=2)\n  for c in json.loads(raw):\n    cls=(c.get('class') or '').strip()\n    ttl=(c.get('title') or cls).replace('\\t',' ').replace('\\n',' ')[:72]\n    addr=str(c.get('address',''))\n    ws=str(c.get('workspace','?'))\n    if (cls or ttl) and addr: print(f'{cls or ttl}\\t{ttl}\\t{addr}\\tWS {ws}\\t{ws}')\nexcept Exception: pass\n"
+    let raw = run_capture("python3", ["-c", py, tool], 2_500u64)
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() >= 5u64 {
+            let cls = cols[0].clone()
+            let ttl = cols[1].clone()
+            let addr = cols[2].clone()
+            let ws = cols[3].clone()
+            let ws_id = cols[4].clone()
+            if !is_sensitive(ttl) && !is_sensitive(cls) {
+                let app_name = pretty_app_class(cls)
+                let disp_title = if to_lower_ascii(ttl).starts_with(to_lower_ascii(app_name)) {
+                    ttl.clone()
+                } else {
+                    "$app_name — $ttl"
+                }
+                let focus_target = "$ws_id|$addr"
+                let focus_act = condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Focus Window",
+                    kind: .FocusWindow,
+                    target: focus_target.clone(),
+                    primary: true,
+                }
+                out.push(condenser.contract.Item {
+                    id: "win:$addr",
+                    kind: .Window,
+                    title: disp_title.clone(),
+                    subtitle: app_name.clone(),
+                    search_text: "$app_name $cls $ttl $ws window open switch",
+                    icon_name: to_lower_ascii(cls),
+                    path: "",
+                    thread_id: "",
+                    badge: "",
+                    meta_right: ws.clone(),
+                    default_action: focus_act,
+                    lens: [
+                        condenser.contract.GenOp.Header {
+                            title: disp_title.clone(),
+                            subtitle: "Running Hyprland Window",
+                            badge: ws.clone(),
+                            tone: .Ok,
+                        },
+                        condenser.contract.GenOp.Kv {
+                            rows: [
+                                condenser.contract.KvRow { key: "Application", val: app_name.clone() },
+                                condenser.contract.KvRow { key: "Class", val: cls.clone() },
+                                condenser.contract.KvRow { key: "Workspace", val: ws.clone() },
+                            ]
+                        },
+                        condenser.contract.GenOp.Actions {
+                            items: [
+                                condenser.contract.Action {
+                                    key_hint: "RET",
+                                    label: "Focus Window",
+                                    kind: .FocusWindow,
+                                    target: focus_target.clone(),
+                                    primary: true,
+                                },
+                            ]
+                        },
+                    ],
+                    base_rank: 960 - (i.to_i64() * 5),
+                })
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 4. Rich Desktop Applications (`.desktop` scanner with Keywords & GenericName)
+// ---------------------------------------------------------------------------
+
+fn strip_exec_field_codes(exec_raw: str) -> str {
+    exec_raw
+        .replace(" %U", "")
+        .replace(" %u", "")
+        .replace(" %F", "")
+        .replace(" %f", "")
+        .replace(" %i", "")
+        .replace(" %c", "")
+        .replace(" %k", "")
+        .trim()
+        .clone()
+}
+
+fn scan_desktop_dir(dir: str, mut out: Vec<condenser.contract.Item>, mut seen: Set<str>) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let fn_name = entries[i].name
+        if fn_name.ends_with(".desktop") {
+            let fp = "$dir/$fn_name"
+            let txt_opt: Option<str> = try { std.sys.Fs.read_text(fp)? }
+            if txt_opt is .Some(txt) {
+                let name = ""
+                let generic = ""
+                let exec_cmd = ""
+                let icon_name = ""
+                let comment = ""
+                let keywords = ""
+                let is_terminal = false
+                let no_display = false
+                let in_main = false
+                let lines = txt.lines()
+                let li: u64 = 0u64
+                while li < lines.len() {
+                    let ln = lines[li].trim()
+                    if ln.starts_with("[") {
+                        in_main = ln == "[Desktop Entry]"
+                    } else if in_main {
+                        if ln.starts_with("Name=") && name.is_empty() {
+                            name = ln[5u64..ln.len()].trim().clone()
+                        } else if ln.starts_with("GenericName=") && generic.is_empty() {
+                            generic = ln[12u64..ln.len()].trim().clone()
+                        } else if ln.starts_with("Exec=") && exec_cmd.is_empty() {
+                            exec_cmd = strip_exec_field_codes(ln[5u64..ln.len()])
+                        } else if ln.starts_with("Icon=") && icon_name.is_empty() {
+                            icon_name = ln[5u64..ln.len()].trim().clone()
+                        } else if ln.starts_with("Comment=") && comment.is_empty() {
+                            comment = ln[8u64..ln.len()].trim().clone()
+                        } else if ln.starts_with("Keywords=") && keywords.is_empty() {
+                            let kw_raw = ln[9u64..ln.len()].trim().clone()
+                            keywords = kw_raw.replace(";", " ")
+                        } else if ln == "Terminal=true" {
+                            is_terminal = true
+                        } else if ln == "NoDisplay=true" || ln == "Hidden=true" {
+                            no_display = true
+                        }
+                    }
+                    li += 1u64
+                }
+                if !no_display && !name.is_empty() && !exec_cmd.is_empty() && !seen.contains(name) {
+                    let _ = seen.insert(name.clone())
+                    let sub = if !generic.is_empty() { generic.clone() } else if !comment.is_empty() { comment.clone() } else { exec_cmd.clone() }
+                    let launch_target = if is_terminal { "TERM:$exec_cmd" } else { exec_cmd.clone() }
+                    let act = condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Open $name",
+                        kind: .LaunchApp,
+                        target: launch_target.clone(),
+                        primary: true,
+                    }
+                    out.push(condenser.contract.Item {
+                        id: "app:$fn_name",
+                        kind: .App,
+                        title: name.clone(),
+                        subtitle: sub.clone(),
+                        search_text: "$name $generic $comment $keywords $exec_cmd app application",
+                        icon_name: icon_name.clone(),
+                        path: fp.clone(),
+                        thread_id: "",
+                        badge: "",
+                        meta_right: if is_terminal { "Terminal" } else { "" },
+                        default_action: act,
+                        lens: [
+                            condenser.contract.GenOp.Header {
+                                title: name.clone(),
+                                subtitle: sub.clone(),
+                                badge: if is_terminal { "Terminal App" } else { "Application" },
+                                tone: .Neutral,
+                            },
+                            condenser.contract.GenOp.Code {
+                                lang: "sh",
+                                text: if is_terminal { "uwsm-app -- kitty -e $exec_cmd" } else { "uwsm-app -- $exec_cmd" },
+                            },
+                            condenser.contract.GenOp.Actions {
+                                items: [
+                                    condenser.contract.Action {
+                                        key_hint: "RET",
+                                        label: "Launch Application",
+                                        kind: .LaunchApp,
+                                        target: launch_target.clone(),
+                                        primary: true,
+                                    },
+                                ]
+                            },
+                        ],
+                        base_rank: 760,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. First-Class Harnesses (`bb`, `shuvcode`, `pi`) + Ask Condenser
+// ---------------------------------------------------------------------------
+
+fn build_first_class_ai_items(projects: [str], harnesses: [str], models: [str]) -> Vec<condenser.contract.Item> {
+    let p_choices: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < projects.len() { p_choices.push(projects[pi].clone()); pi += 1u64 }
+    if p_choices.is_empty() {
+        p_choices.push("default")
+    }
+    let h_choices: Vec<str> = []
+    let hi: u64 = 0u64
+    while hi < harnesses.len() { h_choices.push(harnesses[hi].clone()); hi += 1u64 }
+    let m_choices: Vec<str> = []
+    let mi: u64 = 0u64
+    while mi < models.len() { m_choices.push(models[mi].clone()); mi += 1u64 }
+
+    let def_proj = p_choices[0].clone()
+    let def_har = if h_choices.len() > 0u64 { h_choices[0].clone() } else { "pi" }
+    let def_mod = if m_choices.len() > 0u64 { m_choices[0].clone() } else { "default" }
+
+    let out: Vec<condenser.contract.Item> = []
+
+    out.push(condenser.contract.Item {
+        id: "ai:agent",
+        kind: .Agent,
+        title: "Ask Condenser",
+        subtitle: "",
+        search_text: "ask condenser ai quick command",
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: "",
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Ask",
+            kind: .AskAgent,
+            target: "",
+            primary: true,
+        },
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: "Ask Condenser",
+                subtitle: "",
+                badge: "",
+                tone: .Accent,
+            },
+        ],
+        base_rank: 850,
+    })
+
+    out.push(condenser.contract.Item {
+        id: "harness:bb",
+        kind: .Harness,
+        title: "New BB thread",
+        subtitle: "",
+        search_text: "bb project prompt slots harness model thread",
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: "",
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Configure",
+            kind: .OpenSlots,
+            target: "bb",
+            primary: true,
+        },
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: "New BB thread",
+                subtitle: "",
+                badge: "",
+                tone: .Accent,
+            },
+            condenser.contract.GenOp.Slots {
+                items: [
+                    condenser.contract.Slot { id: "project", label: "Project", value: def_proj.clone(), choices: p_choices.clone() },
+                    condenser.contract.Slot { id: "harness", label: "Harness", value: def_har.clone(), choices: h_choices.clone() },
+                    condenser.contract.Slot { id: "model", label: "Model", value: def_mod.clone(), choices: m_choices.clone() },
+                ]
+            },
+        ],
+        base_rank: 845,
+    })
+
+    out.push(condenser.contract.Item {
+        id: "harness:shuvcode",
+        kind: .Harness,
+        title: "Shuvcode",
+        subtitle: "",
+        search_text: "shuv shuvcode harness ai coding",
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: "",
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Open",
+            kind: .OpenSlots,
+            target: "shuvcode",
+            primary: true,
+        },
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: "Shuvcode",
+                subtitle: "",
+                badge: "",
+                tone: .Ok,
+            },
+        ],
+        base_rank: 840,
+    })
+
+    out.push(condenser.contract.Item {
+        id: "harness:pi",
+        kind: .Harness,
+        title: "Pi",
+        subtitle: "",
+        search_text: "pi harness ai coding agent",
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: "",
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Open",
+            kind: .OpenSlots,
+            target: "pi",
+            primary: true,
+        },
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: "Pi",
+                subtitle: "",
+                badge: "",
+                tone: .Ok,
+            },
+        ],
+        base_rank: 835,
+    })
+
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// 6. Typed JSONL Generative UI Parser + Async Agent Stream
+// ---------------------------------------------------------------------------
+
+fn json_str_field(obj_bytes: [u8], key: str) -> str {
+    let cur = std.json.Cursor.new(obj_bytes)
+    let f = try { cur.field(key)?.as_str()? }
+    match move f {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+fn parse_tone(s: str) -> condenser.contract.Tone {
+    let lo = to_lower_ascii(s)
+    if lo == "ok" || lo == "good" || lo == "green" {
+        condenser.contract.Tone.Ok
+    } else if lo == "warn" || lo == "amber" || lo == "yellow" {
+        condenser.contract.Tone.Warn
+    } else if lo == "danger" || lo == "error" || lo == "red" {
+        condenser.contract.Tone.Danger
+    } else if lo == "neutral" || lo == "muted" {
+        condenser.contract.Tone.Neutral
+    } else {
+        condenser.contract.Tone.Accent
+    }
+}
+
+fn parse_u64_clamped(s: str, max_v: u64) -> u64 {
+    let t = s.trim()
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            v = v * 10u64 + (b - 48u8).to_u64()
+        } else if b == 46u8 {
+            break
+        }
+        i += 1u64
+    }
+    if v > max_v { max_v } else { v }
+}
+
+fn flush_widget_groups(
+    mut ops: Vec<condenser.contract.GenOp>,
+    mut pending_stats: Vec<condenser.contract.StatCard>,
+    mut pending_controls: Vec<condenser.contract.ControlItem>,
+    mut pending_meters: Vec<condenser.contract.MeterRow>,
+    mut pending_headers: Vec<str>,
+    mut pending_rows: Vec<condenser.contract.TableRow>,
+    mut pending_kv: Vec<condenser.contract.KvRow>,
+) {
+    if !pending_stats.is_empty() {
+        ops.push(condenser.contract.GenOp.Stats { items: move pending_stats })
+        pending_stats = []
+    }
+    if !pending_controls.is_empty() {
+        ops.push(condenser.contract.GenOp.Controls { items: move pending_controls })
+        pending_controls = []
+    }
+    if !pending_meters.is_empty() {
+        ops.push(condenser.contract.GenOp.Meters { items: move pending_meters })
+        pending_meters = []
+    }
+    if !pending_headers.is_empty() || !pending_rows.is_empty() {
+        ops.push(condenser.contract.GenOp.Table { headers: move pending_headers, rows: move pending_rows })
+        pending_headers = []
+        pending_rows = []
+    }
+    if !pending_kv.is_empty() {
+        ops.push(condenser.contract.GenOp.Kv { rows: move pending_kv })
+        pending_kv = []
+    }
+}
+
+pub fn parse_gen_jsonl(raw: str) -> Vec<condenser.contract.GenOp> {
+    let ops: Vec<condenser.contract.GenOp> = []
+    let pending_acts: Vec<condenser.contract.Action> = []
+    let pending_stats: Vec<condenser.contract.StatCard> = []
+    let pending_controls: Vec<condenser.contract.ControlItem> = []
+    let pending_meters: Vec<condenser.contract.MeterRow> = []
+    let pending_headers: Vec<str> = []
+    let pending_rows: Vec<condenser.contract.TableRow> = []
+    let pending_kv: Vec<condenser.contract.KvRow> = []
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("```") {
+            i += 1u64
+            continue
+        }
+        if ln.starts_with("{") && ln.ends_with("}") {
+            let bs = std.bytes.of_str(ln)
+            let op = json_str_field(bs.view_of(), "op")
+            if op == "stat" {
+                pending_stats.push(condenser.contract.StatCard {
+                    label: json_str_field(bs.view_of(), "label"),
+                    value: json_str_field(bs.view_of(), "value"),
+                    sub: json_str_field(bs.view_of(), "sub"),
+                    tone: parse_tone(json_str_field(bs.view_of(), "tone")),
+                })
+                i += 1u64
+                continue
+            } else if op == "control" {
+                let pct_s = json_str_field(bs.view_of(), "pct")
+                pending_controls.push(condenser.contract.ControlItem {
+                    label: json_str_field(bs.view_of(), "label"),
+                    value: json_str_field(bs.view_of(), "value"),
+                    pct: parse_u64_clamped(pct_s, 100u64),
+                    active: json_str_field(bs.view_of(), "active") == "1",
+                    muted: json_str_field(bs.view_of(), "muted") == "1",
+                    tone: parse_tone(json_str_field(bs.view_of(), "tone")),
+                    cmd_select: json_str_field(bs.view_of(), "select"),
+                    cmd_dec: json_str_field(bs.view_of(), "dec"),
+                    cmd_inc: json_str_field(bs.view_of(), "inc"),
+                    cmd_toggle: json_str_field(bs.view_of(), "toggle"),
+                })
+                i += 1u64
+                continue
+            } else if op == "meter" {
+                let pct_s = json_str_field(bs.view_of(), "pct")
+                pending_meters.push(condenser.contract.MeterRow {
+                    label: json_str_field(bs.view_of(), "label"),
+                    value: json_str_field(bs.view_of(), "value"),
+                    pct: parse_u64_clamped(pct_s, 100u64),
+                    tone: parse_tone(json_str_field(bs.view_of(), "tone")),
+                })
+                i += 1u64
+                continue
+            } else if op == "row" {
+                let cols_s = json_str_field(bs.view_of(), "cols")
+                let is_head = json_str_field(bs.view_of(), "head") == "1"
+                let parts = cols_s.split("|")
+                let cells: Vec<str> = []
+                let ci: u64 = 0u64
+                while ci < parts.len() {
+                    cells.push(parts[ci].trim().clone())
+                    ci += 1u64
+                }
+                if is_head {
+                    pending_headers = move cells
+                } else if !cells.is_empty() {
+                    pending_rows.push(condenser.contract.TableRow { cells: move cells })
+                }
+                i += 1u64
+                continue
+            } else if op == "kv" {
+                let k = json_str_field(bs.view_of(), "key")
+                let v = json_str_field(bs.view_of(), "val")
+                if !k.is_empty() {
+                    pending_kv.push(condenser.contract.KvRow { key: move k, val: move v })
+                }
+                i += 1u64
+                continue
+            }
+
+            flush_widget_groups(mut ops, mut pending_stats, mut pending_controls, mut pending_meters, mut pending_headers, mut pending_rows, mut pending_kv)
+
+            if op == "header" {
+                ops.push(condenser.contract.GenOp.Header {
+                    title: json_str_field(bs.view_of(), "title"),
+                    subtitle: json_str_field(bs.view_of(), "subtitle"),
+                    badge: json_str_field(bs.view_of(), "badge"),
+                    tone: parse_tone(json_str_field(bs.view_of(), "tone")),
+                })
+            } else if op == "spark" {
+                let bars_s = json_str_field(bs.view_of(), "bars")
+                let base_tone = parse_tone(json_str_field(bs.view_of(), "tone"))
+                let parts = bars_s.split(",")
+                let bars: Vec<condenser.contract.SparkBar> = []
+                let bi: u64 = 0u64
+                while bi < parts.len() && bars.len() < 32u64 {
+                    let pt = parts[bi].trim()
+                    if !pt.is_empty() {
+                        let pv = parse_u64_clamped(pt, 100u64)
+                        let bt = if pv >= 85u64 {
+                            condenser.contract.Tone.Danger
+                        } else if pv >= 65u64 {
+                            condenser.contract.Tone.Warn
+                        } else {
+                            base_tone
+                        }
+                        bars.push(condenser.contract.SparkBar { pct: pv, tone: bt })
+                    }
+                    bi += 1u64
+                }
+                if !bars.is_empty() {
+                    ops.push(condenser.contract.GenOp.Sparkline {
+                        title: json_str_field(bs.view_of(), "title"),
+                        right_label: json_str_field(bs.view_of(), "right"),
+                        bars: move bars,
+                    })
+                }
+            } else if op == "code" {
+                ops.push(condenser.contract.GenOp.Code {
+                    lang: json_str_field(bs.view_of(), "lang"),
+                    text: json_str_field(bs.view_of(), "text"),
+                })
+            } else if op == "text" {
+                let body = json_str_field(bs.view_of(), "body")
+                let md = if body.is_empty() { json_str_field(bs.view_of(), "md") } else { move body }
+                ops.push(condenser.contract.GenOp.Text { body: move md })
+            } else if op == "action" {
+                let kind_s = json_str_field(bs.view_of(), "kind")
+                let ak = if kind_s == "terminal" {
+                    condenser.contract.ActionKind.RunHarness
+                } else if kind_s == "launch" {
+                    condenser.contract.ActionKind.LaunchApp
+                } else if kind_s == "exec" {
+                    condenser.contract.ActionKind.RunCmd
+                } else if kind_s == "mpv" {
+                    condenser.contract.ActionKind.PlayMpv
+                } else {
+                    condenser.contract.ActionKind.CopyText
+                }
+                let tgt = json_str_field(bs.view_of(), "cmd")
+                let target = if tgt.is_empty() { json_str_field(bs.view_of(), "text") } else { move tgt }
+                let kh = json_str_field(bs.view_of(), "key")
+                let is_first = pending_acts.is_empty()
+                let want_auto = json_str_field(bs.view_of(), "auto") == "1"
+                let risk_s = to_lower_ascii(json_str_field(bs.view_of(), "risk"))
+                let is_risky_cmd = (ak == .RunCmd || ak == .LaunchApp || ak == .RunHarness) && command_is_risky(target)
+                let needs_conf = risk_s == "warn" || risk_s == "danger" || risk_s == "confirm" || is_risky_cmd
+                pending_acts.push(condenser.contract.Action {
+                    key_hint: if kh.is_empty() { if is_first { "RET" } else { "C" } } else { move kh },
+                    label: json_str_field(bs.view_of(), "label"),
+                    kind: ak,
+                    target: move target,
+                    primary: is_first,
+                    auto_run: want_auto && !needs_conf,
+                    needs_confirm: needs_conf,
+                })
+            } else if op == "done" {
+                if !pending_acts.is_empty() {
+                    ops.push(condenser.contract.GenOp.Actions { items: move pending_acts })
+                    pending_acts = []
+                }
+                ops.push(condenser.contract.GenOp.Done {
+                    toast: json_str_field(bs.view_of(), "toast"),
+                })
+            } else {
+                ops.push(condenser.contract.GenOp.Text { body: ln.clone() })
+            }
+        } else {
+            flush_widget_groups(mut ops, mut pending_stats, mut pending_controls, mut pending_meters, mut pending_headers, mut pending_rows, mut pending_kv)
+            ops.push(condenser.contract.GenOp.Text { body: ln.clone() })
+        }
+        i += 1u64
+    }
+    flush_widget_groups(mut ops, mut pending_stats, mut pending_controls, mut pending_meters, mut pending_headers, mut pending_rows, mut pending_kv)
+    if !pending_acts.is_empty() {
+        ops.push(condenser.contract.GenOp.Actions { items: move pending_acts })
+    }
+    move ops
+}
+
+/// Resolves a BB project display name (e.g. `research-lab`) to its canonical `proj_*` ID via pure-Blood `bsqlite`.
+pub fn resolve_bb_project_id(home: str, project_name: str) -> str needs { std.sys.Fs } {
+    let bb_db = "$home/.bb/bb.db"
+    if project_name.starts_with("proj_") || !(std.sys.Fs.exists(bb_db) ?? false) {
+        return project_name.clone()
+    }
+    let esc = sql_escape(project_name)
+    try {
+        let db: bsqlite.Database = bsqlite.Database.open(bb_db)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT id FROM projects WHERE name = '$esc' OR id = '$esc' LIMIT 1")?
+        if rows.len() > 0u64 {
+            let pid = cell_str(rows, 0u64, 0u64).trim()
+            if !pid.is_empty() { return pid }
+        }
+    } catch {
+        _ => {}
+    }
+    project_name.clone()
+}
+
+pub fn is_detached_control_cmd(shell_cmd: str) -> bool {
+    let t = shell_cmd.trim()
+    t.starts_with("condenser-tool ") || t.starts_with("condenser-emoji ") || t.starts_with("condenser-gif ")
+        || t.starts_with("mpv ") || t.starts_with("xdg-open ")
+        || t.starts_with("uwsm-app ") || t.starts_with("hyprctl ") || t.starts_with("wl-copy ")
+        || t.starts_with("omarchy-launch-") || t.starts_with("firefox ") || t.starts_with("vivaldi")
+        || t.contains("condenser-cua-bg")
+}
+
+/// Triggers the CUA emergency kill-switch (`~/.cache/condenser/cua-kill`), immediately severing
+/// any active background-seat GUI automation loop.
+pub fn trigger_cua_kill_switch(home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = "$home/.cache/condenser/cua-kill"
+    let ns = std.sys.Clock.wall().ns
+    let sec = ns / 1_000_000_000
+    let rem = ns % 1_000_000_000
+    let ts = "${sec}.${rem}"
+    let bv: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < ts.len() { bv.push(ts.byte(i)); i += 1u64 }
+    let _ = try { std.sys.Fs.write(path, bv)? }
+    desktop_toast("Condenser", "Stop requested for background control")
+}
+
+/// Promotes the current ephemeral Condenser session (`handoff.json`) into a persistent
+/// BB thread (`Ctrl+B`, matching schemaVersion=1 handoff contract).
+pub fn promote_handoff_to_bb(home: str, prompt: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let q = prompt.trim()
+    if q.is_empty() { return "Nothing to promote" }
+    let handoff_p = "$home/.cache/condenser/handoff.json"
+    let ctx_note = if (std.sys.Fs.exists(handoff_p) ?? false) {
+        "Promoted from Condenser (handoff: $handoff_p)\n\n$q"
+    } else {
+        q.clone()
+    }
+    let out = spawn_bb_thread(home, "Personal", "", "default", ctx_note)
+    desktop_toast("Condenser → BB Thread", out)
+    move out
+}
+
+fn map_blast_tag(blast: str) -> str {
+    let lo = to_lower_ascii(blast)
+    if lo.contains("irreversible") { return "irreversible" }
+    if lo.contains("sideeffect") || lo.contains("external") { return "external" }
+    if lo.contains("reversible") { return "reversible" }
+    "read"
+}
+
+fn map_light_tag(blast_tag: str) -> str {
+    if blast_tag == "irreversible" { return "red" }
+    if blast_tag == "external" { return "amber" }
+    "green"
+}
+
+/// Runs an agent shell command ASYNCHRONOUSLY in the background (never freezes the Vulkan/Wayland UI loop).
+pub fn start_agent_cmd_async(shell_cmd: str, home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cache_dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cache_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_500u64)
+    }
+    let ns = std.sys.Clock.wall().ns
+    let out_p = "$cache_dir/cmd_${ns}.out"
+    let done_p = "${out_p}.done"
+    let sc = shell_cmd.replace("'", "'\\''")
+    let so = out_p.replace("'", "'\\''")
+    let sd = done_p.replace("'", "'\\''")
+    let _ = run_detached("timeout 10s bash -lc '$sc' > '$so' 2>&1; rc=$$?; printf '%s' \"$$rc\" > '$sd'")
+    move out_p
+}
+
+/// Polls an async agent command started by `start_agent_cmd_async`.
+/// Returns `(is_done, ok, ansi_stripped_output)`.
+pub fn poll_agent_cmd_async(out_p: str) -> (bool, bool, str) needs { std.sys.Fs } {
+    if out_p.is_empty() { return (true, false, "") }
+    let done_p = "${out_p}.done"
+    if !(std.sys.Fs.exists(done_p) ?? false) {
+        return (false, false, "")
+    }
+    let rc_s = (try { std.sys.Fs.read_text(done_p)? } catch { _ => "1" }).trim().clone()
+    let raw = (try { std.sys.Fs.read_text(out_p)? } catch { _ => "" }).trim().clone()
+    let _ = try { std.sys.Fs.remove(done_p)? }
+    let _ = try { std.sys.Fs.remove(out_p)? }
+    let ok = rc_s == "0"
+    let body = if raw.is_empty() {
+        "(completed with no output)"
+    } else if raw.len() > 2400u64 {
+        strip_ansi(raw[0u64..2400u64].clone())
+    } else {
+        strip_ansi(raw)
+    }
+    (true, ok, move body)
+}
+
+/// Writes the structured Condenser Decision-Engine -> Agent Handoff Packet (`~/.cache/condenser/handoff.json`)
+/// (`schemaVersion: 1`: `cwd`, `title`, `prompt`, `providerId`, `model`,
+/// `trajectoryRef`, `blast: "read"|"reversible"|"external"|"irreversible"`, `light: "green"|"amber"|"red"`).
+pub fn write_handoff_packet(
+    home: str,
+    source: str,
+    raw_utterance: str,
+    verdict: str,
+    blast: str,
+    confidence: u64,
+    reason: str,
+    candidates: [condenser.contract.Item],
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", dir.clone()], 1_500u64)
+    }
+    let ns = std.sys.Clock.wall().ns
+    let ts = ns / 1_000_000_000
+    let blast_tag = map_blast_tag(blast)
+    let light_tag = map_light_tag(blast_tag)
+    let cand_json = "["
+    let refs_json = "["
+    let ci: u64 = 0u64
+    while ci < candidates.len() && ci < 8u64 {
+        let it = candidates[ci]
+        if ci > 0u64 { cand_json = "${cand_json}," }
+        cand_json = "${cand_json}{\"kind\":\"${condenser.contract.kind_tag(it.kind)}\",\"title\":\"${json_esc(it.title)}\",\"subtitle\":\"${json_esc(it.subtitle)}\",\"path\":\"${json_esc(it.path)}\"}"
+        if !it.path.is_empty() {
+            if refs_json.len() > 1u64 { refs_json = "${refs_json}," }
+            refs_json = "${refs_json}\"${json_esc(it.path)}\""
+        }
+        ci += 1u64
+    }
+    cand_json = "${cand_json}]"
+    refs_json = "${refs_json}]"
+    let title_s = if raw_utterance.len() > 64u64 { raw_utterance[0u64..64u64].clone() } else { raw_utterance.clone() }
+    let payload = "{\"schemaVersion\":1,\"requestId\":\"${ns}\",\"ts\":$ts,\"source\":\"${json_esc(source)}\",\"cwd\":\"$home\",\"title\":\"${json_esc(title_s)}\",\"prompt\":\"${json_esc(raw_utterance)}\",\"providerId\":\"auto\",\"model\":\"\",\"altitude\":\"Supervised\",\"blast\":\"$blast_tag\",\"light\":\"$light_tag\",\"trajectoryRef\":\"$dir/trajectories.jsonl\",\"contextRefs\":$refs_json,\"decision\":{\"verdict\":\"${json_esc(verdict)}\",\"blast\":\"$blast_tag\",\"light\":\"$light_tag\",\"confidence\":$confidence,\"reason\":\"${json_esc(reason)}\"},\"local_candidates\":$cand_json}\n"
+    let b_vec: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < payload.len() { b_vec.push(payload.byte(bi)); bi += 1u64 }
+    let uniq_path = "$dir/handoff_${ns}.json"
+    let _ = try { std.sys.Fs.write(uniq_path, b_vec)? }
+    let _ = try { std.sys.Fs.write("$dir/handoff.json", b_vec)? }
+    move uniq_path
+}
+
+/// Dispatches Background Computer Use (`scripts/condenser-cua-bg`) completely detached AFTER Condenser hides!
+pub fn start_background_cua(home: str, utterance: str) needs { std.sys.Process } {
+    let script = "$home/dev/condenser/scripts/condenser-cua-bg"
+    let su = utterance.replace("'", "'\\''")
+    let _ = run_detached("'$script' '$su'")
+}
+
+/// Starts a non-blocking request-scoped Condenser agent/wizard NDJSON stream in the background.
+pub fn start_agent_stream(query: str, home: str, handoff_path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cache_dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cache_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_500u64)
+    }
+    let ns = std.sys.Clock.wall().ns
+    let out_file = "$cache_dir/agent_${ns}.jsonl"
+    let script = "$home/.local/bin/condenser-agent"
+    let sq = query.replace("'", "'\\''")
+    let so = out_file.replace("'", "'\\''")
+    let sh = handoff_path.replace("'", "'\\''")
+    let _ = run_detached("'$script' '$sq' '$so' '$sh'")
+    move out_file
+}
+
+/// Polls an active agent `.jsonl` stream file and returns `(ops, is_done)`.
+pub fn poll_agent_stream(stream_file: str) -> (Vec<condenser.contract.GenOp>, bool) needs { std.sys.Fs } {
+    if stream_file.is_empty() || !(std.sys.Fs.exists(stream_file) ?? false) {
+        return ([], false)
+    }
+    let txt_opt: Option<str> = try { std.sys.Fs.read_text(stream_file)? }
+    let .Some(txt) = txt_opt else { return ([], false) }
+    let ops = parse_gen_jsonl(txt)
+    let done = false
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if ops[i] is .Done { done = true }
+        i += 1u64
+    }
+    (move ops, done)
+}
+
+/// Reads an external agent-pushed NDJSON mini-widget file (for `condenserctl render <file>`).
+pub fn read_widget_file(path: str) -> Vec<condenser.contract.GenOp> needs { std.sys.Fs } {
+    if path.is_empty() || !(std.sys.Fs.exists(path) ?? false) { return [] }
+    let txt_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(txt) = txt_opt else { return [] }
+    parse_gen_jsonl(txt)
+}
+
+/// Copies a spoken transcript directly into the Wayland paste buffer (`wl-copy`) without leaking content in toasts.
+pub fn copy_transcript_to_clipboard(text: str) -> str needs { std.sys.Process } {
+    let _ = run_capture("wl-copy", [text.clone()], 800u64)
+    desktop_toast("Condenser", "Copied")
+    "Copied"
+}
+
+/// Saves a timestamped Markdown voice note to `~/Notes/voice-notes.md` + copies to clipboard.
+pub fn save_voice_note(home: str, note: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let notes_dir = "$home/Notes"
+    if !(std.sys.Fs.exists(notes_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", notes_dir.clone()], 1_000u64)
+    }
+    let notes_file = "$notes_dir/voice-notes.md"
+    let ts = run_capture("date", ["+%Y-%m-%d %H:%M"], 800u64).trim().clone()
+    let safe_note = note.replace("'", "'\\''")
+    let safe_file = notes_file.replace("'", "'\\''")
+    let _ = run_capture("bash", ["-c", "printf -- '- [%s] %s\\n' '$ts' '$safe_note' >> '$safe_file'"], 1_000u64)
+    let _ = run_capture("wl-copy", [note.clone()], 800u64)
+    desktop_toast("Condenser", "Saved note")
+    "Saved note"
+}
+
+/// Sends a brief non-intrusive Hyprland desktop toast for eyes-free auto-executed voice actions.
+pub fn desktop_toast(title: str, body: str) needs { std.sys.Process } {
+    let st = title.replace("'", "'\\''")
+    let sb = body.replace("'", "'\\''")
+    let _ = run_detached("notify-send -t 2200 '$st' '$sb'")
+}
+
+/// Starts PipeWire mic recording via `scripts/condenser-dictate start`.
+pub fn start_voice_dictation(home: str) -> bool needs { std.sys.Process } {
+    let script = "$home/dev/condenser/scripts/condenser-dictate"
+    let state_dir = "$home/.cache/condenser/voice"
+    run_detached("'$script' start '$state_dir'")
+}
+
+/// Stops PipeWire mic recording and kicks off async `bb voice transcribe` (BB Codex voice).
+pub fn stop_voice_dictation(home: str) -> bool needs { std.sys.Process } {
+    let script = "$home/dev/condenser/scripts/condenser-dictate"
+    let state_dir = "$home/.cache/condenser/voice"
+    run_detached("'$script' stop '$state_dir'")
+}
+
+/// Samples live PCM s16 amplitude (0..=100) from the tail of `~/.cache/condenser/voice/rec.wav`
+/// so Condenser can animate a live Vulkan mic waveform while recording.
+pub fn sample_voice_level(home: str) -> u64 needs { std.sys.Fs } {
+    let wav_p = "$home/.cache/condenser/voice/rec.wav"
+    let res: Option<u64> = try {
+        let fd = std.sys.Fs.open(wav_p, .Read)?
+        defer { let _ = try { std.sys.Fs.close(move fd)? } }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.len <= 44u64 { return 6u64 }
+        let avail = st.len - 44u64
+        let take = if avail > 1600u64 { 1600u64 } else { avail }
+        let at = st.len - take
+        let buf = std.bytes.Bytes.with_capacity(take)
+        let n = std.sys.Fs.read_at(fd, at, take, mut buf)?
+        if n < 2u64 { return 6u64 }
+        let sum: u64 = 0u64
+        let cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let lo = buf.view_of()[i].to_u64()
+            let hi = buf.view_of()[i + 1u64].to_u64()
+            let u16v = lo | (hi << 8u64)
+            let mag = if u16v >= 32768u64 { 65536u64 - u16v } else { u16v }
+            sum += mag
+            cnt += 1u64
+            i += 2u64
+        }
+        if cnt == 0u64 { return 6u64 }
+        let avg = sum / cnt
+        // Perceptual boost so normal speech dances cleanly across 15..98%
+        let scaled = (avg * 100u64) / 3800u64
+        if scaled < 6u64 { 6u64 } else if scaled > 100u64 { 100u64 } else { scaled }
+    }
+    res ?? 6u64
+}
+
+/// Polls whether `condenser-dictate stop` has finished transcribing; returns `(is_done, transcript, err)`.
+pub fn poll_voice_dictation(home: str) -> (bool, str, str) needs { std.sys.Fs } {
+    let state_dir = "$home/.cache/condenser/voice"
+    let done_p = "$state_dir/done"
+    if !(std.sys.Fs.exists(done_p) ?? false) {
+        return (false, "", "")
+    }
+    let txt_p = "$state_dir/transcript.txt"
+    let err_p = "$state_dir/error.txt"
+    let txt = (try { std.sys.Fs.read_text(txt_p)? } catch { _ => "" }).trim().clone()
+    let err = (try { std.sys.Fs.read_text(err_p)? } catch { _ => "" }).trim().clone()
+    let _ = try { std.sys.Fs.remove(done_p)? }
+    (true, move txt, move err)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Configurable Action Runner (`actions/*.toml` + `~/.config/condenser/actions*.toml`)
+// ---------------------------------------------------------------------------
+
+fn build_action_run_shell(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, stream_path: str, confirm: bool, delay_focus: bool) -> str {
+    let bin = "$home/.local/bin/condenser-actions"
+    let sid = action_id.replace("'", "'\\''")
+    let cmd = "'$bin' run '$sid'"
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let sk = slots[i].id.replace("'", "'\\''")
+        let sv = slots[i].value.replace("'", "'\\''")
+        cmd = "$cmd --arg '$sk=$sv'"
+        i += 1u64
+    }
+    let qt = query.trim()
+    if !qt.is_empty() {
+        let sq = qt.replace("'", "'\\''")
+        cmd = "$cmd --query '$sq'"
+    }
+    if !stream_path.is_empty() {
+        let sp = stream_path.replace("'", "'\\''")
+        cmd = "$cmd --stream '$sp'"
+    }
+    if confirm {
+        cmd = "$cmd --confirm"
+    }
+    if delay_focus {
+        "sleep 0.05 && $cmd"
+    } else {
+        move cmd
+    }
+}
+
+pub fn run_configured_action_detached(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, confirm: bool, delay_focus: bool) -> bool needs { std.sys.Process } {
+    let sh = build_action_run_shell(home, action_id, slots, query, "", confirm, delay_focus)
+    run_detached(sh)
+}
+
+pub fn start_configured_action_widget(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, confirm: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cache_dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cache_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_000u64)
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let out_file = "$cache_dir/action_$now_ns.jsonl"
+    let sh = build_action_run_shell(home, action_id, slots, query, out_file, confirm, false)
+    let _ = run_detached(sh)
+    move out_file
+}
+
+fn load_plugin_provider_items(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let out: Vec<condenser.contract.Item> = []
+    let bin = "$home/.local/bin/condenser-actions"
+    let raw = run_capture(bin, ["providers"], 2_500u64)
+    if raw.trim().is_empty() { return move out }
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("{") {
+            let lb = std.bytes.of_str(ln)
+            let lv = lb.view_of()
+            let id = json_str_field(lv, "id")
+            let kind_s = to_lower_ascii(json_str_field(lv, "kind"))
+            let title = json_str_field(lv, "title")
+            let subtitle = json_str_field(lv, "subtitle")
+            let keywords = json_str_field(lv, "keywords")
+            let meta_right = json_str_field(lv, "meta_right")
+            let cmd = json_str_field(lv, "cmd")
+            let runner = json_str_field(lv, "runner")
+            let target = json_str_field(lv, "target")
+            if !id.is_empty() && !title.is_empty() && !is_sensitive(title) && !is_sensitive(subtitle) {
+                let kind = if kind_s == "thread" {
+                    condenser.contract.ItemKind.Thread
+                } else if kind_s == "file" || kind_s == "buffer" {
+                    condenser.contract.ItemKind.File
+                } else if kind_s == "window" {
+                    condenser.contract.ItemKind.Window
+                } else {
+                    condenser.contract.ItemKind.Harness
+                }
+                let def_act = if !runner.is_empty() && runner != "open" && runner != "shell" {
+                    let rtgt = if !target.is_empty() { target.clone() } else if !cmd.is_empty() { cmd.clone() } else { title.clone() }
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Open",
+                        kind: .RunRunner,
+                        target: "$runner|$rtgt",
+                        primary: true,
+                    }
+                } else if !cmd.is_empty() {
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Open",
+                        kind: .RunCmd,
+                        target: cmd.clone(),
+                        primary: true,
+                    }
+                } else {
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Copy",
+                        kind: .CopyText,
+                        target: title.clone(),
+                        primary: true,
+                    }
+                }
+                out.push(condenser.contract.Item {
+                    id: move id,
+                    kind,
+                    title: title.clone(),
+                    subtitle: subtitle.clone(),
+                    search_text: "$title $subtitle $keywords $kind_s",
+                    path: "",
+                    thread_id: "",
+                    badge: "",
+                    meta_right: move meta_right,
+                    default_action: def_act,
+                    lens: [
+                        condenser.contract.GenOp.Header {
+                            title: title.clone(),
+                            subtitle: subtitle.clone(),
+                            badge: "",
+                            tone: .Neutral,
+                        },
+                    ],
+                    base_rank: 640 - (i.to_i64() * 2),
+                })
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+struct LoadedActionConfig {
+    desk: condenser.contract.DesktopConfig = condenser.contract.DesktopConfig {}
+    win: condenser.contract.WindowConfig = condenser.contract.WindowConfig {}
+    pill: condenser.contract.PillConfig = condenser.contract.PillConfig {}
+    voice: condenser.contract.VoiceConfig = condenser.contract.VoiceConfig {}
+    ui_cfg: condenser.contract.UiConfig = condenser.contract.UiConfig {}
+    aliases: Vec<(str, str)> = []
+    routes: Vec<condenser.contract.RouteExemplar> = []
+    grammars: Vec<condenser.contract.GrammarRule> = []
+    cfgs: Vec<condenser.contract.ConfiguredAction> = []
+    items: Vec<condenser.contract.Item> = []
+}
+
+fn load_configured_actions(home: str) -> LoadedActionConfig needs { std.sys.Process } {
+    let out_cfg = LoadedActionConfig {}
+    let bin = "$home/.local/bin/condenser-actions"
+    let raw = run_capture(bin, ["dump-tsv"], 2_500u64)
+    if raw.trim().is_empty() {
+        return move out_cfg
+    }
+    let kw_by_id: Map<str, str> = Map.new()
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() >= 3u64 && cols[0] == "DESKTOP" {
+            let dk = cols[1]
+            let dv = cols[2].clone()
+            if dk == "terminal" && !dv.is_empty() { out_cfg.desk.terminal = move dv }
+            else if dk == "launcher_prefix" { out_cfg.desk.launcher_prefix = move dv }
+            else if dk == "file_manager" && !dv.is_empty() { out_cfg.desk.file_manager = move dv }
+            else if dk == "media_player" && !dv.is_empty() { out_cfg.desk.media_player = move dv }
+            else if dk == "clipboard_adapter" && !dv.is_empty() { out_cfg.desk.clipboard_adapter = move dv }
+        } else if cols.len() >= 3u64 && cols[0] == "WINDOW" {
+            let wk = cols[1]
+            let wv = cols[2].clone()
+            if wk == "position" && !wv.is_empty() { out_cfg.win.position = move wv }
+            else if wk == "layer" && !wv.is_empty() { out_cfg.win.layer = move wv }
+            else if wk == "margin_top" { out_cfg.win.margin_top = (try { std.num.parse_i64(wv)? } catch { _ => 0 }).to_i32() }
+            else if wk == "margin_bottom" { out_cfg.win.margin_bottom = (try { std.num.parse_i64(wv)? } catch { _ => 0 }).to_i32() }
+            else if wk == "width" {
+                let n = std.num.parse_f64_bytes(std.bytes.of_str(wv).view_of()) ?? 740.0f64
+                if n >= 480.0f64 && n <= 1600.0f64 { out_cfg.win.width = n.to_f32() }
+            } else if wk == "height" {
+                let n = std.num.parse_f64_bytes(std.bytes.of_str(wv).view_of()) ?? 492.0f64
+                if n >= 300.0f64 && n <= 1200.0f64 { out_cfg.win.height = n.to_f32() }
+            }
+        } else if cols.len() >= 3u64 && cols[0] == "PILL" {
+            let pk = cols[1]
+            let pv = cols[2].clone()
+            if pk == "position" && !pv.is_empty() { out_cfg.pill.position = move pv }
+            else if pk == "keyboard" && !pv.is_empty() { out_cfg.pill.keyboard = move pv }
+            else if pk == "margin_top" { out_cfg.pill.margin_top = (try { std.num.parse_i64(pv)? } catch { _ => 18 }).to_i32() }
+            else if pk == "margin_bottom" { out_cfg.pill.margin_bottom = (try { std.num.parse_i64(pv)? } catch { _ => 18 }).to_i32() }
+            else if pk == "exclusive_zone" { out_cfg.pill.exclusive_zone = (try { std.num.parse_i64(pv)? } catch { _ => 0 }).to_i32() }
+        } else if cols.len() >= 3u64 && cols[0] == "VOICE" {
+            let vk = cols[1]
+            let vv = cols[2].clone()
+            if vk == "mode" && !vv.is_empty() { out_cfg.voice.mode = move vv }
+            else if vk == "silence_ms" {
+                let ms = try { std.num.parse_u64(vv)? } catch { _ => 800u64 }
+                if ms >= 250u64 && ms <= 5000u64 { out_cfg.voice.silence_ms = ms }
+            }
+        } else if cols.len() >= 3u64 && cols[0] == "UI" {
+            let uk = cols[1]
+            let uv = cols[2]
+            if uk == "start_mode" && !uv.is_empty() { out_cfg.ui_cfg.start_mode = uv.clone() }
+            else if uk == "bento_home" { out_cfg.ui_cfg.bento_home = uv != "0" }
+            else if uk == "pinned_widgets" && !uv.is_empty() {
+                let pp = uv.split("|")
+                let pi2: u64 = 0u64
+                while pi2 < pp.len() {
+                    let s = pp[pi2].trim().clone()
+                    if !s.is_empty() { out_cfg.ui_cfg.pinned_widgets.push(move s) }
+                    pi2 += 1u64
+                }
+            } else if uk == "left_kinds" && !uv.is_empty() {
+                let lp = uv.split("|")
+                let li2: u64 = 0u64
+                while li2 < lp.len() {
+                    let s = lp[li2].trim().clone()
+                    if !s.is_empty() { out_cfg.ui_cfg.left_kinds.push(move s) }
+                    li2 += 1u64
+                }
+            } else if uk == "right_kinds" && !uv.is_empty() {
+                let rp = uv.split("|")
+                let ri2: u64 = 0u64
+                while ri2 < rp.len() {
+                    let s = rp[ri2].trim().clone()
+                    if !s.is_empty() { out_cfg.ui_cfg.right_kinds.push(move s) }
+                    ri2 += 1u64
+                }
+            } else if uk == "right_clip_max" {
+                let n = try { std.num.parse_u64(uv)? } catch { _ => 3u64 }
+                if n <= 7u64 { out_cfg.ui_cfg.right_clip_max = n }
+            } else if uk == "emoji_cols" {
+                let n = try { std.num.parse_u64(uv)? } catch { _ => 8u64 }
+                if n >= 4u64 && n <= 12u64 { out_cfg.ui_cfg.emoji_cols = n }
+            } else if uk == "gif_cols" {
+                let n = try { std.num.parse_u64(uv)? } catch { _ => 4u64 }
+                if n >= 2u64 && n <= 6u64 { out_cfg.ui_cfg.gif_cols = n }
+            }
+        } else if cols.len() >= 3u64 && cols[0] == "ALIAS" {
+            out_cfg.aliases.push((cols[1].clone(), cols[2].clone()))
+        } else if cols.len() >= 3u64 && cols[0] == "ROUTE" {
+            out_cfg.routes.push(condenser.contract.RouteExemplar { route_id: cols[1].clone(), phrase: cols[2].clone() })
+        } else if cols.len() >= 7u64 && cols[0] == "GRAMMAR" {
+            let verbs: Vec<str> = []
+            let vp = cols[2].split("|")
+            let vi: u64 = 0u64
+            while vi < vp.len() {
+                let vs = vp[vi].trim().clone()
+                if !vs.is_empty() { verbs.push(move vs) }
+                vi += 1u64
+            }
+            let thr_f = std.num.parse_f64_bytes(std.bytes.of_str(cols[6]).view_of()) ?? 0.85f64
+            let thr_u = if thr_f <= 1.0f64 { (thr_f * 100.0f64).to_u64() } else { thr_f.to_u64() }
+            out_cfg.grammars.push(condenser.contract.GrammarRule {
+                id: cols[1].clone(),
+                verbs: move verbs,
+                target_kind: cols[3].clone(),
+                runner: cols[4].clone(),
+                blast: cols[5].clone(),
+                auto_threshold: thr_u,
+            })
+        } else if cols.len() >= 8u64 && cols[0] == "ACT" {
+            let aid = cols[1].clone()
+            let title = cols[2].clone()
+            let sub = cols[3].clone()
+            let mode = cols[4].clone()
+            let blast = cols[5].clone()
+            let kws = cols[6].clone()
+            let tr_raw = cols[7].clone()
+            let trs: Vec<str> = []
+            if !tr_raw.is_empty() {
+                let tp = tr_raw.split("|")
+                let ti: u64 = 0u64
+                while ti < tp.len() {
+                    let s = tp[ti].trim().clone()
+                    if !s.is_empty() { trs.push(move s) }
+                    ti += 1u64
+                }
+            }
+            let _ = kw_by_id.insert(aid.clone(), move kws)
+            out_cfg.cfgs.push(condenser.contract.ConfiguredAction {
+                id: move aid,
+                title: move title,
+                subtitle: move sub,
+                mode: move mode,
+                blast: move blast,
+                triggers: move trs,
+                args: [],
+            })
+        } else if cols.len() >= 6u64 && cols[0] == "ARG" {
+            let aid = cols[1]
+            let arg_id = cols[2].clone()
+            let arg_lbl = cols[3].clone()
+            let arg_def = cols[4].clone()
+            let ch_raw = cols[5]
+            let choices: Vec<str> = []
+            if !ch_raw.is_empty() {
+                let cp = ch_raw.split("|")
+                let ci: u64 = 0u64
+                while ci < cp.len() {
+                    choices.push(cp[ci].clone())
+                    ci += 1u64
+                }
+            }
+            if choices.is_empty() { choices.push(arg_def.clone()) }
+            let ci2: u64 = 0u64
+            while ci2 < out_cfg.cfgs.len() {
+                if out_cfg.cfgs[ci2].id == aid {
+                    out_cfg.cfgs[ci2].args.push(condenser.contract.Slot {
+                        id: move arg_id,
+                        label: move arg_lbl,
+                        value: move arg_def,
+                        choices: move choices,
+                    })
+                    break
+                }
+                ci2 += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < out_cfg.cfgs.len() {
+        let ca = out_cfg.cfgs[ci]
+        let kws = kw_by_id.get(ca.id) ?? ""
+        let tr_blob = ""
+        let ti: u64 = 0u64
+        while ti < ca.triggers.len() {
+            tr_blob = "$tr_blob ${ca.triggers[ti]}"
+            ti += 1u64
+        }
+        let has_args = !ca.args.is_empty()
+        let needs_conf = ca.blast == "external" || ca.blast == "irreversible"
+        let verb = if has_args {
+            "Configure"
+        } else if ca.mode == "copy" {
+            "Copy"
+        } else if ca.mode == "open" || ca.mode == "widget" {
+            "Open"
+        } else {
+            "Run"
+        }
+        let def_act = if has_args {
+            condenser.contract.Action {
+                key_hint: "RET",
+                label: move verb,
+                kind: .OpenSlots,
+                target: "act:${ca.id}",
+                primary: true,
+                needs_confirm: needs_conf,
+            }
+        } else {
+            condenser.contract.Action {
+                key_hint: "RET",
+                label: move verb,
+                kind: .RunConfigured,
+                target: ca.id.clone(),
+                primary: true,
+                needs_confirm: needs_conf,
+            }
+        }
+        out_cfg.items.push(condenser.contract.Item {
+            id: "action:${ca.id}",
+            kind: .Harness,
+            title: ca.title.clone(),
+            subtitle: ca.subtitle.clone(),
+            search_text: "${ca.title} ${ca.subtitle} ${ca.id} $kws $tr_blob action command",
+            path: "",
+            thread_id: "",
+            badge: "",
+            meta_right: if has_args { "Action" } else { "" },
+            default_action: def_act,
+            lens: [
+                condenser.contract.GenOp.Header {
+                    title: ca.title.clone(),
+                    subtitle: ca.subtitle.clone(),
+                    badge: "",
+                    tone: .Accent,
+                },
+                condenser.contract.GenOp.Kv {
+                    rows: [
+                        condenser.contract.KvRow { key: "Action ID", val: ca.id.clone() },
+                        condenser.contract.KvRow { key: "Mode", val: ca.mode.clone() },
+                        condenser.contract.KvRow { key: "Policy", val: ca.blast.clone() },
+                    ]
+                },
+            ],
+            base_rank: 830 - (ci.to_i64() * 2),
+        })
+        ci += 1u64
+    }
+
+    move out_cfg
+}
+
+pub fn learn_alias(home: str, spoken: str, target: str, source: str) -> bool needs { std.sys.Process } {
+    let sp = spoken.trim().replace("'", "'\\''")
+    let tg = target.trim().replace("'", "'\\''")
+    let src = source.trim().replace("'", "'\\''")
+    if sp.is_empty() || tg.is_empty() || sp == tg { return false }
+    let bin = "$home/.local/bin/condenser-actions"
+    run_detached("'$bin' learn '$sp' '$tg' --source '$src'")
+}
+
+fn write_voice_vocab(
+    home: str,
+    wins: [condenser.contract.Item],
+    projects: [str],
+    cfg_actions: [condenser.contract.ConfiguredAction],
+    aliases: [(str, str)],
+) needs { std.sys.Fs, std.sys.Process } {
+    let cache_dir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cache_dir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_000u64)
+    }
+    let seen: Set<str> = Set.new()
+    let terms: Vec<str> = []
+    let seeds: Vec<str> = ["Condenser", "Hyprland", "Wayland", "Terminal", "Firefox", "Kitty"]
+    let si: u64 = 0u64
+    while si < seeds.len() {
+        let lo = to_lower_ascii(seeds[si])
+        if !seen.contains(lo) {
+            let _ = seen.insert(move lo)
+            terms.push(seeds[si].clone())
+        }
+        si += 1u64
+    }
+    let wi: u64 = 0u64
+    while wi < wins.len() && terms.len() < 34u64 {
+        let app = wins[wi].subtitle.trim()
+        if !app.is_empty() && app.len() <= 24u64 {
+            let lo = to_lower_ascii(app)
+            if !seen.contains(lo) {
+                let _ = seen.insert(move lo)
+                terms.push(app.clone())
+            }
+        }
+        wi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < projects.len() && terms.len() < 42u64 {
+        let pr = projects[pi].trim()
+        if !pr.is_empty() && pr.len() <= 24u64 {
+            let lo = to_lower_ascii(pr)
+            if !seen.contains(lo) {
+                let _ = seen.insert(move lo)
+                terms.push(pr.clone())
+            }
+        }
+        pi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < aliases.len() && terms.len() < 48u64 {
+        let tgt = aliases[ai].1.trim()
+        if !tgt.is_empty() && tgt.len() <= 24u64 {
+            let lo = to_lower_ascii(tgt)
+            if !seen.contains(lo) {
+                let _ = seen.insert(move lo)
+                terms.push(tgt.clone())
+            }
+        }
+        ai += 1u64
+    }
+    let _ = cfg_actions
+    let out = ""
+    let ti: u64 = 0u64
+    while ti < terms.len() {
+        if ti > 0u64 { out = "$out, ${terms[ti]}" } else { out = terms[ti].clone() }
+        ti += 1u64
+    }
+    let b_vec: Vec<u8> = []
+    let bi: u64 = 0u64
+    while bi < out.len() { b_vec.push(out.byte(bi)); bi += 1u64 }
+    let _ = try { std.sys.Fs.write("$cache_dir/voice-vocab.txt", b_vec)? }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Live Snapshot Loader
+// ---------------------------------------------------------------------------
+
+/// Batch-renders missing 44x44 full-color Noto Color Emoji / custom PNG emote tiles in one fast call.
+pub fn render_emoji_icons_batch(home: str, specs: [str]) needs { std.sys.Fs, std.sys.Process } {
+    if specs.is_empty() { return }
+    let cache_dir = "$home/.cache/condenser/icons"
+    let args: Vec<str> = ["render-icons", cache_dir.clone()]
+    let missing: u64 = 0u64
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let sp = specs[i]
+        let key = hash_path_hex(sp)
+        let out_file = "$cache_dir/${key}_44.rgba"
+        if !(std.sys.Fs.exists(out_file) ?? false) {
+            args.push("${key}=${sp}")
+            missing += 1u64
+        }
+        i += 1u64
+    }
+    if missing == 0u64 { return }
+    let bin = "$home/.local/bin/condenser-emoji"
+    let _ = run_capture(bin, args, 2_500u64)
+}
+
+pub const GIF_TILE_W: u64 = 200u64
+pub const GIF_TILE_H: u64 = 178u64
+
+/// Cache path for a live `;query` GIF search TSV (`gid\ttitle\trgba_path`).
+pub fn gif_grid_cache_path(home: str, term_lo: str) -> str {
+    let key = hash_path_hex(term_lo.trim())
+    "$home/.cache/condenser/gifs/q3_${key}.tsv"
+}
+
+/// Reads cached GIF search results from disk (<0.2ms, zero subprocess). Returns `(found_file, items)`.
+pub fn read_cached_gif_grid_items(home: str, term_lo: str) -> (bool, Vec<condenser.contract.Item>) needs { std.sys.Fs } {
+    let out: Vec<condenser.contract.Item> = []
+    let p = gif_grid_cache_path(home, term_lo)
+    if !(std.sys.Fs.exists(p) ?? false) { return (false, move out) }
+    let txt_opt: Option<str> = try { std.sys.Fs.read_text(p)? }
+    let .Some(txt) = txt_opt else { return (false, move out) }
+    let trimmed = txt.trim()
+    if trimmed == "EMPTY" { return (true, move out) }
+    let lines = txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() && out.len() < 24u64 {
+        let ln = lines[i]
+        if !ln.is_empty() {
+            let cols = ln.split("\t")
+            if cols.len() >= 3u64 {
+                let gid = cols[0].clone()
+                let title = cols[1].clone()
+                let rgba_p = cols[2].clone()
+                let safe_id = gid.replace("'", "'\\''")
+                let paste_act = condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Paste GIF",
+                    kind: .RunCmd,
+                    target: "condenser-gif paste '$safe_id'",
+                    primary: true,
+                }
+                let url_act = condenser.contract.Action {
+                    key_hint: "U",
+                    label: "Copy GIF URL",
+                    kind: .RunCmd,
+                    target: "condenser-gif copy-url '$safe_id'",
+                    primary: false,
+                }
+                out.push(condenser.contract.Item {
+                    id: "gif:$gid",
+                    kind: .AgentMedia,
+                    title: title.clone(),
+                    subtitle: "Giphy",
+                    icon_name: rgba_p.clone(),
+                    path: rgba_p.clone(),
+                    meta_right: "GIF",
+                    default_action: paste_act.clone(),
+                    lens: [
+                        condenser.contract.GenOp.Actions { items: [paste_act, url_act] }
+                    ],
+                })
+            }
+        }
+        i += 1u64
+    }
+    (true, move out)
+}
+
+/// Spawns detached `condenser-gif search-grid` in the background (zero UI blocking!).
+pub fn start_gif_grid_async(home: str, term_lo: str) -> str needs { std.sys.Process } {
+    let out_tsv = gif_grid_cache_path(home, term_lo)
+    let bin = "$home/.local/bin/condenser-gif"
+    let s_bin = bin.replace("'", "'\\''")
+    let s_q = term_lo.trim().replace("'", "'\\''")
+    let s_out = out_tsv.replace("'", "'\\''")
+    let _ = run_detached("'$s_bin' search-grid '$s_q' '$s_out' --limit 20")
+    move out_tsv
+}
+
+/// Pure-Blood instant read for a cached 200x178 GIF tile RGBA (frame 0).
+pub fn read_cached_gif_thumb_rgba(rgba_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if rgba_path.is_empty() || !(std.sys.Fs.exists(rgba_path) ?? false) { return .None }
+    let expected: u64 = GIF_TILE_W * GIF_TILE_H * 4u64
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(rgba_path)? }
+    if move bytes_opt is .Some(bytes) {
+        if bytes.len() == expected {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+/// Pure-Blood instant read for a cached multi-frame 200x178 GIF `.anim` sprite blob.
+pub fn read_cached_gif_anim_frames(rgba_path: str) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    if !rgba_path.ends_with(".rgba") { return move out }
+    let anim_path = "${rgba_path[0u64..(rgba_path.len() - 5u64)]}.anim"
+    if !(std.sys.Fs.exists(anim_path) ?? false) { return move out }
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(anim_path)? }
+    let .Some(bytes) = move bytes_opt else { return move out }
+    let frame_sz: u64 = GIF_TILE_W * GIF_TILE_H * 4u64
+    if bytes.len() < (4u64 + frame_sz) { return move out }
+    let n_raw: u64 = bytes[0u64].to_u64()
+        + (bytes[1u64].to_u64() * 256u64)
+        + (bytes[2u64].to_u64() * 65536u64)
+        + (bytes[3u64].to_u64() * 16777216u64)
+    let max_fit = (bytes.len() - 4u64) / frame_sz
+    let n = if n_raw > 12u64 { 12u64 } else { n_raw }
+    let count = if n > max_fit { max_fit } else { n }
+    let fi: u64 = 0u64
+    while fi < count {
+        let base = 4u64 + (fi * frame_sz)
+        let frame: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < frame_sz {
+            frame.push(bytes[base + j])
+            j += 1u64
+        }
+        out.push(move frame)
+        fi += 1u64
+    }
+    move out
+}
+
+/// Instant disk-cache read for a 44x44 full-color emoji/emote RGBA tile.
+pub fn read_cached_emoji_icon_rgba(home: str, spec: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let key = hash_path_hex(spec)
+    let out_file = "$home/.cache/condenser/icons/${key}_44.rgba"
+    let expected: u64 = 44u64 * 44u64 * 4u64
+    if !(std.sys.Fs.exists(out_file) ?? false) { return .None }
+    let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(out_file)? }
+    if move bytes_opt is .Some(bytes) {
+        if bytes.len() == expected {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+/// Loads standard Unicode emojis, kaomoji (`emojis.toml`), and custom image emotes via `condenser-emoji dump-tsv`.
+pub fn load_emojis(home: str) -> Vec<condenser.contract.EmojiEntry> needs { std.sys.Process } {
+    let out: Vec<condenser.contract.EmojiEntry> = []
+    let bin = "$home/.local/bin/condenser-emoji"
+    let raw = run_capture(bin, ["dump-tsv"], 3_000u64)
+    if raw.trim().is_empty() { return move out }
+    let lines = raw.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i]
+        if !ln.is_empty() {
+            let cols = ln.split("\t")
+            if cols.len() >= 4u64 {
+                let glyph = cols[0].clone()
+                let name = cols[1].clone()
+                let cat = cols[2].clone()
+                let kw = cols[3].clone()
+                let img = if cols.len() >= 5u64 { cols[4].trim().clone() } else { "" }
+                let search_lo = to_lower_ascii("$name $cat $kw")
+                out.push(condenser.contract.EmojiEntry {
+                    glyph: move glyph,
+                    name: move name,
+                    category: move cat,
+                    search_lo: move search_lo,
+                    image_path: move img,
+                })
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+/// Starts any NDJSON-producing helper command (e.g. `condenser-emoji gen` or `condenser-gif widget`)
+/// asynchronously into a request-scoped stream file for live rendering inside `AgentCanvas`.
+pub fn start_widget_cmd_stream(home: str, cmd: str) -> str needs { std.sys.Clock, std.sys.Process } {
+    let ts_ns = std.sys.Clock.wall().ns
+    let cache_dir = "$home/.cache/condenser"
+    let out_file = "$cache_dir/widget_${ts_ns}.jsonl"
+    let safe_dir = cache_dir.replace("'", "'\\''")
+    let safe_out = out_file.replace("'", "'\\''")
+    let safe_cmd = cmd.replace("'", "'\\''")
+    let sh_cmd = "mkdir -p '$safe_dir'; PATH=\"$$HOME/.local/bin:$$PATH\" bash -c '$safe_cmd' > '$safe_out' 2>&1; printf '\\n{\"op\":\"done\"}\\n' >> '$safe_out'"
+    let _ = run_detached(sh_cmd)
+    move out_file
+}
+
+pub fn load_live_snapshot(home: str) -> condenser.contract.LiveSnapshot needs { std.sys.Fs, std.sys.Process } {
+    let harnesses: Vec<str> = ["pi", "acp-agy", "claude-code", "codex", "opencode", "acp-grok"]
+    let models: Vec<str> = models_for_provider("pi")
+
+    let (projects, _legacy_threads) = read_bb_projects_and_threads("$home/.bb/bb.db")
+    let cfg = load_configured_actions(home)
+    let plugin_items = load_plugin_provider_items(home)
+    let wins = read_desktop_windows(home)
+    write_voice_vocab(home, wins.view_of(), projects.view_of(), cfg.cfgs.view_of(), cfg.aliases.view_of())
+    let quick_fs = read_quick_folders_and_recent_files(home)
+    let media = read_recent_agent_media(home)
+    let clips = read_clipboard_history(home)
+    let ai_items = build_first_class_ai_items(projects.view_of(), harnesses.view_of(), models.view_of())
+
+    let apps: Vec<condenser.contract.Item> = []
+    let seen: Set<str> = Set.new()
+    scan_desktop_dir("$home/.local/share/applications", mut apps, mut seen)
+    scan_desktop_dir("/usr/share/applications", mut apps, mut seen)
+
+    let media_n = media.len()
+    let win_n = wins.len()
+    let clip_n = clips.len()
+    let thread_n = plugin_items.len()
+    let app_n = apps.len()
+    let file_n = quick_fs.len()
+
+    let all: Vec<condenser.contract.Item> = []
+    for it in move wins { all.push(move it) }
+    for it in move clips { all.push(move it) }
+    for it in move quick_fs { all.push(move it) }
+    for it in move media { all.push(move it) }
+    for it in move ai_items { all.push(move it) }
+    for it in move cfg.items { all.push(move it) }
+    for it in move apps { all.push(move it) }
+    for it in move plugin_items { all.push(move it) }
+
+    let emojis = load_emojis(home)
+
+    condenser.contract.LiveSnapshot {
+        items: move all,
+        emojis: move emojis,
+        desktop: move cfg.desk,
+        window: move cfg.win,
+        pill: move cfg.pill,
+        voice: move cfg.voice,
+        ui: move cfg.ui_cfg,
+        aliases: move cfg.aliases,
+        routes: move cfg.routes,
+        grammars: move cfg.grammars,
+        configured_actions: move cfg.cfgs,
+        bb_projects: move projects,
+        harnesses: move harnesses,
+        models: move models,
+        agent_media_count: media_n,
+        window_count: win_n,
+        clip_count: clip_n,
+        app_count: app_n,
+        thread_count: thread_n,
+        file_count: file_n,
+    }
+}

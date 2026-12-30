@@ -1,0 +1,1751 @@
+namespace condenser.app
+
+// ---------------------------------------------------------------------------
+// Condenser — Native Vulkan / Wayland Layer-Shell Host & Resident Daemon (0.0.x)
+// ---------------------------------------------------------------------------
+
+@repr(C, nopad) @derive(Copy)
+struct WaylandLayerRequest {
+    layer: u32
+    anchors: u32
+    top: i32
+    right: i32
+    bottom: i32
+    left: i32
+    zone: i32
+    keyboard: u32
+    output: u32
+}
+
+extern service CondenserWaylandLayer {
+    fn stage(request: [WaylandLayerRequest]) = "blood_linux_stage_layer"
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(val) {
+        if !val.is_empty() { return val }
+    }
+    fallback.clone()
+}
+
+fn default_sock_path() -> str needs { std.sys.Env } {
+    let custom = env_or("CONDENSER_SOCK", "")
+    if !custom.is_empty() { return custom }
+    let xdg = env_or("XDG_RUNTIME_DIR", "")
+    if !xdg.is_empty() { return "$xdg/condenser.sock" }
+    let home = env_or("HOME", "")
+    "$home/.cache/condenser/condenser.sock"
+}
+
+fn agent_has_rich_ops(ops: [condenser.contract.GenOp]) -> bool {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        match ops[i] {
+            .Table { .. } => return true
+            .Controls { .. } => return true
+            .Stats { .. } => return true
+            .Meters { .. } => return true
+            .Sparkline { .. } => return true
+            .Code { .. } => return true
+            _ => {}
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn layer_request_for_state(s: condenser.views.AppState) -> WaylandLayerRequest {
+    if s.layout == .VoicePill {
+        let pos = s.snap.pill.position
+        let anchors: u32 = if pos == "bottom-center" {
+            2u32
+        } else if pos == "top-center" {
+            1u32
+        } else {
+            0u32
+        }
+        let kb: u32 = if s.snap.pill.keyboard == "none" {
+            0u32
+        } else if s.snap.pill.keyboard == "exclusive" {
+            1u32
+        } else {
+            2u32
+        }
+        return WaylandLayerRequest {
+            layer: 3u32,
+            anchors,
+            top: s.snap.pill.margin_top,
+            right: 0,
+            bottom: s.snap.pill.margin_bottom,
+            left: 0,
+            zone: s.snap.pill.exclusive_zone,
+            keyboard: kb,
+            output: std.u32.MAX,
+        }
+    }
+    let wpos = s.snap.window.position
+    let w_anchors: u32 = if wpos == "top" { 1u32 } else if wpos == "bottom" { 2u32 } else { 0u32 }
+    let w_layer: u32 = if s.snap.window.layer == "top" { 2u32 } else { 3u32 }
+    WaylandLayerRequest {
+        layer: w_layer,
+        anchors: w_anchors,
+        top: s.snap.window.margin_top,
+        right: 0,
+        bottom: s.snap.window.margin_bottom,
+        left: 0,
+        zone: 0,
+        keyboard: 1u32,
+        output: std.u32.MAX,
+    }
+}
+
+fn is_sparse_minimal_state(s: condenser.views.AppState) -> bool {
+    if s.layout != .Minimal || s.split_tab > 0u8 || s.action_sheet_open || s.voice_state > 0u8 { return false }
+    let q = s.query.trim()
+    if q.is_empty() || q.starts_with(";") || q.starts_with(":") && !(q.starts_with(":gen")) { return false }
+    if condenser.index.eval_math(q) is .Some(_) { return true }
+    if q.starts_with(">") || q.starts_with("@") || q.starts_with(":gen") { return true }
+    if s.cached_vis_valid && s.cached_vis.is_empty() && !q.starts_with("?") { return true }
+    false
+}
+
+fn layout_size(s: condenser.views.AppState) -> ui.Size {
+    // Flat command bar starts ultra-sleek (720×58, top-anchored so results expand downward
+    // with ZERO vertical jitter). Explicitly sparse modes hug tightly; rich grids/Bento/Split use full frame.
+    match s.layout {
+        .Minimal => {
+            if condenser.views.command_bar_only(s) {
+                ui.Size { w: 720.0, h: 58.0 }
+            } else if is_sparse_minimal_state(s) {
+                ui.Size { w: 720.0, h: 204.0 }
+            } else {
+                ui.Size { w: s.snap.window.width, h: s.snap.window.height }
+            }
+        }
+        .FolderBrowse => ui.Size { w: s.snap.window.width, h: s.snap.window.height }
+        .AgentCanvas => {
+            if agent_has_rich_ops(s.agent_ops.view_of()) {
+                ui.Size { w: 760.0, h: 520.0 }
+            } else if s.agent_streaming {
+                ui.Size { w: 640.0, h: 232.0 }
+            } else {
+                ui.Size { w: 680.0, h: 290.0 }
+            }
+        }
+        .VoicePill => ui.Size { w: 480.0, h: 68.0 }
+        _ => ui.Size { w: 740.0, h: 468.0 }
+    }
+}
+
+fn register_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = sh.font(condenser.views.FACE_SANS_REG, "Adwaita Sans", 0u8)
+    let _ = sh.font(condenser.views.FACE_SANS_MED, "Adwaita Sans", 1u8)
+    let _ = sh.font(condenser.views.FACE_SANS_SEMI, "Adwaita Sans", 2u8)
+    let _ = sh.font(condenser.views.FACE_SANS_BOLD, "Adwaita Sans", 3u8)
+    let _ = sh.font(condenser.views.FACE_SANS_MONO, "Adwaita Mono", 0u8)
+}
+
+/// Synchronizes text preview & OS file details right inside `.On` BEFORE `.Draw` paints,
+/// so moving selection across files in Split Lens NEVER renders a blank stale frame!
+fn sync_split_text_and_details(mut s: condenser.views.AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.split_tab == 0u8 || (s.layout != .Minimal && s.layout != .FolderBrowse) { return }
+    let vp = condenser.views.selected_item_path(s)
+    if vp != s.preview_path {
+        s.preview_path = vp.clone()
+        s.text_preview = condenser.adapters.read_text_preview(vp)
+        s.detail_rows = []
+    }
+    if s.split_tab == 2u8 && !vp.is_empty() && s.detail_rows.is_empty() {
+        s.detail_rows = condenser.adapters.read_file_details(vp)
+    }
+}
+
+fn strip_voice_trailing_punct(raw: str) -> (str, bool) {
+    let t = raw.trim().clone()
+    let is_q = t.ends_with("?")
+    while !t.is_empty() {
+        let last = t.byte(t.len() - 1u64)
+        // Strip trailing '.', '?', '!', ',' added by speech-to-text so fuzzy search & commands stay crisp
+        if last == 46u8 || last == 63u8 || last == 33u8 || last == 44u8 {
+            t = t[0u64..(t.len() - 1u64)].trim().clone()
+        } else {
+            break
+        }
+    }
+    (move t, is_q)
+}
+
+fn looks_like_spoken_intent(clean: str, is_q: bool) -> bool {
+    if is_q { return true }
+    let lo = condenser.index.normalize_words(clean)
+    lo.starts_with("show ") || lo.starts_with("check ") || lo.starts_with("what ")
+        || lo.starts_with("how ") || lo.starts_with("who ") || lo.starts_with("why ")
+        || lo.starts_with("where ") || lo.starts_with("fix ") || lo.starts_with("set ")
+        || lo.starts_with("switch ") || lo.starts_with("mute ") || lo.starts_with("unmute ")
+        || lo.starts_with("turn ") || lo.starts_with("kill ") || lo.starts_with("run ")
+        || lo.starts_with("start ") || lo.starts_with("open ") || lo.starts_with("launch ")
+        || lo.starts_with("tell ") || lo.starts_with("ask ")
+        || lo == "audio" || lo == "audio routing" || lo == "stats" || lo == "system stats"
+        || lo == "quota" || lo == "quotas" || lo == "fleet" || lo == "disks" || lo == "ports" || lo == "repos"
+}
+
+fn open_folder_into_state(mut s: condenser.views.AppState, dir_path: str) needs { std.sys.Process } {
+    let items = condenser.adapters.list_directory(dir_path, s.home, s.folder_sort)
+    let idx = condenser.index.build(items.view_of())
+    s.folder_path = dir_path.clone()
+    s.folder_items = move items
+    s.folder_index = move idx
+    s.layout = .FolderBrowse
+    s.split_tab = 1u8
+    s.query = ""
+    s.selected_ix = 0u64
+    s.scroll_row = 0u64
+    s.toast = ""
+    condenser.views.refresh_visible(mut s)
+}
+
+fn find_configured_action(snap: condenser.contract.LiveSnapshot, aid: str) -> Option<condenser.contract.ConfiguredAction> {
+    let i: u64 = 0u64
+    while i < snap.configured_actions.len() {
+        if snap.configured_actions[i].id == aid {
+            return .Some(snap.configured_actions[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn build_router_with_routes(blink: condenser.semantic.BlinkModel, routes: [condenser.contract.RouteExemplar]) -> condenser.semantic.SemanticRouter {
+    let r = condenser.semantic.build_router(blink)
+    let i: u64 = 0u64
+    while i < routes.len() {
+        condenser.semantic.add_dynamic_route(mut r, blink, routes[i].route_id, routes[i].phrase)
+        i += 1u64
+    }
+    move r
+}
+
+fn reload_state_snapshot(mut s: condenser.views.AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let themes = condenser.theme.load_catalog(s.home)
+    let snap = condenser.adapters.load_live_snapshot(s.home)
+    let sem_router = build_router_with_routes(s.blink, snap.routes.view_of())
+    let idx = condenser.index.build_with_semantic(snap.items.view_of(), s.blink)
+    let (bg, bq) = condenser.adapters.load_brain_boosts(s.home)
+    if !themes.is_empty() {
+        if s.theme_ix >= themes.len() { s.theme_ix = 0u64 }
+        s.themes = move themes
+    }
+    s.sem_router = move sem_router
+    s.snap = move snap
+    s.index = move idx
+    s.brain_global = move bg
+    s.brain_query = move bq
+    s.now_ts = condenser.adapters.unix_now_secs()
+    condenser.views.refresh_visible(mut s)
+}
+
+/// Fast (~15ms, ZERO RSS leak!) refresh of open desktop windows AND live Wayland clipboard
+/// whenever the resident daemon opens, reusing all precomputed static entries & blink-8M vectors!
+fn refresh_windows_fast(mut s: condenser.views.AppState) needs { std.sys.Process, std.sys.Clock } {
+    let prev_prefix_n = s.snap.window_count + s.snap.clip_count
+    let fresh_wins = condenser.adapters.read_desktop_windows(s.home)
+    let fresh_clips = condenser.adapters.read_clipboard_history(s.home)
+    let win_n = fresh_wins.len()
+    let clip_n = fresh_clips.len()
+    let live_prefix: Vec<condenser.contract.Item> = []
+    for w in move fresh_wins { live_prefix.push(move w) }
+    for c in move fresh_clips { live_prefix.push(move c) }
+    let next_idx = condenser.index.rebuild_windows_fast(s.index, s.blink, prev_prefix_n, live_prefix.view_of())
+    let kept: Vec<condenser.contract.Item> = []
+    for it in move live_prefix { kept.push(move it) }
+    let i: u64 = 0u64
+    while i < s.snap.items.len() {
+        if s.snap.items[i].kind != .Window && s.snap.items[i].kind != .Clipboard {
+            kept.push(s.snap.items[i].clone())
+        }
+        i += 1u64
+    }
+    s.snap.window_count = win_n
+    s.snap.clip_count = clip_n
+    s.snap.items = move kept
+    s.index = move next_idx
+    s.now_ts = condenser.adapters.unix_now_secs()
+    condenser.views.refresh_visible(mut s)
+}
+
+fn collect_top_candidates(s: condenser.views.AppState, query: str) -> Vec<condenser.contract.Item> {
+    let out: Vec<condenser.contract.Item> = []
+    let hits = condenser.index.search_hybrid(s.index, s.blink, s.snap.items.view_of(), query, s.now_ts, 6u64, s.brain_global, s.brain_query)
+    let i: u64 = 0u64
+    while i < hits.len() {
+        out.push(s.snap.items[hits[i]].clone())
+        i += 1u64
+    }
+    move out
+}
+
+fn run_ctl_client(sock_path: str, cmd_word: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let fd_res = try { std.sys.Unix.connect(sock_path)? }
+    match move fd_res {
+        .Ok(fd) => {
+            let line = "$cmd_word\n"
+            let _ = try { std.sys.Net.send(fd, std.bytes.of_str(line).view_of())? }
+            let reply = std.bytes.Bytes.with_capacity(64u64)
+            let _ = try { std.sys.Net.recv_upto(fd, mut reply, 64u64)? }
+            let _ = try { std.sys.Net.close(move fd)? }
+            let txt = reply.to_str() ?? "ok\n"
+            let _ = try { std.sys.Stdio.write_out(txt)? }
+            0u8
+        }
+        .Err(_) => {
+            let _ = try { std.sys.Stdio.write_out("offline\n")? }
+            1u8
+        }
+    }
+}
+
+fn open_control_listener(sock_path: str) -> (Option<std.os.Fd>, i32) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if std.sys.Fs.exists(sock_path) ?? false {
+        // Never unlink or steal a socket owned by an already-running live daemon!
+        let probe = try { std.sys.Unix.connect(sock_path)? }
+        if move probe is .Ok(pfd) {
+            let _ = try { std.sys.Net.close(move pfd)? }
+            return (.None, -1i32)
+        }
+        let _ = try { std.sys.Fs.remove(sock_path)? }
+    }
+    let l_res = try { std.sys.Unix.listen(sock_path, 16)? }
+    match move l_res {
+        .Ok(fd) => {
+            let _ = try { std.sys.Net.set_nonblocking(fd, true)? }
+            let raw = fd.borrow().raw_fd()
+            (.Some(move fd), raw)
+        }
+        .Err(_) => (.None, -1i32)
+    }
+}
+
+fn poll_control_cmd(listener: view Option<std.os.Fd>) -> Option<str> needs { std.sys.Net } {
+    let c_res = match listener {
+        .Some(lfd) => try { std.sys.Net.accept_nonblocking(lfd)? }
+        .None => return .None
+    }
+    match move c_res {
+        .Ok(client) => {
+            let buf = std.bytes.Bytes.with_capacity(512u64)
+            let _ = try { std.sys.Net.recv_upto(client, mut buf, 512u64)? }
+            let raw = (buf.to_str() ?? "").trim().clone()
+            let resp = if raw == "ping" { "pong\n" } else { "ok\n" }
+            let _ = try { std.sys.Net.send(client, std.bytes.of_str(resp).view_of())? }
+            let _ = try { std.sys.Net.close(move client)? }
+            if raw.is_empty() { .None } else { .Some(move raw) }
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let sock_path = default_sock_path()
+        let ctl_cmd = env_or("CONDENSER_CTL", "")
+        if !ctl_cmd.is_empty() {
+            return run_ctl_client(sock_path, ctl_cmd)
+        }
+
+        let home = env_or("HOME", "")
+        let themes = condenser.theme.load_catalog(home)
+        let blink = condenser.semantic.load_blink_model(home)
+        let now_ts = condenser.adapters.unix_now_secs()
+        let snap = condenser.adapters.load_live_snapshot(home)
+        let sem_router = build_router_with_routes(blink, snap.routes.view_of())
+        let idx = condenser.index.build_with_semantic(snap.items.view_of(), blink)
+        let (brain_g, brain_q) = condenser.adapters.load_brain_boosts(home)
+
+        let rec_test = env_or("CONDENSER_RECORD_TEST", "")
+        if !rec_test.is_empty() {
+            let parts = rec_test.split("|")
+            if parts.len() >= 2u64 {
+                condenser.adapters.record_launch(home, parts[0], condenser.index.normalize_words(parts[1]))
+            }
+            let _ = try { std.sys.Stdio.write_out("recorded\n")? }
+            return 0u8
+        }
+
+        let bench_q = env_or("CONDENSER_BENCH_QUERY", "")
+        if !bench_q.is_empty() {
+            let _ = try { std.sys.Stdio.write_out("Blink-8M loaded=${blink.loaded} vocab=${blink.vocab.len()} corpus=${idx.corpus.count} router_protos=${sem_router.protos.len()} dyn_routes=${sem_router.dyn_protos.len()}\n")? }
+            let qs = bench_q.split("|")
+            let qi: u64 = 0u64
+            while qi < qs.len() {
+                let q = qs[qi].trim()
+                if !q.is_empty() {
+                    let t0 = std.sys.Clock.wall().ns
+                    let hits = condenser.index.search_hybrid(idx, blink, snap.items.view_of(), q, now_ts, 6u64, brain_g, brain_q)
+                    let t1 = std.sys.Clock.wall().ns
+                    let us = (t1 - t0) / 1000
+                    let dec = condenser.decision.decide(q, q.ends_with("?"), idx, blink, sem_router, snap.items.view_of(), snap.aliases.view_of(), snap.configured_actions.view_of(), snap.grammars.view_of(), now_ts, brain_g, brain_q)
+                    let rm = condenser.semantic.route_intent(blink, sem_router, q)
+                    let r_pct = if rm.top1 > 0.0 { (rm.top1 * 100.0).to_u64() } else { 0u64 }
+                    let m_pct = if rm.margin > 0.0 { (rm.margin * 100.0).to_u64() } else { 0u64 }
+                    let _ = try { std.sys.Stdio.write_out("\n=== Query: \"$q\" (${us} us, ${hits.len()} hits) ===\n")? }
+                    let _ = try { std.sys.Stdio.write_out("  Decision: ${dec.verdict} | ${dec.reason} | tgt=\"${dec.target_text}\"\n")? }
+                    let _ = try { std.sys.Stdio.write_out("  SemRoute: ${rm.route} (0.${r_pct}, margin 0.${m_pct}, #2=${rm.second_route})\n")? }
+                    let hi: u64 = 0u64
+                    while hi < hits.len() {
+                        let it = snap.items[hits[hi]]
+                        let _ = try { std.sys.Stdio.write_out("  #${hi + 1u64} [${condenser.contract.kind_tag(it.kind)}] ${it.title}  |  ${it.subtitle}  (${it.meta_right})\n")? }
+                        hi += 1u64
+                    }
+                }
+                qi += 1u64
+            }
+            return 0u8
+        }
+
+        let exit_after_draw_str = env_or("CONDENSER_EXIT_AFTER_DRAW", "0")
+        let exit_after_draw = try { std.num.parse_u64(exit_after_draw_str)? } catch { _ => 0u64 }
+        let is_daemon = if exit_after_draw > 0u64 { false } else { env_or("CONDENSER_DAEMON", "0") == "1" }
+        let start_visible = if is_daemon { env_or("CONDENSER_START_VISIBLE", "0") == "1" } else { true }
+
+        let (ctrl_listener, ctrl_raw_fd) = if is_daemon {
+            open_control_listener(sock_path)
+        } else {
+            (Option<std.os.Fd>.None, -1i32)
+        }
+
+        let want_theme = env_or("CONDENSER_THEME", "obsidian")
+        let theme_ix: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < themes.len() {
+            if themes[ti].id == want_theme || themes[ti].name == want_theme { theme_ix = ti }
+            ti += 1u64
+        }
+
+        let want_layout = env_or("CONDENSER_LAYOUT", "minimal")
+        let init_split: u8 = if want_layout == "split" {
+            1u8
+        } else if want_layout == "details" {
+            2u8
+        } else {
+            let st_env = env_or("CONDENSER_SPLIT", "0")
+            if st_env == "2" { 2u8 } else if st_env == "1" { 1u8 } else { 0u8 }
+        }
+        let init_layout = if want_layout == "slots" {
+            condenser.views.LayoutMode.InlineSlots
+        } else if want_layout == "agent" {
+            condenser.views.LayoutMode.AgentCanvas
+        } else if want_layout == "folder" {
+            condenser.views.LayoutMode.FolderBrowse
+        } else if want_layout == "voice" {
+            condenser.views.LayoutMode.VoicePill
+        } else {
+            condenser.views.LayoutMode.Minimal
+        }
+
+        let init_q = env_or("CONDENSER_QUERY", "")
+        let init_slot_mode = env_or("CONDENSER_SLOTS", if init_layout == .InlineSlots { "bb" } else { "" })
+        let slot_bar = if !init_slot_mode.is_empty() {
+            condenser.views.make_slot_bar(init_slot_mode, snap)
+        } else {
+            condenser.contract.SlotBar {}
+        }
+
+        let init_sel_str = env_or("CONDENSER_SELECT", "0")
+        let init_sel = try { std.num.parse_u64(init_sel_str)? } catch { _ => 0u64 }
+
+        let state = condenser.views.AppState {
+            home: home.clone(),
+            snap: move snap,
+            blink: move blink,
+            sem_router: move sem_router,
+            now_ts,
+            index: move idx,
+            brain_global: move brain_g,
+            brain_query: move brain_q,
+            themes: move themes,
+            theme_ix,
+            layout: init_layout,
+            split_tab: init_split,
+            query: move init_q,
+            selected_ix: init_sel,
+            slot_bar: move slot_bar,
+        }
+
+        let init_expanded = state.snap.ui.start_mode == "bento"
+        let bento_env = env_or("CONDENSER_BENTO", "")
+        if bento_env == "0" {
+            state.snap.ui.bento_home = false
+            state.home_expanded = true
+        } else if bento_env == "1" {
+            state.snap.ui.bento_home = true
+            state.home_expanded = true
+        } else {
+            state.home_expanded = init_expanded
+        }
+        if env_or("CONDENSER_ACTION_SHEET", "0") == "1" {
+            state.action_sheet_open = true
+            state.action_sheet_ix = 0u64
+        }
+        let init_vstate = env_or("CONDENSER_VOICE_STATE", "0")
+        if init_vstate == "1" {
+            state.voice_state = 1u8
+            state.voice_continuous = env_or("CONDENSER_VOICE_LIVE", "0") == "1"
+            state.voice_bars = [
+                18u64, 32u64, 54u64, 78u64, 62u64, 41u64, 86u64, 94u64, 72u64, 48u64,
+                29u64, 66u64, 88u64, 74u64, 52u64, 35u64, 61u64, 83u64, 92u64, 68u64,
+                44u64, 31u64, 58u64, 77u64, 49u64, 28u64, 39u64, 22u64,
+            ]
+        } else if init_vstate == "2" {
+            state.voice_state = 2u8
+            state.voice_bars = [
+                24u64, 36u64, 48u64, 56u64, 42u64, 30u64, 46u64, 58u64, 50u64, 34u64,
+                28u64, 44u64, 54u64, 46u64, 32u64, 26u64, 40u64, 52u64, 48u64, 36u64,
+                28u64, 38u64, 46u64, 40u64, 30u64, 24u64, 28u64, 20u64,
+            ]
+        }
+        let init_widget = env_or("CONDENSER_WIDGET_JSONL", "")
+        if !init_widget.is_empty() {
+            let (ops, _) = condenser.adapters.poll_agent_stream(init_widget)
+            state.agent_ops = move ops
+            state.agent_prompt = env_or("CONDENSER_PROMPT", "")
+            state.agent_streaming = env_or("CONDENSER_STREAMING", "0") == "1"
+            state.layout = .AgentCanvas
+        } else if env_or("CONDENSER_STREAMING", "0") == "1" {
+            state.agent_prompt = env_or("CONDENSER_PROMPT", "")
+            state.agent_streaming = true
+            state.layout = .AgentCanvas
+        }
+        let drawn_frames: u64 = 0u64
+
+        if init_layout == .FolderBrowse {
+            let init_dir = env_or("CONDENSER_DIR", "$home/Downloads")
+            open_folder_into_state(mut state, init_dir)
+        } else if !state.query.is_empty() {
+            condenser.views.refresh_visible(mut state)
+        }
+
+        let mode = env_or("CONDENSER_MODE", "panel")
+        let is_windowed = mode == "window"
+
+        provide { ui.WindowHost, CondenserWaylandLayer } {
+            let r = ui.app.Runner.open<ui.app.Main, condenser.views.Msg>()
+            defer {
+                r.close()
+                if move ctrl_listener is .Some(lfd) {
+                    let _ = try { std.sys.Net.close(move lfd)? }
+                    let _ = try { std.sys.Fs.remove(sock_path)? }
+                }
+            }
+            if is_daemon { r.set_quit_policy(.Explicit) }
+
+            let s = move state
+            let visible = start_visible
+            let opened = false
+            let fonts_bound = false
+            let need_focus = start_visible
+            let pending_focus_win: str = ""
+            let pending_paste_emoji: str = ""
+            let clean = true
+            defer { if !clean { r.abort_turn() } }
+
+            while !r.should_exit() {
+                clean = false
+                r.sh.clear()
+                if ctrl_raw_fd >= 0 {
+                    r.sh.fd(ctrl_raw_fd, condenser.views.Msg.ControlWake)
+                    r.sh.every("bg_refresh", std.time.millis(45_000), condenser.views.Msg.RefreshIndex)
+                }
+                if s.agent_streaming || s.cmd_async_running {
+                    r.sh.every("agent_poll", std.time.millis(120), condenser.views.Msg.PollAgent)
+                }
+                if !s.thumb_loading_file.is_empty() {
+                    r.sh.every("preview_poll", std.time.millis(35), condenser.views.Msg.PollPreview)
+                }
+                if s.gif_loading {
+                    r.sh.every("gif_poll", std.time.millis(120), condenser.views.Msg.PollGif)
+                }
+                if visible && s.layout == .Minimal && s.query.trim().starts_with(";") && !s.gif_anims.is_empty() {
+                    r.sh.every("gif_anim", std.time.millis(100), condenser.views.Msg.TickGifAnim)
+                }
+                if s.voice_state == 1u8 {
+                    r.sh.every("voice_wave", std.time.millis(55), condenser.views.Msg.TickVoiceWave)
+                }
+                if s.voice_state == 2u8 {
+                    r.sh.every("voice_poll", std.time.millis(150), condenser.views.Msg.PollVoice)
+                }
+
+                let is_light = if s.theme_ix < s.themes.len() { s.themes[s.theme_ix].palette.is_light } else { false }
+                let win_theme = if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+                let sz = layout_size(s)
+                let close_pol = if is_daemon { ui.app.ClosePolicy.Hide } else { ui.app.ClosePolicy.Close }
+                let spec = if is_windowed {
+                    ui.app.WindowSpec {
+                        kind: .Standard { initial_size: sz, close: close_pol, visible },
+                        theme: win_theme,
+                    }
+                } else {
+                    ui.app.WindowSpec {
+                        kind: .FloatingPanel {
+                            size: sz,
+                            focus: ui.PanelFocus.Activating,
+                            close: close_pol,
+                            visible,
+                        },
+                        theme: win_theme,
+                    }
+                }
+                r.sh.window_with(ui.app.MAIN, "Condenser", spec)
+                if !opened && !is_windowed {
+                    CondenserWaylandLayer.stage([layer_request_for_state(s)])
+                    defer CondenserWaylandLayer.stage([])
+                    r.reconcile_windows()
+                } else {
+                    r.reconcile_windows()
+                }
+
+                // Dispatch queued FocusWindow / PasteEmoji AFTER layer-shell panel unmaps so the target app has focus!
+                if !visible && !pending_focus_win.is_empty() {
+                    let tgt = pending_focus_win.clone()
+                    pending_focus_win = ""
+                    let _ = condenser.adapters.execute_action(
+                        s.home,
+                        s.snap.desktop,
+                        condenser.contract.Action { kind: .FocusWindow, target: move tgt },
+                        s.slot_bar.slots.view_of(),
+                    )
+                }
+                if !visible && !pending_paste_emoji.is_empty() {
+                    let tgt = pending_paste_emoji.clone()
+                    pending_paste_emoji = ""
+                    let _ = condenser.adapters.execute_action(
+                        s.home,
+                        s.snap.desktop,
+                        condenser.contract.Action { kind: .PasteEmoji, target: move tgt },
+                        s.slot_bar.slots.view_of(),
+                    )
+                }
+
+                if !opened {
+                    if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                    opened = true
+                }
+                if !fonts_bound {
+                    let _ = r.with_window(ui.app.MAIN, |mut sh| { register_fonts(mut sh) })
+                    fonts_bound = true
+                }
+                if need_focus && visible && s.layout != .AgentCanvas {
+                    need_focus = false
+                    let _ = r.send(mut s, ui.app.MAIN, condenser.views.Msg.FocusSearch, |mut st, move m, mut sink| {
+                        let _ = st; let _ = m
+                        sink.focus(condenser.views.search_field_id())
+                    })
+                }
+
+                // Live inline GIF grid search (`;query`): instant cache hit or detached non-blocking fetch!
+                if visible && s.layout == .Minimal && s.query.trim().starts_with(";") {
+                    let gq = s.query.trim()
+                    let term_lo = if gq.len() > 1u64 { lower_ascii(gq[1u64..gq.len()].trim()) } else { "" }
+                    if s.gif_query != term_lo {
+                        s.gif_query = term_lo.clone()
+                        s.gif_items = []
+                        s.gif_anims = []
+                        s.gif_anim_tick = 0u64
+                        s.gif_loading_ticks = 0u64
+                        let (hit, gitems) = condenser.adapters.read_cached_gif_grid_items(home, term_lo)
+                        if hit {
+                            s.gif_items = move gitems
+                            s.gif_loading = false
+                            condenser.views.refresh_visible(mut s)
+                        } else {
+                            let _ = condenser.adapters.start_gif_grid_async(home, term_lo)
+                            s.gif_loading = true
+                            r.sh.every("gif_poll", std.time.millis(120), condenser.views.Msg.PollGif)
+                            condenser.views.refresh_visible(mut s)
+                        }
+                    }
+                } else if s.gif_loading {
+                    s.gif_loading = false
+                    s.gif_loading_ticks = 0u64
+                }
+
+                // Keep cached visible_indices in sync ONCE per query/layout change (0 searches on draw/hover/arrows!)
+                if visible && (!s.cached_vis_valid || s.cached_vis_query != s.query || s.cached_vis_layout != s.layout) {
+                    condenser.views.refresh_visible(mut s)
+                }
+
+                // Upload visible 200×178 GIF thumbnail GPU tiles + load multi-frame `.anim` sprites
+                let uploaded_any = false
+                if visible && s.layout == .Minimal && s.query.trim().starts_with(";") {
+                    let want_gifs = condenser.views.visible_gif_thumb_paths(s)
+                    let gi: u64 = 0u64
+                    while gi < want_gifs.len() {
+                        let gp = want_gifs[gi]
+                        let _ = s.gif_thumbs_tried.insert(gp.clone())
+                        if condenser.adapters.read_cached_gif_thumb_rgba(gp) is .Some(rgba) {
+                            let gid = ui.ImageId.none()
+                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                gid = sh.upload_image(rgba.view_of(), condenser.adapters.GIF_TILE_W, condenser.adapters.GIF_TILE_H)
+                            })
+                            if !gid.is_none() {
+                                let _ = s.gif_thumbs.insert(gp.clone(), gid)
+                                uploaded_any = true
+                            }
+                        }
+                        gi += 1u64
+                    }
+                    // Ensure currently visible GIF tiles (scroll window + 1 row lookahead) have `.anim` frames loaded
+                    let cols = if s.snap.ui.gif_cols >= 2u64 { s.snap.ui.gif_cols } else { 4u64 }
+                    let v_start = s.scroll_row * cols
+                    let v_end_raw = v_start + (cols * 3u64)
+                    let v_end = if v_end_raw < s.gif_items.len() { v_end_raw } else { s.gif_items.len() }
+                    let ai = if v_start < s.gif_items.len() { v_start } else { 0u64 }
+                    while ai < v_end {
+                        let gp = s.gif_items[ai].path
+                        if !gp.is_empty() && s.gif_thumbs.contains(gp) {
+                            let have = false
+                            let k: u64 = 0u64
+                            while k < s.gif_anims.len() {
+                                if s.gif_anims[k].path == gp { have = true; break }
+                                k += 1u64
+                            }
+                            if !have {
+                                let frames = condenser.adapters.read_cached_gif_anim_frames(gp)
+                                if frames.len() > 1u64 {
+                                    s.gif_anims.push(condenser.views.GifAnim { path: gp.clone(), frames: move frames })
+                                }
+                            }
+                        }
+                        ai += 1u64
+                    }
+                    if !s.gif_anims.is_empty() {
+                        r.sh.every("gif_anim", std.time.millis(100), condenser.views.Msg.TickGifAnim)
+                    }
+                }
+
+                // Lazily upload real 44×44 Retina Linux app icons & full-color Noto Color Emoji tiles
+                if visible && s.layout != .AgentCanvas && s.layout != .InlineSlots {
+                    let want_icons = condenser.views.visible_icon_names(s)
+                    let emoji_batch: Vec<str> = []
+                    let ei: u64 = 0u64
+                    while ei < want_icons.len() {
+                        let nm = want_icons[ei]
+                        if nm.starts_with("emoji:") || nm.starts_with("emote:") {
+                            emoji_batch.push(nm.clone())
+                        }
+                        ei += 1u64
+                    }
+                    if !emoji_batch.is_empty() {
+                        condenser.adapters.render_emoji_icons_batch(home, emoji_batch.view_of())
+                    }
+                    let wi: u64 = 0u64
+                    while wi < want_icons.len() {
+                        let nm = want_icons[wi]
+                        let _ = s.icons_tried.insert(nm.clone())
+                        let rgba_opt = if nm.starts_with("emoji:") || nm.starts_with("emote:") {
+                            condenser.adapters.read_cached_emoji_icon_rgba(home, nm)
+                        } else {
+                            condenser.adapters.extract_app_icon_rgba(nm, home)
+                        }
+                        if move rgba_opt is .Some(rgba) {
+                            let uploaded = ui.ImageId.none()
+                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                uploaded = sh.upload_image(rgba.view_of(), 44u64, 44u64)
+                            })
+                            if !uploaded.is_none() {
+                                let _ = s.icon_ids.insert(nm.clone(), uploaded)
+                                uploaded_any = true
+                            }
+                        }
+                        wi += 1u64
+                    }
+                }
+
+                // Non-blocking rich previews (pure-Blood text/dir/stat + instant disk-cache or async condenser-preview!)
+                if visible && s.split_tab > 0u8 && (s.layout == .Minimal || s.layout == .FolderBrowse) {
+                    let prev_p = s.preview_path.clone()
+                    sync_split_text_and_details(mut s)
+                    if s.preview_path != prev_p { uploaded_any = true }
+                    let vp = condenser.views.selected_item_path(s)
+                    if condenser.adapters.is_previewable_media(vp) && vp != s.thumb_path {
+                        if condenser.adapters.read_cached_media_preview_rgba(vp, home) is .Some(rgba) {
+                            let prev = s.thumb_id
+                            let new_id = ui.ImageId.none()
+                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                new_id = sh.replace_image(prev, rgba.view_of(), 448u64, 270u64)
+                            })
+                            s.thumb_id = new_id
+                            s.thumb_path = vp.clone()
+                            s.preview_meta = condenser.adapters.read_media_preview_meta(vp, home)
+                            s.thumb_loading_path = ""
+                            s.thumb_loading_file = ""
+                            s.thumb_loading_ticks = 0u64
+                            uploaded_any = true
+                        } else if s.thumb_loading_path != vp {
+                            let batch_paths = condenser.views.visible_media_paths_around_selection(s)
+                            s.thumb_loading_path = vp.clone()
+                            s.thumb_loading_file = condenser.adapters.start_media_previews_batch_async(batch_paths.view_of(), home)
+                            s.thumb_loading_ticks = 0u64
+                            s.preview_meta = ""
+                            r.sh.every("preview_poll", std.time.millis(35), condenser.views.Msg.PollPreview)
+                            uploaded_any = true
+                        }
+                    } else if !condenser.adapters.is_previewable_media(vp) && !s.thumb_loading_path.is_empty() {
+                        s.thumb_loading_path = ""
+                        s.thumb_loading_file = ""
+                        s.thumb_loading_ticks = 0u64
+                    }
+                }
+                if uploaded_any {
+                    r.invalidate(ui.app.MAIN)
+                }
+
+                let pump = r.begin_pre_shell()
+                loop {
+                    match move pump {
+                        .Done => {
+                            if r.is_post_route() { break }
+                            if r.check_quit_after_step() { clean = true; return 0u8 }
+                            let qp = r.maybe_queue_quit()
+                            if !(qp is .Done) { pump = move qp; continue }
+                            r.reconcile_wakes()
+                            r.begin_post_route()
+                            pump = r.poll_and_begin_route()
+                        }
+                        .Draw { slot } => {
+                            let leased = r.take_slot(slot)
+                            if move leased is .Some(lw) {
+                                defer r.restore_slot(slot, move lw)
+                                condenser.views.draw(s, mut lw.session.scene.draft)
+                            }
+                            pump = r.after_draw()
+                            drawn_frames += 1u64
+                            if exit_after_draw > 0u64 && drawn_frames >= exit_after_draw {
+                                clean = true
+                                return 0u8
+                            }
+                        }
+                        .On { slot, msg } => {
+                            let sink = r.begin_on_any(slot)
+                            if msg is .ControlWake {
+                                loop {
+                                    let cmd_opt = poll_control_cmd(ctrl_listener)
+                                    let .Some(cmd) = cmd_opt else { break }
+                                    if cmd == "quit" {
+                                        sink.quit()
+                                    } else if cmd == "hide" {
+                                        visible = false
+                                    } else if cmd == "show" || (cmd == "toggle" && !visible) {
+                                        refresh_windows_fast(mut s)
+                                        visible = true
+                                        s.layout = .Minimal
+                                        s.split_tab = 0u8
+                                        s.split_auto = false
+                                        s.split_user_closed = false
+                                        s.home_expanded = s.snap.ui.start_mode == "bento"
+                                        s.bento_zone = 0u8
+                                        s.bento_ix = 0u64
+                                        s.bento_last_col = 0u8
+                                        s.action_sheet_open = false
+                                        s.action_sheet_ix = 0u64
+                                        s.query = ""
+                                        s.selected_ix = 0u64
+                                        s.scroll_row = 0u64
+                                        s.toast = ""
+                                        condenser.views.refresh_visible(mut s)
+                                        need_focus = true
+                                    } else if cmd == "emojis" || cmd == "gifs" || cmd == "clipboard" {
+                                        refresh_windows_fast(mut s)
+                                        visible = true
+                                        s.layout = .Minimal
+                                        s.split_tab = 0u8
+                                        s.action_sheet_open = false
+                                        s.action_sheet_ix = 0u64
+                                        s.query = if cmd == "emojis" { ":" } else if cmd == "gifs" { ";" } else { "$" }
+                                        s.selected_ix = 0u64
+                                        s.scroll_row = 0u64
+                                        s.toast = ""
+                                        condenser.views.refresh_visible(mut s)
+                                        need_focus = true
+                                    } else if cmd == "toggle" && visible {
+                                        visible = false
+                                    } else if cmd == "voice" || cmd == "voice-live" {
+                                        let want_live = cmd == "voice-live" || s.snap.voice.mode == "continuous"
+                                        if s.voice_state == 1u8 {
+                                            if s.voice_continuous {
+                                                // Dismiss persistent continuous pill cleanly on 2nd press
+                                                s.voice_continuous = false
+                                                s.voice_heard_speech = false
+                                                s.voice_silence_ticks = 0u64
+                                                let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                                s.voice_state = 0u8
+                                                if is_daemon { visible = false; s.layout = .Minimal }
+                                            } else {
+                                                let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                                s.voice_state = 2u8
+                                                s.toast = ""
+                                            }
+                                        } else if s.voice_state == 0u8 {
+                                            refresh_windows_fast(mut s)
+                                            visible = true
+                                            s.layout = .VoicePill
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.toast = ""
+                                            s.voice_was_agent = false
+                                            s.voice_continuous = want_live
+                                            s.voice_heard_speech = false
+                                            s.voice_silence_ticks = 0u64
+                                            let _ = condenser.adapters.start_voice_dictation(s.home)
+                                            s.voice_state = 1u8
+                                            let init_bars: Vec<u64> = []
+                                            let bi: u64 = 0u64
+                                            while bi < 28u64 { init_bars.push(8u64); bi += 1u64 }
+                                            s.voice_bars = move init_bars
+                                        }
+                                    } else if cmd == "kill-cua" {
+                                        condenser.adapters.trigger_cua_kill_switch(s.home)
+                                    } else if cmd == "refresh" {
+                                        reload_state_snapshot(mut s)
+                                    } else if cmd.starts_with("render ") {
+                                        let wpath = cmd[7u64..cmd.len()].trim().clone()
+                                        let wops = condenser.adapters.read_widget_file(wpath)
+                                        if !wops.is_empty() {
+                                            // Derive clean display title from first Header op — NEVER show the JSONL cache path!
+                                            let wtitle = "Condenser"
+                                            let wi: u64 = 0u64
+                                            while wi < wops.len() {
+                                                if wops[wi] is .Header { title, .. } {
+                                                    if !title.is_empty() { wtitle = title.clone() }
+                                                    break
+                                                }
+                                                wi += 1u64
+                                            }
+                                            s.agent_ops = move wops
+                                            s.agent_prompt = move wtitle
+                                            s.agent_route = ""
+                                            s.agent_streaming = false
+                                            s.widget_sel_ix = 0u64
+                                            s.layout = .AgentCanvas
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.toast = ""
+                                            visible = true
+                                        }
+                                    } else if cmd.starts_with("ask ") {
+                                        let aq = cmd[4u64..cmd.len()].trim().clone()
+                                        if !aq.is_empty() {
+                                            let dec_ipc = condenser.decision.decide(aq, aq.ends_with("?"), s.index, s.blink, s.sem_router, s.snap.items.view_of(), s.snap.aliases.view_of(), s.snap.configured_actions.view_of(), s.snap.grammars.view_of(), s.now_ts, s.brain_global, s.brain_query)
+                                            let run_q = if dec_ipc.verdict == .OpenWidget && dec_ipc.target_text.starts_with("WIZARD:") {
+                                                dec_ipc.target_text.clone()
+                                            } else {
+                                                aq.clone()
+                                            }
+                                            s.agent_prompt = aq.clone()
+                                            s.agent_route = run_q.clone()
+                                            s.widget_sel_ix = 0u64
+                                            s.agent_ops = [
+                                                condenser.contract.GenOp.Text { body: aq.clone() },
+                                            ]
+                                            s.agent_stream_path = condenser.adapters.start_agent_stream(run_q, s.home, "")
+                                            s.agent_streaming = true
+                                            s.agent_auto_fired = dec_ipc.verdict == .BlockIrreversible
+                                            s.layout = .AgentCanvas
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.toast = if dec_ipc.verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            visible = true
+                                        }
+                                    }
+                                }
+                            } else if msg is .ToggleVoice {
+                                if s.voice_state == 0u8 {
+                                    s.voice_was_agent = (s.layout == .AgentCanvas) || s.query.trim().starts_with("?")
+                                    let _ = condenser.adapters.start_voice_dictation(s.home)
+                                    s.voice_state = 1u8
+                                    let init_bars: Vec<u64> = []
+                                    let bi: u64 = 0u64
+                                    while bi < 28u64 { init_bars.push(8u64); bi += 1u64 }
+                                    s.voice_bars = move init_bars
+                                    s.toast = ""
+                                } else if s.voice_state == 1u8 {
+                                    let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                    s.voice_state = 2u8
+                                    s.toast = ""
+                                }
+                            } else if msg is .TickVoiceWave {
+                                if s.voice_state == 1u8 {
+                                    let lvl = condenser.adapters.sample_voice_level(s.home)
+                                    let next_bars: Vec<u64> = []
+                                    let bi: u64 = 1u64
+                                    while bi < s.voice_bars.len() {
+                                        next_bars.push(s.voice_bars[bi])
+                                        bi += 1u64
+                                    }
+                                    while next_bars.len() < 27u64 { next_bars.push(8u64) }
+                                    next_bars.push(lvl)
+                                    s.voice_bars = move next_bars
+                                    // Silence-VAD auto-commit in persistent continuous voice mode!
+                                    if s.voice_continuous {
+                                        if lvl >= 18u64 {
+                                            s.voice_heard_speech = true
+                                            s.voice_silence_ticks = 0u64
+                                        } else if s.voice_heard_speech {
+                                            s.voice_silence_ticks += 1u64
+                                            if (s.voice_silence_ticks * 55u64) >= s.snap.voice.silence_ms {
+                                                s.voice_heard_speech = false
+                                                s.voice_silence_ticks = 0u64
+                                                let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                                s.voice_state = 2u8
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if msg is .PollVoice {
+                                if s.voice_state == 2u8 {
+                                    let (done, txt, err) = condenser.adapters.poll_voice_dictation(s.home)
+                                    if done {
+                                        let from_pill = s.layout == .VoicePill
+                                        s.voice_state = 0u8
+                                        if !txt.is_empty() {
+                                            let (clean_txt, is_q) = strip_voice_trailing_punct(txt)
+                                            let norm_stop = condenser.index.normalize_words(clean_txt)
+                                            if s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close") {
+                                                s.voice_continuous = false
+                                                if is_daemon { visible = false; s.layout = .Minimal }
+                                            } else {
+                                            let dec = condenser.decision.decide(
+                                                clean_txt,
+                                                is_q,
+                                                s.index,
+                                                s.blink,
+                                                s.sem_router,
+                                                s.snap.items.view_of(),
+                                                s.snap.aliases.view_of(),
+                                                s.snap.configured_actions.view_of(),
+                                                s.snap.grammars.view_of(),
+                                                s.now_ts,
+                                                s.brain_global,
+                                                s.brain_query,
+                                            )
+                                            condenser.adapters.log_interaction(
+                                                s.home,
+                                                if from_pill { "voice_pill" } else { "voice_bar" },
+                                                txt,
+                                                "${dec.verdict}",
+                                                dec.reason,
+                                                dec.target_text,
+                                            )
+                                            if dec.verdict == .LearnAlias {
+                                                let parts = dec.target_text.split("|")
+                                                if parts.len() >= 2u64 {
+                                                    let sp = parts[0].trim().clone()
+                                                    let tg = parts[1].trim().clone()
+                                                    let _ = condenser.adapters.learn_alias(s.home, sp, tg, "explicit")
+                                                    s.snap.aliases.push((sp.clone(), tg.clone()))
+                                                    condenser.adapters.desktop_toast("Condenser", "Learned: $sp → $tg")
+                                                    s.toast = "Learned: $sp → $tg"
+                                                }
+                                                if from_pill && is_daemon {
+                                                    visible = false
+                                                    s.layout = .Minimal
+                                                }
+                                            } else if dec.verdict == .CopyTranscript {
+                                                let body = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                s.toast = condenser.adapters.copy_transcript_to_clipboard(body)
+                                                if from_pill && is_daemon {
+                                                    visible = false
+                                                    s.layout = .Minimal
+                                                }
+                                            } else if dec.verdict == .SaveVoiceNote {
+                                                let note_body = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                s.toast = condenser.adapters.save_voice_note(s.home, note_body)
+                                                if from_pill && is_daemon {
+                                                    visible = false
+                                                    s.layout = .Minimal
+                                                }
+                                            } else if dec.verdict == .AutoExecute && (dec.matched_action is .Some(mact)) {
+                                                // High-confidence ReadOnly/Reversible action -> execute in <5ms, ZERO LLM!
+                                                if dec.matched_item_ix is .Some(bix) {
+                                                    if bix < s.snap.items.len() {
+                                                        condenser.adapters.record_launch(s.home, s.snap.items[bix].id, condenser.index.normalize_words(clean_txt))
+                                                    }
+                                                }
+                                                if mact.kind == .BrowseDir {
+                                                    open_folder_into_state(mut s, mact.target)
+                                                    s.toast = ""
+                                                } else if mact.kind == .OpenSlots {
+                                                    s.slot_bar = condenser.views.make_slot_bar(mact.target, s.snap)
+                                                    s.layout = .InlineSlots
+                                                    s.split_tab = 0u8
+                                                    s.query = ""
+                                                    s.slot_choice_ix = 0u64
+                                                    s.toast = ""
+                                                    need_focus = true
+                                                } else if mact.kind == .RunConfigured {
+                                                    if find_configured_action(s.snap, mact.target) is .Some(ca) {
+                                                        if ca.mode == "widget" || ca.mode == "agent" {
+                                                            s.agent_prompt = ca.title.clone()
+                                                            s.agent_route = ""
+                                                            s.widget_sel_ix = 0u64
+                                                            s.agent_ops = [
+                                                                condenser.contract.GenOp.Header { title: ca.title.clone(), subtitle: "Running…", badge: "", tone: .Accent },
+                                                            ]
+                                                            let empty_slots: Vec<condenser.contract.Slot> = []
+                                                            s.agent_stream_path = condenser.adapters.start_configured_action_widget(s.home, ca.id, empty_slots.view_of(), "", false)
+                                                            s.agent_streaming = true
+                                                            s.agent_auto_fired = false
+                                                            s.layout = .AgentCanvas
+                                                            s.split_tab = 0u8
+                                                            s.query = ""
+                                                            s.toast = ""
+                                                        } else {
+                                                            let delay_f = ca.id.starts_with("focus-")
+                                                            let empty_slots: Vec<condenser.contract.Slot> = []
+                                                            let _ = condenser.adapters.run_configured_action_detached(s.home, ca.id, empty_slots.view_of(), "", false, delay_f)
+                                                            if is_daemon {
+                                                                visible = false
+                                                                s.split_tab = 0u8
+                                                                s.query = ""
+                                                                s.selected_ix = 0u64
+                                                                s.scroll_row = 0u64
+                                                                s.layout = .Minimal
+                                                            } else {
+                                                                sink.quit()
+                                                            }
+                                                        }
+                                                    }
+                                                } else if mact.kind == .FocusWindow {
+                                                    if is_daemon {
+                                                        pending_focus_win = mact.target.clone()
+                                                        visible = false
+                                                        s.split_tab = 0u8
+                                                        s.query = ""
+                                                        s.selected_ix = 0u64
+                                                        s.scroll_row = 0u64
+                                                        s.layout = .Minimal
+                                                    } else {
+                                                        let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
+                                                        sink.quit()
+                                                    }
+                                                } else {
+                                                    let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
+                                                    if is_daemon {
+                                                        visible = false
+                                                        s.split_tab = 0u8
+                                                        s.query = ""
+                                                        s.selected_ix = 0u64
+                                                        s.scroll_row = 0u64
+                                                        s.layout = .Minimal
+                                                    } else {
+                                                        sink.quit()
+                                                    }
+                                                }
+                                            } else if dec.verdict == .RunBackgroundCua {
+                                                // Background Computer Use: immediately hide Condenser and run detached
+                                                let cands = collect_top_candidates(s, clean_txt)
+                                                let _ = condenser.adapters.write_handoff_packet(
+                                                    s.home,
+                                                    if from_pill { "voice_pill" } else { "voice_bar" },
+                                                    clean_txt,
+                                                    "${dec.verdict}",
+                                                    "${dec.blast}",
+                                                    dec.confidence,
+                                                    dec.reason,
+                                                    cands.view_of(),
+                                                )
+                                                let body_cua = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                condenser.adapters.start_background_cua(s.home, body_cua)
+                                                if is_daemon {
+                                                    visible = false
+                                                    s.split_tab = 0u8
+                                                    s.query = ""
+                                                    s.selected_ix = 0u64
+                                                    s.scroll_row = 0u64
+                                                    s.layout = .Minimal
+                                                } else {
+                                                    sink.quit()
+                                                }
+                                            } else if dec.verdict == .OpenBbSlots {
+                                                s.slot_bar = condenser.views.make_slot_bar("bb", s.snap)
+                                                s.layout = .InlineSlots
+                                                s.split_tab = 0u8
+                                                s.query = dec.target_text.clone()
+                                                s.slot_choice_ix = 0u64
+                                                s.toast = ""
+                                                need_focus = true
+                                            } else if dec.verdict == .ShowMatches && !s.voice_was_agent {
+                                                let search_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                s.last_voice_miss = search_q.clone()
+                                                s.layout = .Minimal
+                                                s.query = move search_q
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                s.toast = ""
+                                                need_focus = true
+                                            } else {
+                                                // OpenWidget / BlockIrreversible / EscalateAgent -> request-scoped handoff!
+                                                let prompt_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                let cands = collect_top_candidates(s, clean_txt)
+                                                let hp = condenser.adapters.write_handoff_packet(
+                                                    s.home,
+                                                    if from_pill { "voice_pill" } else { "voice_bar" },
+                                                    clean_txt,
+                                                    "${dec.verdict}",
+                                                    "${dec.blast}",
+                                                    dec.confidence,
+                                                    dec.reason,
+                                                    cands.view_of(),
+                                                )
+                                                let disp_title = if prompt_q.starts_with("WIZARD:") { clean_txt.clone() } else { prompt_q.clone() }
+                                                s.agent_prompt = disp_title.clone()
+                                                s.agent_route = prompt_q.clone()
+                                                s.widget_sel_ix = 0u64
+                                                s.agent_ops = [
+                                                    condenser.contract.GenOp.Text { body: move disp_title },
+                                                ]
+                                                s.agent_stream_path = condenser.adapters.start_agent_stream(prompt_q, s.home, hp)
+                                                s.agent_streaming = true
+                                                s.agent_auto_fired = dec.verdict == .BlockIrreversible
+                                                s.layout = .AgentCanvas
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.toast = if dec.verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
+                                            // Keep persistent continuous pill listening if we didn't switch into a full interactive view!
+                                            if s.voice_continuous && s.layout == .VoicePill && visible {
+                                                s.voice_heard_speech = false
+                                                s.voice_silence_ticks = 0u64
+                                                let _ = condenser.adapters.start_voice_dictation(s.home)
+                                                s.voice_state = 1u8
+                                            }
+                                            }
+                                        } else {
+                                            s.toast = if err.is_empty() { "No speech detected" } else { "Voice error: $err" }
+                                            if s.voice_continuous && s.layout == .VoicePill && visible && err.is_empty() {
+                                                s.voice_heard_speech = false
+                                                s.voice_silence_ticks = 0u64
+                                                let _ = condenser.adapters.start_voice_dictation(s.home)
+                                                s.voice_state = 1u8
+                                            } else if from_pill && is_daemon {
+                                                s.voice_continuous = false
+                                                visible = false
+                                                s.layout = .Minimal
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if msg is .RefreshIndex {
+                                if !visible { reload_state_snapshot(mut s) }
+                            } else if msg is .TickGifAnim {
+                                if visible && s.layout == .Minimal && s.query.trim().starts_with(";") && !s.gif_anims.is_empty() {
+                                    s.gif_anim_tick += 1u64
+                                    let tick = s.gif_anim_tick
+                                    let swapped = false
+                                    let cols = if s.snap.ui.gif_cols >= 2u64 { s.snap.ui.gif_cols } else { 4u64 }
+                                    let v_start = s.scroll_row * cols
+                                    let v_end_raw = v_start + (cols * 2u64)
+                                    let v_end = if v_end_raw < s.gif_items.len() { v_end_raw } else { s.gif_items.len() }
+                                    let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                        let gi = if v_start < s.gif_items.len() { v_start } else { 0u64 }
+                                        while gi < v_end {
+                                            let gp = s.gif_items[gi].path
+                                            let ai: u64 = 0u64
+                                            while ai < s.gif_anims.len() {
+                                                if s.gif_anims[ai].path == gp {
+                                                    let flen = s.gif_anims[ai].frames.len()
+                                                    if flen > 1u64 {
+                                                        let prev_id = s.gif_thumbs.get(gp) ?? ui.ImageId.none()
+                                                        if !prev_id.is_none() {
+                                                            let fi = tick % flen
+                                                            let next_id = sh.replace_image(
+                                                                prev_id,
+                                                                s.gif_anims[ai].frames[fi].view_of(),
+                                                                condenser.adapters.GIF_TILE_W,
+                                                                condenser.adapters.GIF_TILE_H,
+                                                            )
+                                                            if !next_id.is_none() {
+                                                                let _ = s.gif_thumbs.insert(gp.clone(), next_id)
+                                                                swapped = true
+                                                            }
+                                                        }
+                                                    }
+                                                    break
+                                                }
+                                                ai += 1u64
+                                            }
+                                            gi += 1u64
+                                        }
+                                    })
+                                    if swapped {
+                                        r.invalidate(ui.app.MAIN)
+                                    }
+                                }
+                            } else if msg is .PollGif {
+                                if s.gif_loading {
+                                    s.gif_loading_ticks += 1u64
+                                    let (hit, gitems) = condenser.adapters.read_cached_gif_grid_items(s.home, s.gif_query)
+                                    if hit {
+                                        s.gif_items = move gitems
+                                        s.gif_loading = false
+                                        s.gif_loading_ticks = 0u64
+                                        condenser.views.refresh_visible(mut s)
+                                        r.invalidate(ui.app.MAIN)
+                                    } else if s.gif_loading_ticks > 80u64 {
+                                        s.gif_loading = false
+                                        s.gif_loading_ticks = 0u64
+                                    }
+                                }
+                            } else if msg is .PollPreview {
+                                if !s.thumb_loading_file.is_empty() {
+                                    s.thumb_loading_ticks += 1u64
+                                    let cur_vp = condenser.views.selected_item_path(s)
+                                    if cur_vp != s.thumb_loading_path {
+                                        // User already moved to another row — drop stale job cleanly!
+                                        s.thumb_loading_path = ""
+                                        s.thumb_loading_file = ""
+                                        s.thumb_loading_ticks = 0u64
+                                    } else if condenser.adapters.read_cached_media_preview_rgba(cur_vp, s.home) is .Some(rgba) {
+                                        let prev = s.thumb_id
+                                        let new_id = ui.ImageId.none()
+                                        let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                            new_id = sh.replace_image(prev, rgba.view_of(), 448u64, 270u64)
+                                        })
+                                        s.thumb_id = new_id
+                                        s.thumb_path = cur_vp.clone()
+                                        s.preview_meta = condenser.adapters.read_media_preview_meta(cur_vp, s.home)
+                                        s.thumb_loading_path = ""
+                                        s.thumb_loading_file = ""
+                                        s.thumb_loading_ticks = 0u64
+                                        r.invalidate(ui.app.MAIN)
+                                    } else if s.thumb_loading_ticks > 140u64 {
+                                        s.thumb_loading_path = ""
+                                        s.thumb_loading_file = ""
+                                        s.thumb_loading_ticks = 0u64
+                                    }
+                                }
+                            } else if msg is .PollAgent {
+                                if s.cmd_async_running {
+                                    let (c_done, c_ok, c_out) = condenser.adapters.poll_agent_cmd_async(s.cmd_async_path)
+                                    if c_done {
+                                        s.cmd_async_running = false
+                                        s.cmd_async_path = ""
+                                        s.agent_ops.push(condenser.contract.GenOp.Code {
+                                            lang: if c_ok { "output · exit 0" } else { "output · error" },
+                                            text: move c_out,
+                                        })
+                                        s.toast = if c_ok { "Command succeeded" } else { "Command exited non-zero" }
+                                    }
+                                }
+                                if s.agent_streaming {
+                                    let (ops, is_done) = condenser.adapters.poll_agent_stream(s.agent_stream_path)
+                                    if !ops.is_empty() { s.agent_ops = move ops }
+                                    if is_done {
+                                        s.agent_streaming = false
+                                        s.toast = ""
+                                        // Graduated autonomy: if Agent marked the primary action auto=1 AND our deterministic
+                                        // pure-Blood safety gate approves it, execute ASYNC (never freezes UI)!
+                                        if !s.agent_auto_fired {
+                                            let ai: u64 = 0u64
+                                            while ai < s.agent_ops.len() {
+                                                if s.agent_ops[ai] is .Actions { items } {
+                                                    if !items.is_empty() {
+                                                        let first = items[0u64].clone()
+                                                        if condenser.adapters.is_safe_to_auto_run(first) {
+                                                            s.agent_auto_fired = true
+                                                            if first.kind == .RunCmd {
+                                                                s.cmd_async_path = condenser.adapters.start_agent_cmd_async(first.target, s.home)
+                                                                s.cmd_async_running = true
+                                                                s.toast = "Running read-only check..."
+                                                            } else if first.kind == .RunHarness || first.kind == .LaunchApp || first.kind == .PlayMpv {
+                                                                s.toast = condenser.adapters.execute_action(s.home, s.snap.desktop, first, s.slot_bar.slots.view_of())
+                                                                if is_daemon {
+                                                                    visible = false
+                                                                    s.split_tab = 0u8
+                                                                    s.query = ""
+                                                                    s.selected_ix = 0u64
+                                                                    s.scroll_row = 0u64
+                                                                    s.layout = .Minimal
+                                                                } else {
+                                                                    sink.quit()
+                                                                }
+                                                            }
+                                                        } else if first.needs_confirm {
+                                                            s.toast = "Permission required — Enter/Y to confirm"
+                                                        }
+                                                    }
+                                                    break
+                                                }
+                                                ai += 1u64
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if msg is .PromoteToBb {
+                                if !s.agent_prompt.is_empty() {
+                                    s.toast = condenser.adapters.promote_handoff_to_bb(s.home, s.agent_prompt)
+                                }
+                            } else if msg is .CloseApp {
+                                // Emergency kill-switch: double-pressing Escape within 1.0s severs any running background CUA!
+                                let esc_now = std.sys.Clock.wall().ns
+                                if s.last_esc_ns > 0 && (esc_now - s.last_esc_ns) < 1_000_000_000 {
+                                    condenser.adapters.trigger_cua_kill_switch(s.home)
+                                    s.last_esc_ns = 0
+                                } else {
+                                    s.last_esc_ns = esc_now
+                                }
+                                if s.voice_state == 1u8 {
+                                    let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                }
+                                s.voice_state = 0u8
+                                s.voice_continuous = false
+                                if is_daemon {
+                                    visible = false
+                                    s.split_tab = 0u8
+                                    s.query = ""
+                                    s.selected_ix = 0u64
+                                    s.scroll_row = 0u64
+                                    s.layout = .Minimal
+                                } else {
+                                    sink.quit()
+                                }
+                            } else {
+                                let want_refocus = !(msg is .QueryChanged(_))
+                                let pre_item_id = condenser.views.selected_item_id(s)
+                                let pre_query_norm = condenser.index.normalize_words(s.query)
+                                if condenser.views.apply_msg(mut s, move msg) is .Some(act) {
+                                    if !pre_item_id.is_empty() && (act.kind == .PlayMpv || act.kind == .OpenFile || act.kind == .BrowseDir || act.kind == .FocusWindow || act.kind == .LaunchApp || act.kind == .CopyText || act.kind == .OpenBbThread) {
+                                        condenser.adapters.record_launch(s.home, pre_item_id, pre_query_norm)
+                                        let (ng, nq) = condenser.adapters.load_brain_boosts(s.home)
+                                        s.brain_global = move ng
+                                        s.brain_query = move nq
+                                        // Implicit voice-miss adaptation: if voice landed on ShowMatches and the user picks an App/Window,
+                                        // record spoken -> canonical app name (promotes to active alias on 2nd confirmation!)
+                                        if !s.last_voice_miss.is_empty() && (act.kind == .FocusWindow || act.kind == .LaunchApp) {
+                                            let miss_norm = condenser.index.normalize_words(s.last_voice_miss)
+                                            let spoken_tok = if miss_norm.starts_with("focus ") {
+                                                miss_norm[6u64..miss_norm.len()].trim().clone()
+                                            } else if miss_norm.starts_with("open ") {
+                                                miss_norm[5u64..miss_norm.len()].trim().clone()
+                                            } else if miss_norm.starts_with("switch to ") {
+                                                miss_norm[10u64..miss_norm.len()].trim().clone()
+                                            } else {
+                                                miss_norm.clone()
+                                            }
+                                            if !spoken_tok.is_empty() && !spoken_tok.contains(" ") {
+                                                let ii: u64 = 0u64
+                                                while ii < s.snap.items.len() {
+                                                    if s.snap.items[ii].id == pre_item_id {
+                                                        let canon_raw = if s.snap.items[ii].kind == .Window && !s.snap.items[ii].subtitle.is_empty() {
+                                                            s.snap.items[ii].subtitle.clone()
+                                                        } else {
+                                                            s.snap.items[ii].title.clone()
+                                                        }
+                                                        let canon = condenser.index.normalize_words(canon_raw)
+                                                        if !canon.is_empty() && canon != spoken_tok && !canon.contains(spoken_tok) {
+                                                            let _ = condenser.adapters.learn_alias(s.home, spoken_tok, canon, "implicit")
+                                                        }
+                                                        break
+                                                    }
+                                                    ii += 1u64
+                                                }
+                                            }
+                                            s.last_voice_miss = ""
+                                        }
+                                    }
+                                    if act.kind == .BrowseDir {
+                                        open_folder_into_state(mut s, act.target)
+                                    } else if act.kind == .AskAgent {
+                                        let q = if act.target.is_empty() { s.query.trim().clone() } else { act.target.clone() }
+                                        if !q.is_empty() {
+                                            let dec_bar = condenser.decision.decide(q, q.ends_with("?"), s.index, s.blink, s.sem_router, s.snap.items.view_of(), s.snap.aliases.view_of(), s.snap.configured_actions.view_of(), s.snap.grammars.view_of(), s.now_ts, s.brain_global, s.brain_query)
+                                            let cands = collect_top_candidates(s, q)
+                                            let hp = condenser.adapters.write_handoff_packet(s.home, "agent_bar", q, "${dec_bar.verdict}", "${dec_bar.blast}", dec_bar.confidence, dec_bar.reason, cands.view_of())
+                                            condenser.adapters.log_interaction(s.home, "agent_bar", q, "${dec_bar.verdict}", dec_bar.reason, q)
+                                            if dec_bar.verdict == .RunBackgroundCua {
+                                                let body_cua = if dec_bar.target_text.is_empty() { q.clone() } else { dec_bar.target_text.clone() }
+                                                condenser.adapters.start_background_cua(s.home, body_cua)
+                                                if is_daemon {
+                                                    visible = false
+                                                    s.split_tab = 0u8
+                                                    s.query = ""
+                                                    s.selected_ix = 0u64
+                                                    s.scroll_row = 0u64
+                                                    s.layout = .Minimal
+                                                } else {
+                                                    sink.quit()
+                                                }
+                                            } else {
+                                                let run_q = if q.starts_with("WIZARD:") {
+                                                    q.clone()
+                                                } else if dec_bar.verdict == .OpenWidget && dec_bar.target_text.starts_with("WIZARD:") {
+                                                    dec_bar.target_text.clone()
+                                                } else {
+                                                    q.clone()
+                                                }
+                                                let disp_q = if q.starts_with("WIZARD:") && !s.agent_prompt.is_empty() {
+                                                    s.agent_prompt.clone()
+                                                } else {
+                                                    q.clone()
+                                                }
+                                                s.agent_prompt = disp_q.clone()
+                                                s.agent_route = run_q.clone()
+                                                s.widget_sel_ix = 0u64
+                                                s.agent_ops = [
+                                                    condenser.contract.GenOp.Text { body: move disp_q },
+                                                ]
+                                                s.agent_stream_path = condenser.adapters.start_agent_stream(run_q, s.home, hp)
+                                                s.agent_streaming = true
+                                                s.agent_auto_fired = dec_bar.verdict == .BlockIrreversible
+                                                s.layout = .AgentCanvas
+                                                s.split_tab = 0u8
+                                                s.toast = if dec_bar.verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
+                                        }
+                                    } else if act.kind == .RunConfigured {
+                                        if find_configured_action(s.snap, act.target) is .Some(ca) {
+                                            let use_slots = if s.layout == .InlineSlots && s.slot_bar.action_id == ca.id {
+                                                s.slot_bar.slots.clone()
+                                            } else {
+                                                ca.args.clone()
+                                            }
+                                            let use_q = if s.layout == .InlineSlots { s.query.trim().clone() } else { "" }
+                                            let is_risky = ca.blast == "external" || ca.blast == "irreversible"
+                                            if is_risky && !act.auto_run {
+                                                s.agent_prompt = ca.title.clone()
+                                                s.agent_route = ""
+                                                s.widget_sel_ix = 0u64
+                                                s.agent_ops = [
+                                                    condenser.contract.GenOp.Header { title: ca.title.clone(), subtitle: ca.subtitle.clone(), badge: "Confirm", tone: .Warn },
+                                                    condenser.contract.GenOp.Kv {
+                                                        rows: [
+                                                            condenser.contract.KvRow { key: "Action", val: ca.id.clone() },
+                                                            condenser.contract.KvRow { key: "Policy", val: ca.blast.clone() },
+                                                        ]
+                                                    },
+                                                    condenser.contract.GenOp.Actions {
+                                                        items: [
+                                                            condenser.contract.Action {
+                                                                key_hint: "RET", label: "Confirm & Run", kind: .RunConfigured, target: ca.id.clone(), primary: true, auto_run: true, needs_confirm: true,
+                                                            },
+                                                        ]
+                                                    },
+                                                ]
+                                                s.agent_streaming = false
+                                                s.layout = .AgentCanvas
+                                                s.split_tab = 0u8
+                                                s.toast = ""
+                                            } else if ca.mode == "widget" || ca.mode == "agent" {
+                                                s.agent_prompt = ca.title.clone()
+                                                s.agent_route = ""
+                                                s.widget_sel_ix = 0u64
+                                                s.agent_ops = [
+                                                    condenser.contract.GenOp.Header { title: ca.title.clone(), subtitle: "Running…", badge: "", tone: .Accent },
+                                                ]
+                                                s.agent_stream_path = condenser.adapters.start_configured_action_widget(s.home, ca.id, use_slots.view_of(), use_q, is_risky)
+                                                s.agent_streaming = true
+                                                s.agent_auto_fired = false
+                                                s.layout = .AgentCanvas
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.toast = ""
+                                            } else {
+                                                let delay_f = ca.id.starts_with("focus-")
+                                                let _ = condenser.adapters.run_configured_action_detached(s.home, ca.id, use_slots.view_of(), use_q, is_risky, delay_f)
+                                                if is_daemon {
+                                                    visible = false
+                                                    s.split_tab = 0u8
+                                                    s.query = ""
+                                                    s.selected_ix = 0u64
+                                                    s.scroll_row = 0u64
+                                                    s.layout = .Minimal
+                                                } else {
+                                                    sink.quit()
+                                                }
+                                            }
+                                        }
+                                    } else if act.kind == .RunHarness && s.slot_bar.mode_tag == "bb" {
+                                        // Real BB thread spawn with visible confirmation toast (never vanishes silently!)
+                                        let proj = condenser.views.slot_value(s.slot_bar, "project")
+                                        let prov = condenser.views.slot_value(s.slot_bar, "harness")
+                                        let modl = condenser.views.slot_value(s.slot_bar, "model")
+                                        s.toast = condenser.adapters.spawn_bb_thread(s.home, proj, prov, modl, s.query)
+                                        if s.toast.starts_with("Spawned ") {
+                                            s.query = ""
+                                        }
+                                    } else if act.kind == .PasteEmoji {
+                                        // Hide layer-shell panel first so the active app regains Wayland focus and receives paste!
+                                        if is_daemon {
+                                            pending_paste_emoji = act.target.clone()
+                                            visible = false
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.selected_ix = 0u64
+                                            s.scroll_row = 0u64
+                                            s.layout = .Minimal
+                                        } else {
+                                            let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, act, s.slot_bar.slots.view_of())
+                                            sink.quit()
+                                        }
+                                    } else if act.kind == .RunWidgetStream {
+                                        if !act.target.trim().is_empty() {
+                                            s.agent_prompt = act.label.clone()
+                                            s.agent_route = ""
+                                            s.widget_sel_ix = 0u64
+                                            s.agent_ops = [
+                                                condenser.contract.GenOp.Header { title: act.label.clone(), subtitle: "Working…", badge: "", tone: .Accent },
+                                            ]
+                                            s.agent_stream_path = condenser.adapters.start_widget_cmd_stream(s.home, act.target)
+                                            s.agent_streaming = true
+                                            s.agent_auto_fired = false
+                                            s.layout = .AgentCanvas
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.toast = ""
+                                        }
+                                    } else if act.kind == .FocusWindow {
+                                        // Hide layer-shell panel first, then switch workspace + focus window cleanly!
+                                        if is_daemon {
+                                            pending_focus_win = act.target.clone()
+                                            visible = false
+                                            s.split_tab = 0u8
+                                            s.query = ""
+                                            s.selected_ix = 0u64
+                                            s.scroll_row = 0u64
+                                            s.layout = .Minimal
+                                        } else {
+                                            let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, act, s.slot_bar.slots.view_of())
+                                            sink.quit()
+                                        }
+                                    } else if act.kind == .RunCmd && s.layout == .AgentCanvas && act.key_hint == "CTL" {
+                                        // Interactive mini-widget control:
+                                        // - Playable media/file/focus actuators (`condenser-tool play/open/reveal`, `mpv`, `xdg-open`, `hyprctl`)
+                                        //   run detached immediately (<5ms, zero freeze!) and hide Condenser cleanly!
+                                        // - Inline PipeWire slider/mute tweaks (`wpctl ...`) execute and hot-refresh in place!
+                                        if condenser.adapters.is_detached_control_cmd(act.target) {
+                                            let _ = condenser.adapters.run_detached(act.target)
+                                            s.toast = "Launched"
+                                            if is_daemon {
+                                                visible = false
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                s.layout = .Minimal
+                                            } else {
+                                                sink.quit()
+                                            }
+                                        } else {
+                                            let (ok, _) = condenser.adapters.run_agent_shell_capture(act.target)
+                                            s.toast = if ok { "" } else { "Failed" }
+                                            let refresh_q = if !s.agent_route.is_empty() { s.agent_route.clone() } else { s.agent_prompt.clone() }
+                                            if ok && !refresh_q.is_empty() {
+                                                s.agent_stream_path = condenser.adapters.start_agent_stream(refresh_q, s.home, "")
+                                                s.agent_streaming = true
+                                            }
+                                        }
+                                    } else if act.kind == .RunCmd && s.layout == .AgentCanvas {
+                                        // Keyboard-first Agent shell runner: auto-route TUI apps to Kitty, GUI apps detached,
+                                        // and CLI commands ASYNCHRONOUSLY in background so the Wayland UI NEVER freezes!
+                                        if condenser.adapters.agent_cmd_needs_terminal(act.target) {
+                                            let term_act = condenser.contract.Action {
+                                                key_hint: "T", label: "Open in Terminal", kind: .RunHarness, target: act.target.clone(), primary: true,
+                                            }
+                                            s.toast = condenser.adapters.execute_action(s.home, s.snap.desktop, term_act, s.slot_bar.slots.view_of())
+                                            if is_daemon {
+                                                visible = false
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                s.layout = .Minimal
+                                            } else {
+                                                sink.quit()
+                                            }
+                                        } else if condenser.adapters.agent_cmd_is_gui(act.target) || condenser.adapters.is_detached_control_cmd(act.target) {
+                                            let _ = condenser.adapters.run_detached(act.target)
+                                            s.toast = "Launched ${act.target}"
+                                            if is_daemon {
+                                                visible = false
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                s.layout = .Minimal
+                                            } else {
+                                                sink.quit()
+                                            }
+                                        } else {
+                                            s.cmd_async_path = condenser.adapters.start_agent_cmd_async(act.target, s.home)
+                                            s.cmd_async_running = true
+                                            s.toast = "Running in background..."
+                                        }
+                                    } else {
+                                        s.toast = condenser.adapters.execute_action(s.home, s.snap.desktop, act, s.slot_bar.slots.view_of())
+                                        if act.kind == .PlayMpv || act.kind == .OpenFile || act.kind == .LaunchApp || act.kind == .RunHarness || act.kind == .OpenBbThread || act.kind == .RunRunner {
+                                            if is_daemon {
+                                                visible = false
+                                                s.split_tab = 0u8
+                                                s.query = ""
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                s.layout = .Minimal
+                                            } else {
+                                                sink.quit()
+                                            }
+                                        }
+                                    }
+                                }
+                                // Keep Split Lens text preview, Details, AND async media thumbnail kick-off in lockstep BEFORE paint!
+                                sync_split_text_and_details(mut s)
+                                if visible && s.split_tab > 0u8 && (s.layout == .Minimal || s.layout == .FolderBrowse) {
+                                    let vp2 = condenser.views.selected_item_path(s)
+                                    if condenser.adapters.is_previewable_media(vp2) && vp2 != s.thumb_path {
+                                        if condenser.adapters.read_cached_media_preview_rgba(vp2, s.home) is .Some(rgba2) {
+                                            let prev2 = s.thumb_id
+                                            let new_id2 = ui.ImageId.none()
+                                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                                new_id2 = sh.replace_image(prev2, rgba2.view_of(), 448u64, 270u64)
+                                            })
+                                            s.thumb_id = new_id2
+                                            s.thumb_path = vp2.clone()
+                                            s.preview_meta = condenser.adapters.read_media_preview_meta(vp2, s.home)
+                                            s.thumb_loading_path = ""
+                                            s.thumb_loading_file = ""
+                                            s.thumb_loading_ticks = 0u64
+                                        } else if s.thumb_loading_path != vp2 {
+                                            let bp2 = condenser.views.visible_media_paths_around_selection(s)
+                                            s.thumb_loading_path = vp2.clone()
+                                            s.thumb_loading_file = condenser.adapters.start_media_previews_batch_async(bp2.view_of(), s.home)
+                                            s.thumb_loading_ticks = 0u64
+                                            s.preview_meta = ""
+                                        }
+                                    }
+                                }
+                                if want_refocus && visible && s.layout != .AgentCanvas {
+                                    sink.focus(condenser.views.search_field_id())
+                                }
+                            }
+                            pump = r.end_on_any(slot, move sink)
+                        }
+                        .ShellChange { .. } => {
+                            pump = .Done
+                        }
+                    }
+                }
+                clean = true
+            }
+            0u8
+        }
+    }
+}

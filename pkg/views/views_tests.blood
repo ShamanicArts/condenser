@@ -1,0 +1,374 @@
+namespace condenser.views
+
+fn sample_app_state(bento: bool) -> AppState {
+    let items: Vec<condenser.contract.Item> = [
+        condenser.contract.Item {
+            id: "app:kitty",
+            kind: .App,
+            title: "Kitty",
+            subtitle: "Terminal",
+            search_text: "kitty terminal",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Launch",
+                kind: .LaunchApp,
+                target: "kitty",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "win:editor",
+            kind: .Window,
+            title: "Editor — main.blood",
+            subtitle: "editor",
+            meta_right: "WS 1",
+            search_text: "editor main.blood ws 1",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Focus",
+                kind: .FocusWindow,
+                target: "0x2222",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "clip:hex",
+            kind: .Clipboard,
+            title: "#7aa2f7",
+            subtitle: "Copied color",
+            meta_right: "1m",
+            search_text: "#7aa2f7 color",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Copy",
+                kind: .CopyText,
+                target: "#7aa2f7",
+                primary: true,
+            },
+        },
+        condenser.contract.Item {
+            id: "file:notes",
+            kind: .File,
+            title: "architecture.md",
+            subtitle: "docs",
+            path: "/work/docs/architecture.md",
+            meta_right: "4 KB",
+            search_text: "architecture.md docs",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Open",
+                kind: .OpenFile,
+                target: "/work/docs/architecture.md",
+                primary: true,
+            },
+        },
+    ]
+    let model = condenser.semantic.BlinkModel {}
+    let idx = condenser.index.build_with_semantic(items.view_of(), model)
+    let snap = condenser.contract.LiveSnapshot {
+        items: move items,
+        emojis: [
+            condenser.contract.EmojiEntry { glyph: "🔥", name: "fire", category: "Symbols", search_lo: "fire lit flame hot symbols" },
+            condenser.contract.EmojiEntry { glyph: "¯\\_(ツ)_/¯", name: "Shrug", category: "Kaomoji", search_lo: "shrug dunno idk whatever kaomoji" },
+        ],
+        grammars: [
+            condenser.contract.GrammarRule {
+                id: "focus-window",
+                verbs: ["focus", "switch to", "go to"],
+                target_kind: "window",
+                runner: "wm-focus",
+                blast: "reversible",
+            },
+        ],
+        ui: condenser.contract.UiConfig {
+            bento_home: bento,
+            pinned_widgets: ["stats", "audio", "ports"],
+        },
+    }
+    let themes: Vec<condenser.theme.ThemeEntry> = [
+        condenser.theme.ThemeEntry { id: "obsidian", name: "Obsidian Optical", palette: condenser.theme.obsidian_optical() },
+        condenser.theme.ThemeEntry { id: "warm-paper", name: "Warm Paper", palette: condenser.theme.warm_paper() },
+    ]
+    AppState {
+        home: "/tmp",
+        snap: move snap,
+        index: move idx,
+        themes: move themes,
+        theme_ix: 0u64,
+        home_expanded: bento,
+    }
+}
+
+fn step_headless_frame(mut s: AppState, w: f32, h: f32, move steps: Vec<ui.Input>) -> (ui.FakeShell, ui.TapeRun) {
+    let scene = ui.Scene.open<Msg>(1024u64, w, h)
+    let shell = ui.FakeShell {}
+    let tape = ui.Tape { steps: move steps }
+    let run = tape.run_with(
+        mut scene,
+        mut s,
+        mut shell,
+        ui.OutlineText {},
+        |app, mut v| { draw(app, mut v) },
+        |mut app, move msg, move cmds| {
+            let _ = apply_msg(mut app, move msg)
+            cmds
+        },
+    )
+    (move shell, move run)
+}
+
+test "headless Bento Home is 100% pure-keyboard navigable across panes, bottom pinned strip, and Split Lens" {
+    let s = sample_app_state(true)
+    let (sh, _) = step_headless_frame(mut s, 740.0, 492.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh.presented >= 1u64
+    assert sh.quads > 0u64
+    assert sh.runs > 0u64
+    assert sh.hits > 0u64
+    assert s.layout == .Minimal
+    assert s.bento_zone == 0u8
+    assert s.bento_ix == 0u64
+
+    // Pure keyboard: Right crosses hairline to Right pane (Clipboard & Apps), Tab enters Bottom Pinned Strip,
+    // Right steps to "audio", and Enter returns WIZARD:audio without ever touching a mouse!
+    let (sh2, _) = step_headless_frame(mut s, 740.0, 492.0, [
+        ui.Input.Tick { now_ns: 1_000_000u64 },
+        ui.Input.Key { key: ui.KeyIn.Right, mods: ui.Mods {} },
+        ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods {} },
+        ui.Input.Key { key: ui.KeyIn.Right, mods: ui.Mods {} },
+    ])
+    assert sh2.presented >= 2u64
+    assert s.bento_zone == 2u8
+    assert s.bento_ix == 1u64
+    let .Some(pin_act) = apply_msg(mut s, .ActivateSelected) else {
+        std.test.fail_msg("expected bottom pinned widget action on Enter")
+        return
+    }
+    assert pin_act.kind == .AskAgent
+    assert pin_act.target == "WIZARD:audio"
+
+    // Up returns from Bottom Pinned Strip back into Right pane; Left returns to Left pane; Ctrl+L opens Split Lens!
+    let _ = apply_msg(mut s, .MoveSelection(-1))
+    assert s.bento_zone == 1u8
+    let _ = apply_msg(mut s, .MoveHorizontal(-1))
+    assert s.bento_zone == 0u8
+    let _ = apply_msg(mut s, .CycleSplitTab)
+    assert s.split_tab == 1u8
+    let _ = apply_msg(mut s, .BackToMinimal)
+    assert s.split_tab == 0u8
+}
+
+test "headless AgentCanvas renders sliders, meters, stats, and actions cleanly" {
+    let s = sample_app_state(false)
+    s.layout = .AgentCanvas
+    s.agent_prompt = "Audio routing"
+    s.agent_ops = [
+        condenser.contract.GenOp.Header { title: "Audio Routing", subtitle: "PipeWire sinks", badge: "", tone: .Accent },
+        condenser.contract.GenOp.Stats {
+            items: [
+                condenser.contract.StatCard { label: "OUTPUT", value: "Headphones", sub: "Active", tone: .Ok },
+                condenser.contract.StatCard { label: "VOLUME", value: "68%", sub: "Unmuted", tone: .Accent },
+            ],
+        },
+        condenser.contract.GenOp.Controls {
+            items: [
+                condenser.contract.ControlItem {
+                    label: "Headphones",
+                    value: "68%",
+                    pct: 68u64,
+                    active: true,
+                    tone: .Accent,
+                    cmd_dec: "wpctl set-volume 1 5%-",
+                    cmd_inc: "wpctl set-volume 1 5%+",
+                    cmd_toggle: "wpctl set-mute 1 toggle",
+                    cmd_select: "wpctl set-default 1",
+                },
+            ],
+        },
+        condenser.contract.GenOp.Actions {
+            items: [
+                condenser.contract.Action { key_hint: "RET", label: "Refresh", kind: .AskAgent, target: "WIZARD:audio", primary: true },
+            ],
+        },
+    ]
+
+    let (sh, _) = step_headless_frame(mut s, 760.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh.presented >= 1u64
+    assert sh.quads > 0u64
+    assert sh.runs > 0u64
+}
+
+test "headless VoicePill renders both toggle and continuous Live modes" {
+    let s = sample_app_state(false)
+    s.layout = .VoicePill
+    s.voice_state = 1u8
+    s.voice_continuous = false
+    s.voice_bars = [15u64, 42u64, 80u64, 30u64, 18u64]
+
+    let (sh1, _) = step_headless_frame(mut s, 440.0, 58.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh1.presented >= 1u64
+    assert sh1.quads > 0u64
+    assert sh1.runs > 0u64
+
+    s.voice_continuous = true
+    let (sh2, _) = step_headless_frame(mut s, 440.0, 58.0, [ui.Input.Tick { now_ns: 2_000_000u64 }])
+    assert sh2.presented >= 1u64
+    assert sh2.quads > 0u64
+    assert sh2.runs > 0u64
+}
+
+test "grammar-scoped search filters focus queries strictly to open windows" {
+    let s = sample_app_state(true)
+    s.query = "focus "
+    let (sh, _) = step_headless_frame(mut s, 740.0, 492.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh.presented >= 1u64
+    let vis_all = visible_indices(s)
+    assert vis_all.len() == 1u64
+    assert s.snap.items[vis_all[0u64]].kind == .Window
+
+    s.query = "focus editor"
+    let vis_ed = visible_indices(s)
+    assert vis_ed.len() == 1u64
+    assert s.snap.items[vis_ed[0u64]].id == "win:editor"
+
+    // Non-matching window query returns 0 instead of polluting with apps/files
+    s.query = "focus nonexistent"
+    let vis_none = visible_indices(s)
+    assert vis_none.is_empty()
+}
+
+test "Tab toggles Split Lens Preview on file search instead of hijacking into BB Slots and caches visible indices" {
+    let s = sample_app_state(true)
+    assert s.split_tab == 0u8
+
+    // Typing a file query caches visible_indices and auto-opens Split Preview inside the fixed 880x520 frame
+    let _ = apply_msg(mut s, .QueryChanged("architecture"))
+    assert s.cached_vis_valid
+    assert s.split_tab == 1u8
+    assert s.split_auto
+    let (sh1, _) = step_headless_frame(mut s, 880.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh1.presented >= 1u64
+
+    // Pressing Tab cycles Preview -> Details -> Closed cleanly (never hijacks into InlineSlots!)
+    let _ = apply_msg(mut s, .FocusNextSlot)
+    assert s.layout == .Minimal
+    assert s.split_tab == 2u8
+    let _ = apply_msg(mut s, .FocusNextSlot)
+    assert s.split_tab == 0u8
+    assert s.split_user_closed
+}
+
+test "Elephant prefix modes (:emoji, :gen, ;gif, >cmd, @web, $clip, .files, /modes) work end-to-end" {
+    let s = sample_app_state(true)
+
+    // `:fire` finds emoji & Enter returns PasteEmoji
+    let _ = apply_msg(mut s, .QueryChanged(":fire"))
+    let (sh, _) = step_headless_frame(mut s, 740.0, 492.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh.presented >= 1u64
+    let .Some(em_act) = apply_msg(mut s, .ActivateSelected) else {
+        std.test.fail_msg("expected PasteEmoji action for :fire")
+        return
+    }
+    assert em_act.kind == .PasteEmoji
+    assert em_act.target == "🔥"
+
+    // `:gen cyberpunk cat` dispatches GenEmoji widget stream
+    let _ = apply_msg(mut s, .QueryChanged(":gen cyberpunk cat"))
+    let .Some(gen_act) = apply_msg(mut s, .ActivateSelected) else {
+        std.test.fail_msg("expected RunWidgetStream action for :gen")
+        return
+    }
+    assert gen_act.kind == .RunWidgetStream
+    assert gen_act.target.contains("condenser-emoji gen")
+
+    // `;celebrate` activates live 4x2 GIF visual grid; 2D arrows NEVER break out into Split Preview!
+    s.gif_query = "celebrate"
+    s.gif_items = [
+        condenser.contract.Item { id: "gif:0", kind: .AgentMedia, title: "GIF 0", subtitle: "Giphy", path: "/tmp/g0.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '0'", primary: true } },
+        condenser.contract.Item { id: "gif:1", kind: .AgentMedia, title: "GIF 1", subtitle: "Giphy", path: "/tmp/g1.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '1'", primary: true } },
+        condenser.contract.Item { id: "gif:2", kind: .AgentMedia, title: "GIF 2", subtitle: "Giphy", path: "/tmp/g2.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '2'", primary: true } },
+        condenser.contract.Item { id: "gif:3", kind: .AgentMedia, title: "GIF 3", subtitle: "Giphy", path: "/tmp/g3.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '3'", primary: true } },
+        condenser.contract.Item { id: "gif:4", kind: .AgentMedia, title: "GIF 4", subtitle: "Giphy", path: "/tmp/g4.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '4'", primary: true } },
+        condenser.contract.Item { id: "gif:5", kind: .AgentMedia, title: "GIF 5", subtitle: "Giphy", path: "/tmp/g5.rgba", default_action: condenser.contract.Action { key_hint: "RET", label: "Paste GIF", kind: .RunCmd, target: "condenser-gif paste '5'", primary: true } },
+    ]
+    let _ = apply_msg(mut s, .QueryChanged(";celebrate"))
+    assert gif_grid_is_active(s)
+    assert s.split_tab == 0u8
+    // Arrow Down (+4) -> tile 4, Right (+1) -> tile 5, Left (-1) -> tile 4, Up (-4) -> tile 0; grid MUST stay intact!
+    let _ = apply_msg(mut s, .MoveSelection(4))
+    assert s.selected_ix == 4u64
+    assert s.split_tab == 0u8
+    assert gif_grid_is_active(s)
+    let _ = apply_msg(mut s, .MoveSelection(1))
+    assert s.selected_ix == 5u64
+    assert s.split_tab == 0u8
+    let _ = apply_msg(mut s, .MoveSelection(-1))
+    assert s.selected_ix == 4u64
+    let _ = apply_msg(mut s, .MoveSelection(-4))
+    assert s.selected_ix == 0u64
+    let (_, _) = step_headless_frame(mut s, 880.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    let .Some(gif_act) = apply_msg(mut s, .ActivateSelected) else {
+        std.test.fail_msg("expected Paste GIF RunCmd action for ;gif grid")
+        return
+    }
+    assert gif_act.kind == .RunCmd
+    assert gif_act.target.contains("condenser-gif paste '0'")
+
+    // `>btop` dispatches RunCmd; `@blood` dispatches web search; `/` selects a prefix via SetQuery
+    let _ = apply_msg(mut s, .QueryChanged(">btop"))
+    let .Some(cmd_act) = apply_msg(mut s, .ActivateSelected) else {
+        std.test.fail_msg("expected RunCmd for >btop")
+        return
+    }
+    assert cmd_act.kind == .RunCmd
+    assert cmd_act.target == "btop"
+
+    let _ = apply_msg(mut s, .QueryChanged("/"))
+    let _ = apply_msg(mut s, .ActivateSelected)
+    assert s.query == ":"
+    assert emoji_grid_is_active(s)
+    let (_, _) = step_headless_frame(mut s, 880.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+
+    // Flat Command Bar -> Ctrl+Right Home Deck (Bar -> Bento -> Clipboard -> Emojis -> GIFs -> Bar) & GIF scrolling
+    let sbar = sample_app_state(true)
+    sbar.home_expanded = false
+    assert command_bar_only(sbar)
+    let (sh_bar, _) = step_headless_frame(mut sbar, 720.0, 58.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    assert sh_bar.presented >= 1u64
+    let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
+    assert !command_bar_only(sbar) && bento_is_active(sbar)
+    let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
+    assert sbar.query == "$"
+    let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
+    assert sbar.query == ":"
+    let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
+    assert sbar.query == ";"
+    let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
+    assert command_bar_only(sbar)
+    // Down arrow on flat bar also expands Bento cleanly
+    let _ = apply_msg(mut sbar, .MoveSelection(1))
+    assert bento_is_active(sbar)
+
+    // Scrollable GIF grid: 12 items (3 rows x 4 cols) scrolls scroll_row to 1 on row 2
+    sbar.gif_query = "scroll"
+    let gi_i: u64 = 0u64
+    while gi_i < 12u64 {
+        sbar.gif_items.push(condenser.contract.Item { id: "gif:$gi_i", kind: .AgentMedia, title: "GIF $gi_i", subtitle: "Giphy", path: "/tmp/g$gi_i.rgba" })
+        gi_i += 1u64
+    }
+    let _ = apply_msg(mut sbar, .QueryChanged(";scroll"))
+    assert sbar.scroll_row == 0u64
+    let _ = apply_msg(mut sbar, .MoveSelection(4))
+    assert sbar.selected_ix == 4u64 && sbar.scroll_row == 0u64
+    let _ = apply_msg(mut sbar, .MoveSelection(4))
+    assert sbar.selected_ix == 8u64 && sbar.scroll_row == 1u64
+    let _ = apply_msg(mut sbar, .ScrollBy(-1))
+    assert sbar.scroll_row == 0u64 && sbar.selected_ix <= 7u64
+
+    // Ctrl+K Action Sheet opens, steps, and dispatches secondary actions cleanly
+    let _ = apply_msg(mut s, .QueryChanged(""))
+    let _ = apply_msg(mut s, .ToggleActionSheet)
+    assert s.action_sheet_open
+    let (_, _) = step_headless_frame(mut s, 880.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
+    let _ = apply_msg(mut s, .CloseActionSheet)
+    assert !s.action_sheet_open
+}

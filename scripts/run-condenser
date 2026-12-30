@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export LD_LIBRARY_PATH="$HOME/.local/opt/wgpu-29/lib:${LD_LIBRARY_PATH:-}"
+# If resident condenserd is running, toggle it in <5ms; otherwise run standalone
+if [ "$(CONDENSER_CTL=ping "$ROOT/target/condenser" 2>/dev/null || true)" = "pong" ]; then
+  exec env CONDENSER_CTL=toggle "$ROOT/target/condenser" >/dev/null
+fi
+exec "$ROOT/target/condenser" "$@"

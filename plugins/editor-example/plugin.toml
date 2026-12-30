@@ -1,0 +1,19 @@
+# Replace editor-ctl here and in provider with your editor's RPC client.
+[plugin]
+id = "editor-example"
+name = "Editor buffers"
+provider = "./provider"
+enabled = false
+
+# Both a selected buffer and a spoken file request supply a path.
+[runners.editor-rpc]
+cmd = "editor-ctl open -- {{target}}"
+mode = "silent"
+blast = "reversible"
+
+[[grammar]]
+id = "edit-file"
+verbs = ["edit", "jump to"]
+target_kind = "file"
+runner = "editor-rpc"
+blast = "reversible"

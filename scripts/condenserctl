@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Native IPC client for Condenser resident daemon (~4ms toggle, plus agent widget control).
+# Usage: condenserctl [toggle|show|hide|refresh|ping|quit|render <jsonl>|ask <prompt...>]
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+export LD_LIBRARY_PATH="$HOME/.local/opt/wgpu-29/lib:${LD_LIBRARY_PATH:-}"
+BIN="$ROOT/target/condenser"
+CMD="${1:-toggle}"
+shift || true
+if [ "$#" -gt 0 ]; then
+  CMD="$CMD $*"
+fi
+
+if [ "$CMD" = "kill-cua" ]; then
+  mkdir -p "$HOME/.cache/condenser"
+  date +%s.%N > "$HOME/.cache/condenser/cua-kill"
+  notify-send -a "Condenser" -t 2200 "Condenser" "Stop requested for background control" 2>/dev/null || true
+  exit 0
+fi
+
+if [ "$CMD" = "toggle" ] || [ "$CMD" = "show" ] || [ "$CMD" = "voice" ] || [ "$CMD" = "voice-live" ] || [ "$CMD" = "emojis" ] || [ "$CMD" = "gifs" ] || [ "$CMD" = "clipboard" ] || [ "${CMD%% *}" = "render" ] || [ "${CMD%% *}" = "ask" ]; then
+  if CONDENSER_CTL="$CMD" "$BIN" >/dev/null 2>&1; then
+    exit 0
+  fi
+  # Daemon isn't up yet — start it via systemd user unit or direct background launch
+  if systemctl --user is-enabled condenserd.service >/dev/null 2>&1; then
+    systemctl --user start condenserd.service
+  else
+    nohup env CONDENSER_DAEMON=1 CONDENSER_START_HIDDEN=1 "$BIN" >/dev/null 2>&1 &
+  fi
+  for _ in $(seq 1 40); do
+    if CONDENSER_CTL="$CMD" "$BIN" >/dev/null 2>&1; then
+      exit 0
+    fi
+    sleep 0.05
+  done
+  exit 1
+fi
+
+exec env CONDENSER_CTL="$CMD" "$BIN"

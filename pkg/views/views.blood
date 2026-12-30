@@ -1,0 +1,3949 @@
+namespace condenser.views
+
+// ---------------------------------------------------------------------------
+// Condenser — Adaptive Meta-Layout Engine (0.0.x)
+//
+// Orthogonal Split Lens (`split_tab`: 0=Closed, 1=Preview, 2=Details & Perms)
+// works everywhere — root launcher AND inside FolderBrowse (Downloads/Videos/dev)!
+//   - Left-click: select row (click already-selected or double-click activates!)
+//   - Right-click: select row & cycle Split Lens (Preview -> Details & Perms -> Close)
+//   - Ctrl+L / →: toggle or cycle Split Lens everywhere
+//   - Rich inline previews: GPU video frames, GPU PNG/JPEG images, pure-Blood MD/code text
+//   - Labeled InlineSlots (`project: ...`, `provider: ...`, `model: ...`) with provider-matched models
+//   - `?` prefix submits directly to the configured agent runner
+// ---------------------------------------------------------------------------
+
+pub const FACE_SANS_REG: u8 = 16u8   // Adwaita Sans Regular
+pub const FACE_SANS_MED: u8 = 17u8   // Adwaita Sans Medium
+pub const FACE_SANS_SEMI: u8 = 18u8  // Adwaita Sans SemiBold
+pub const FACE_SANS_BOLD: u8 = 19u8  // Adwaita Sans Bold
+pub const FACE_SANS_MONO: u8 = 20u8  // Adwaita Mono Regular
+
+@derive(Copy, Eq)
+pub enum LayoutMode {
+    Minimal
+    InlineSlots
+    AgentCanvas
+    FolderBrowse
+    VoicePill
+}
+
+@derive(Eq)
+pub enum Msg {
+    FocusSearch
+    ControlWake
+    RefreshIndex
+    PollAgent
+    PollPreview
+    PollGif
+    TickGifAnim
+    ToggleVoice
+    PollVoice
+    TickVoiceWave
+    WidgetControlStep(i64)
+    WidgetControlToggle
+    WidgetControlSelect
+    SelectWidgetControl(u64)
+    QueryChanged(str)
+    SelectIndex(u64)
+    ClickRow(u64, bool)     // (row_ix, is_double_click)
+    RightClickRow(u64)      // selects row & cycles split_tab (0->1->2->0)
+    MoveSelection(i64)
+    MoveHorizontal(i64)
+    CycleHomeDeck(i64)
+    ScrollBy(i64)
+    ActivateSelected
+    RunAction(condenser.contract.Action)
+    CycleSplitTab
+    SetSplitTab(u8)
+    BackToMinimal
+    CycleFolderSort
+    CycleTheme
+    OpenSlotMode(str)
+    FocusSlot(u64)
+    FocusNextSlot
+    PickSlotChoice(u64)
+    SubmitAgent
+    AgentCopy
+    AgentRunTerminal
+    AgentRefresh
+    PromoteToBb
+    RunAgentAction(u64)
+    RunSecondaryAction(u64)
+    ToggleActionSheet
+    CloseActionSheet
+    ActionSheetPick(u64)
+    CopySelected
+    BrowseParent
+    CloseApp
+}
+
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("main_col").child("top").child("query")
+}
+
+pub struct GifAnim {
+    pub path: str = ""
+    pub frames: Vec<Vec<u8>> = []
+}
+
+pub struct AppState {
+    pub home: str = ""
+    pub snap: condenser.contract.LiveSnapshot
+    pub blink: condenser.semantic.BlinkModel = condenser.semantic.BlinkModel {}
+    pub sem_router: condenser.semantic.SemanticRouter = condenser.semantic.SemanticRouter {}
+    pub now_ts: i64 = 1_798_596_000
+    pub index: condenser.index.SearchIndex = condenser.index.SearchIndex {}
+    pub brain_global: Map<str, i64> = Map.new()
+    pub brain_query: Map<str, i64> = Map.new()
+    pub themes: Vec<condenser.theme.ThemeEntry>
+    pub theme_ix: u64 = 0u64
+    pub voice_state: u8 = 0u8          // 0=idle, 1=recording mic, 2=transcribing
+    pub voice_continuous: bool = false
+    pub voice_heard_speech: bool = false
+    pub voice_silence_ticks: u64 = 0u64
+    pub voice_was_agent: bool = false
+    pub last_voice_miss: str = ""
+    pub voice_bars: Vec<u64> = []
+    pub widget_sel_ix: u64 = 0u64
+    pub layout: LayoutMode = .Minimal
+    pub split_tab: u8 = 0u8   // 0=Closed, 1=Preview, 2=Details & Permissions
+    pub split_auto: bool = false
+    pub split_user_closed: bool = false
+    pub query: str = ""
+    pub cached_vis: Vec<u64> = []
+    pub cached_vis_query: str = ""
+    pub cached_vis_layout: LayoutMode = .VoicePill
+    pub cached_vis_valid: bool = false
+    pub prefix_items: Vec<condenser.contract.Item> = []
+    pub prefix_active: bool = false
+    pub gif_query: str = ""
+    pub gif_items: Vec<condenser.contract.Item> = []
+    pub gif_loading: bool = false
+    pub gif_loading_ticks: u64 = 0u64
+    pub gif_thumbs: Map<str, ui.ImageId> = Map.new()
+    pub gif_thumbs_tried: Set<str> = Set.new()
+    pub gif_anims: Vec<GifAnim> = []
+    pub gif_anim_tick: u64 = 0u64
+    pub selected_ix: u64 = 0u64
+    pub scroll_row: u64 = 0u64
+    pub home_expanded: bool = false
+    pub bento_zone: u8 = 0u8          // 0=Left pane, 1=Right pane, 2=Bottom pinned strip
+    pub bento_ix: u64 = 0u64
+    pub bento_last_col: u8 = 0u8
+    pub action_sheet_open: bool = false
+    pub action_sheet_ix: u64 = 0u64
+    pub slot_bar: condenser.contract.SlotBar = condenser.contract.SlotBar {}
+    pub slot_choice_ix: u64 = 0u64
+    pub folder_path: str = ""
+    pub folder_sort: u8 = 0u8 // 0=Newest, 1=Name, 2=Size
+    pub folder_items: Vec<condenser.contract.Item> = []
+    pub folder_index: condenser.index.SearchIndex = condenser.index.SearchIndex {}
+    pub agent_prompt: str = ""
+    pub agent_route: str = ""
+    pub agent_ops: Vec<condenser.contract.GenOp> = []
+    pub agent_streaming: bool = false
+    pub agent_auto_fired: bool = false
+    pub agent_stream_path: str = ""
+    pub cmd_async_path: str = ""
+    pub cmd_async_running: bool = false
+    pub last_esc_ns: i64 = 0
+    pub icon_ids: Map<str, ui.ImageId> = Map.new()
+    pub icons_tried: Set<str> = Set.new()
+    pub thumb_id: ui.ImageId = ui.ImageId.none()
+    pub thumb_path: str = ""
+    pub thumb_loading_path: str = ""
+    pub thumb_loading_file: str = ""
+    pub thumb_loading_ticks: u64 = 0u64
+    pub preview_path: str = ""
+    pub preview_meta: str = ""
+    pub text_preview: str = ""
+    pub detail_rows: Vec<condenser.contract.KvRow> = []
+    pub toast: str = ""
+}
+
+fn pal(s: AppState) -> condenser.theme.Palette {
+    if s.theme_ix < s.themes.len() { s.themes[s.theme_ix].palette } else { condenser.theme.obsidian_optical() }
+}
+
+fn theme_label(s: AppState) -> str {
+    if s.theme_ix < s.themes.len() { s.themes[s.theme_ix].name.clone() } else { "Obsidian Optical" }
+}
+
+fn sort_label(sm: u8) -> str {
+    if sm == 0u8 { "Newest" } else if sm == 1u8 { "Name" } else { "Size" }
+}
+
+fn short_folder_label(p: str, home: str) -> str {
+    if !home.is_empty() && p.starts_with(home) {
+        let rest = p[home.len()..p.len()]
+        if rest.is_empty() { return "~" }
+        return "~$rest"
+    }
+    p.clone()
+}
+
+fn f_reg(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_REG) }
+fn f_med(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_MED) }
+fn f_semi(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_SEMI) }
+fn f_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, FACE_SANS_MONO) }
+
+fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { b.push_byte(ch + 32u8) } else { b.push_byte(ch) }
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn clip_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = if max_bytes > 2u64 { max_bytes - 2u64 } else { max_bytes }
+    while cut > 0u64 && (s.byte(cut) & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+    let head = s[0u64..cut].trim()
+    "$head.."
+}
+
+/// Middle-ellipsis for timestamped filenames (`screenshot-2026-12-30_14-32-36-chromium.png` -> `screenshot-…32-36-chromium.png`)
+/// so rows with shared date prefixes stay immediately distinguishable!
+fn clip_filename(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes || max_bytes < 12u64 { return clip_text(s, max_bytes) }
+    let keep_head = (max_bytes - 3u64) / 3u64
+    let keep_tail = max_bytes - 3u64 - keep_head
+    let h_end = keep_head
+    while h_end > 0u64 && (s.byte(h_end) & 0xc0u8) == 0x80u8 { h_end -= 1u64 }
+    let t_start = s.len() - keep_tail
+    while t_start < s.len() && (s.byte(t_start) & 0xc0u8) == 0x80u8 { t_start += 1u64 }
+    "${s[0u64..h_end]}…${s[t_start..s.len()]}"
+}
+
+fn section_for_kind(k: condenser.contract.ItemKind) -> str {
+    match k {
+        .Window => "Open Windows"
+        .Folder => "Folders"
+        .AgentMedia => "Recent Media"
+        .Agent => "Commands"
+        .Harness => "Commands"
+        .App => "Applications"
+        .File => "Recent Files"
+        .Thread => "Active Threads"
+        .Clipboard => "Clipboard"
+    }
+}
+
+fn is_split_open(s: AppState) -> bool {
+    s.split_tab > 0u8 && (s.layout == .Minimal || s.layout == .FolderBrowse)
+}
+
+fn emoji_grid_is_active(s: AppState) -> bool {
+    if s.layout != .Minimal || s.split_tab > 0u8 { return false }
+    let q = s.query.trim()
+    if !q.starts_with(":") { return false }
+    let term_lo = to_lower_ascii(q[1u64..q.len()].trim())
+    !(term_lo == "gen" || term_lo.starts_with("gen "))
+}
+
+fn gif_grid_is_active(s: AppState) -> bool {
+    s.layout == .Minimal && s.split_tab == 0u8 && s.query.trim().starts_with(";")
+}
+
+fn visual_grid_cols(s: AppState) -> u64 {
+    if emoji_grid_is_active(s) {
+        if s.snap.ui.emoji_cols >= 4u64 && s.snap.ui.emoji_cols <= 12u64 { s.snap.ui.emoji_cols } else { 8u64 }
+    } else if gif_grid_is_active(s) {
+        if s.snap.ui.gif_cols >= 2u64 && s.snap.ui.gif_cols <= 6u64 { s.snap.ui.gif_cols } else { 4u64 }
+    } else {
+        1u64
+    }
+}
+
+fn page_cap(s: AppState) -> u64 {
+    if emoji_grid_is_active(s) {
+        visual_grid_cols(s) * 5u64
+    } else if gif_grid_is_active(s) {
+        visual_grid_cols(s) * 2u64
+    } else if is_split_open(s) {
+        11u64
+    } else if s.layout == .FolderBrowse {
+        10u64
+    } else {
+        9u64
+    }
+}
+
+fn active_items(s: AppState) -> [condenser.contract.Item] {
+    if s.layout == .FolderBrowse {
+        s.folder_items.view_of()
+    } else if s.prefix_active {
+        s.prefix_items.view_of()
+    } else {
+        s.snap.items.view_of()
+    }
+}
+
+fn is_prefix_mode_query(raw: str) -> bool {
+    let q = raw.trim()
+    q.starts_with(":") || q.starts_with(";") || q.starts_with(">")
+        || q.starts_with("@") || q.starts_with("$") || q.starts_with(".") || q.starts_with("/")
+}
+
+fn make_mode_row(pfx: str, title: str, sub: str) -> condenser.contract.Item {
+    condenser.contract.Item {
+        id: "mode:$pfx",
+        kind: .Harness,
+        title: "$pfx  $title",
+        subtitle: sub.clone(),
+        meta_right: pfx.clone(),
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Use $pfx",
+            kind: .SetQuery,
+            target: pfx.clone(),
+            primary: true,
+        },
+    }
+}
+
+fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
+    let q = s.query.trim()
+    let out: Vec<condenser.contract.Item> = []
+
+    // 1. `:` — Emoji, Kaomoji, Custom Image Emotes & GenEmoji!
+    if q.starts_with(":") {
+        let term = q[1u64..q.len()].trim()
+        let term_lo = to_lower_ascii(term)
+
+        // Explicit `:gen <prompt>` -> GenEmoji first!
+        if term_lo.starts_with("gen ") || term_lo == "gen" {
+            let prompt = if term.len() > 3u64 { term[3u64..term.len()].trim() } else { "" }
+            let safe_p = prompt.replace("'", "'\\''")
+            out.push(condenser.contract.Item {
+                id: "genemoji:explicit",
+                kind: .Agent,
+                title: if prompt.is_empty() { "GenEmoji — type a description after :gen" } else { "GenEmoji: $prompt" },
+                subtitle: "Generate custom transparent 256x256 PNG emote & add to : picker",
+                meta_right: "GenEmoji",
+                default_action: condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Generate",
+                    kind: .RunWidgetStream,
+                    target: "condenser-emoji gen '$safe_p'",
+                    primary: true,
+                },
+            })
+            return move out
+        }
+
+        let exact: Vec<u64> = []
+        let prefix: Vec<u64> = []
+        let contains: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < s.snap.emojis.len() {
+            let e = s.snap.emojis[i]
+            if term_lo.is_empty() {
+                if exact.len() < 80u64 { exact.push(i) }
+            } else {
+                let nm_lo = to_lower_ascii(e.name)
+                if nm_lo == term_lo {
+                    exact.push(i)
+                } else if nm_lo.starts_with(term_lo) {
+                    if prefix.len() < 80u64 { prefix.push(i) }
+                } else if e.search_lo.contains(term_lo) {
+                    if contains.len() < 80u64 { contains.push(i) }
+                }
+            }
+            i += 1u64
+        }
+
+        let picked: Vec<u64> = []
+        let ei: u64 = 0u64
+        while ei < exact.len() && picked.len() < 80u64 { picked.push(exact[ei]); ei += 1u64 }
+        let pi: u64 = 0u64
+        while pi < prefix.len() && picked.len() < 80u64 { picked.push(prefix[pi]); pi += 1u64 }
+        let ci: u64 = 0u64
+        while ci < contains.len() && picked.len() < 80u64 { picked.push(contains[ci]); ci += 1u64 }
+
+        let ki: u64 = 0u64
+        while ki < picked.len() {
+            let e = s.snap.emojis[picked[ki]]
+            let paste_tgt = if !e.image_path.is_empty() { "IMG|${e.image_path}" } else { e.glyph.clone() }
+            let is_kaomoji = e.category == "Kaomoji"
+            let icon_nm = if !e.image_path.is_empty() {
+                "emote:${e.image_path}"
+            } else if !is_kaomoji {
+                "emoji:${e.glyph}"
+            } else {
+                ""
+            }
+            let row_title = if is_kaomoji { "${e.glyph}  ${e.name}" } else { e.name.clone() }
+            out.push(condenser.contract.Item {
+                id: "emoji:${picked[ki]}",
+                kind: if !e.image_path.is_empty() { .File } else { .Clipboard },
+                title: move row_title,
+                subtitle: e.category.clone(),
+                icon_name: move icon_nm,
+                path: e.image_path.clone(),
+                meta_right: if !e.image_path.is_empty() { "PNG" } else { "Paste" },
+                default_action: condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Paste",
+                    kind: .PasteEmoji,
+                    target: move paste_tgt,
+                    primary: true,
+                },
+            })
+            ki += 1u64
+        }
+
+        // Always offer GenEmoji when typing a search term (at #1 if no matches, or at bottom of matches)
+        if !term.is_empty() {
+            let safe_p = term.replace("'", "'\\''")
+            out.push(condenser.contract.Item {
+                id: "genemoji:fallback",
+                kind: .Agent,
+                title: "GenEmoji: \"$term\"",
+                subtitle: "Generate a custom PNG emote and save to your : catalogue",
+                meta_right: "GenEmoji",
+                default_action: condenser.contract.Action {
+                    key_hint: "RET",
+                    label: "Generate",
+                    kind: .RunWidgetStream,
+                    target: "condenser-emoji gen '$safe_p'",
+                    primary: true,
+                },
+            })
+        }
+        return move out
+    }
+
+    // 2. `;` — Live Inline Animated GIF Visual Grid (via omagif / keyless Giphy)
+    if q.starts_with(";") {
+        let term_lo = to_lower_ascii(q[1u64..q.len()].trim())
+        if s.gif_query == term_lo && !s.gif_items.is_empty() {
+            let gi: u64 = 0u64
+            while gi < s.gif_items.len() {
+                out.push(s.gif_items[gi].clone())
+                gi += 1u64
+            }
+            return move out
+        }
+        return move out
+    }
+
+    // 3. `>` — Direct Shell Command Runner
+    if q.starts_with(">") {
+        let cmd = q[1u64..q.len()].trim()
+        if cmd.is_empty() {
+            out.push(condenser.contract.Item {
+                id: "run:hint",
+                kind: .Harness,
+                title: "Run command — type any CLI or TUI command after >",
+                subtitle: "Examples: >btop, >htop, >systemctl --user status condenserd",
+                meta_right: "Shell",
+                default_action: condenser.contract.Action {
+                    key_hint: "RET", label: "Type command", kind: .SetQuery, target: ">", primary: true,
+                },
+            })
+        } else {
+            out.push(condenser.contract.Item {
+                id: "run:exec",
+                kind: .Harness,
+                title: "Run: $cmd",
+                subtitle: "Execute command (TUI opens in terminal, CLI shows output)",
+                meta_right: "Shell",
+                default_action: condenser.contract.Action {
+                    key_hint: "RET", label: "Run", kind: .RunCmd, target: cmd.clone(), primary: true,
+                },
+            })
+            out.push(condenser.contract.Item {
+                id: "run:term",
+                kind: .Harness,
+                title: "Run in Terminal: $cmd",
+                subtitle: "Launch inside your configured terminal emulator",
+                meta_right: "Terminal",
+                default_action: condenser.contract.Action {
+                    key_hint: "RET", label: "Terminal", kind: .RunHarness, target: cmd.clone(), primary: false,
+                },
+            })
+        }
+        return move out
+    }
+
+    // 4. `@` — Web Search
+    if q.starts_with("@") {
+        let term = q[1u64..q.len()].trim()
+        let enc = term.replace(" ", "+").replace("'", "")
+        out.push(condenser.contract.Item {
+            id: "web:search",
+            kind: .Agent,
+            title: if term.is_empty() { "Web search — type a query after @" } else { "Search web: $term" },
+            subtitle: "Opens in your default browser",
+            meta_right: "Web",
+            default_action: condenser.contract.Action {
+                key_hint: "RET",
+                label: "Search Web",
+                kind: .RunCmd,
+                target: if term.is_empty() { "" } else { "xdg-open 'https://duckduckgo.com/?q=$enc'" },
+                primary: true,
+            },
+        })
+        return move out
+    }
+
+    // 5. `$` — Clipboard History
+    if q.starts_with("$") {
+        let term = to_lower_ascii(q[1u64..q.len()].trim())
+        let i: u64 = 0u64
+        while i < s.snap.items.len() && out.len() < 48u64 {
+            let it = s.snap.items[i]
+            if it.kind == .Clipboard {
+                if term.is_empty() || to_lower_ascii(it.title).contains(term) || to_lower_ascii(it.subtitle).contains(term) {
+                    out.push(it.clone())
+                }
+            }
+            i += 1u64
+        }
+        return move out
+    }
+
+    // 6. `.` — Files & Folders Only
+    if q.starts_with(".") {
+        let term = to_lower_ascii(q[1u64..q.len()].trim())
+        let i: u64 = 0u64
+        while i < s.snap.items.len() && out.len() < 48u64 {
+            let it = s.snap.items[i]
+            if it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder {
+                if term.is_empty() || to_lower_ascii(it.title).contains(term) || to_lower_ascii(it.path).contains(term) {
+                    out.push(it.clone())
+                }
+            }
+            i += 1u64
+        }
+        return move out
+    }
+
+    // 7. `/` — Prefix / Mode Directory (Walker providerlist parity!)
+    if q.starts_with("/") {
+        let term = to_lower_ascii(q[1u64..q.len()].trim())
+        let all_modes: Vec<condenser.contract.Item> = [
+            make_mode_row(":", "Emojis, Kaomoji & Custom Emotes", "Search 4,400+ emojis, kaomoji & image emotes · Enter pastes"),
+            make_mode_row(":gen ", "GenEmoji", "Generate a custom transparent PNG emote & save to your : picker"),
+            make_mode_row(";", "Animated GIFs", "Search Giphy animated GIFs · Enter pastes GIF"),
+            make_mode_row("$", "Clipboard History", "Browse & paste recent clipboard entries"),
+            make_mode_row(".", "Files & Folders", "Search local files, screenshots, videos & folders"),
+            make_mode_row(">", "Run Command", "Execute any CLI or TUI shell command directly"),
+            make_mode_row("=", "Calculator", "Evaluate math expressions & copy result"),
+            make_mode_row("@", "Web Search", "Search the web in your default browser"),
+            make_mode_row("? ", "Ask AI Agent", "Ask your configured AI agent with full desktop context"),
+            make_mode_row("focus ", "Focus Window", "Switch directly to any open desktop window"),
+        ]
+        let mi: u64 = 0u64
+        while mi < all_modes.len() {
+            let m = all_modes[mi]
+            if term.is_empty() || to_lower_ascii(m.title).contains(term) || to_lower_ascii(m.subtitle).contains(term) {
+                out.push(m.clone())
+            }
+            mi += 1u64
+        }
+        return move out
+    }
+
+    move out
+}
+
+fn item_matches_target_kind(it: condenser.contract.Item, tk: str) -> bool {
+    if tk == "window" { return it.kind == .Window }
+    if tk == "app" { return it.kind == .App }
+    if tk == "file" { return it.kind == .File || it.kind == .AgentMedia }
+    if tk == "video" { return it.kind == .AgentMedia || it.default_action.kind == .PlayMpv }
+    if tk == "thread" { return it.kind == .Thread }
+    true
+}
+
+fn match_grammar_filter(q: str, grammars: [condenser.contract.GrammarRule]) -> Option<(str, str)> {
+    let ql = condenser.index.normalize_words(q)
+    if ql.is_empty() { return .None }
+    let gi: u64 = 0u64
+    while gi < grammars.len() {
+        let g = grammars[gi]
+        if !g.target_kind.is_empty() && g.target_kind != "any" {
+            let vi: u64 = 0u64
+            while vi < g.verbs.len() {
+                let verb = condenser.index.normalize_words(g.verbs[vi])
+                if !verb.is_empty() {
+                    if ql == verb {
+                        return .Some((g.target_kind.clone(), ""))
+                    }
+                    if ql.starts_with("$verb ") {
+                        let rest = ql[(verb.len() + 1u64)..ql.len()].trim().clone()
+                        return .Some((g.target_kind.clone(), move rest))
+                    }
+                }
+                vi += 1u64
+            }
+        }
+        gi += 1u64
+    }
+    .None
+}
+
+pub fn compute_visible_indices(s: AppState) -> Vec<u64> {
+    let q = s.query.trim()
+    if s.layout == .FolderBrowse {
+        if q.is_empty() {
+            let out: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < s.folder_items.len() { out.push(i); i += 1u64 }
+            return move out
+        }
+        return condenser.index.search(s.folder_index, s.folder_items.view_of(), q, 60u64)
+    }
+
+    if q.starts_with("?") {
+        // Explicit agent query mode (`?`): keep list clear so Enter submits cleanly
+        return []
+    }
+
+    if q.is_empty() {
+        let out: Vec<u64> = []
+        let n_win: u64 = 0u64
+        let n_clip: u64 = 0u64
+        let n_dir: u64 = 0u64
+        let n_med: u64 = 0u64
+        let n_cmd: u64 = 0u64
+        let n_app: u64 = 0u64
+        let n_thr: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.snap.items.len() {
+            let it = s.snap.items[i]
+            if it.kind == .Window && n_win < 8u64 {
+                out.push(i); n_win += 1u64
+            } else if it.kind == .Clipboard && n_clip < 6u64 {
+                out.push(i); n_clip += 1u64
+            } else if it.kind == .Folder && it.id.starts_with("pin:") && n_dir < 7u64 {
+                out.push(i); n_dir += 1u64
+            } else if it.kind == .AgentMedia && n_med < 5u64 {
+                out.push(i); n_med += 1u64
+            } else if (it.kind == .Agent || it.kind == .Harness) && n_cmd < 4u64 {
+                out.push(i); n_cmd += 1u64
+            } else if it.kind == .App && n_app < 40u64 {
+                out.push(i); n_app += 1u64
+            } else if it.kind == .Thread && n_thr < 8u64 {
+                out.push(i); n_thr += 1u64
+            }
+            i += 1u64
+        }
+        return move out
+    }
+
+    // Grammar-scoped search: typing `focus`, `focus bb`, `focus rust`, `watch ...`, `edit ...`
+    // scopes results strictly to the grammar's `target_kind` instead of dumping unrelated apps/files!
+    if match_grammar_filter(q, s.snap.grammars.view_of()) is .Some((tk, rest)) {
+        let out: Vec<u64> = []
+        if rest.is_empty() {
+            let i: u64 = 0u64
+            while i < s.snap.items.len() && out.len() < 48u64 {
+                if item_matches_target_kind(s.snap.items[i], tk) {
+                    out.push(i)
+                }
+                i += 1u64
+            }
+            return move out
+        }
+        let rest_squish = condenser.index.squish_alnum(rest)
+        let seen: Set<u64> = Set.new()
+        // 1. Direct lexical/class match on matching kind first (handles short class prefixes like `bb` -> `bb-desktop`!)
+        let i: u64 = 0u64
+        while i < s.snap.items.len() {
+            let it = s.snap.items[i]
+            if item_matches_target_kind(it, tk) {
+                let tn = condenser.index.normalize_words(it.title)
+                let sn = condenser.index.normalize_words(it.subtitle)
+                let bn = condenser.index.normalize_words(it.search_text)
+                let ts = condenser.index.squish_alnum(it.title)
+                let ss = condenser.index.squish_alnum(it.subtitle)
+                if tn.contains(rest) || sn.contains(rest) || bn.contains(rest) || (!rest_squish.is_empty() && (ts.contains(rest_squish) || ss.contains(rest_squish))) {
+                    let _ = seen.insert(i)
+                    out.push(i)
+                }
+            }
+            i += 1u64
+        }
+        // 2. Hybrid fuzzy/semantic matches filtered strictly to `tk`
+        let hits = condenser.index.search_hybrid(s.index, s.blink, s.snap.items.view_of(), rest, s.now_ts, 48u64, s.brain_global, s.brain_query)
+        let hi: u64 = 0u64
+        while hi < hits.len() && out.len() < 48u64 {
+            let idx = hits[hi]
+            if !seen.contains(idx) && item_matches_target_kind(s.snap.items[idx], tk) {
+                let _ = seen.insert(idx)
+                out.push(idx)
+            }
+            hi += 1u64
+        }
+        return move out
+    }
+
+    condenser.index.search_hybrid(s.index, s.blink, s.snap.items.view_of(), q, s.now_ts, 48u64, s.brain_global, s.brain_query)
+}
+
+pub fn refresh_visible(mut s: AppState) {
+    if s.layout == .Minimal && is_prefix_mode_query(s.query) {
+        s.prefix_items = build_prefix_items(s)
+        s.prefix_active = true
+        let vis: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < s.prefix_items.len() {
+            vis.push(i)
+            i += 1u64
+        }
+        s.cached_vis = move vis
+    } else {
+        s.prefix_active = false
+        s.prefix_items = []
+        s.cached_vis = compute_visible_indices(s)
+    }
+    s.cached_vis_query = s.query.clone()
+    s.cached_vis_layout = s.layout
+    s.cached_vis_valid = true
+}
+
+pub fn visible_indices(s: AppState) -> Vec<u64> {
+    if s.cached_vis_valid && s.cached_vis_query == s.query && s.cached_vis_layout == s.layout {
+        return s.cached_vis.clone()
+    }
+    if s.layout == .Minimal && is_prefix_mode_query(s.query) {
+        let p = build_prefix_items(s)
+        let vis: Vec<u64> = []
+        let i: u64 = 0u64
+        while i < p.len() { vis.push(i); i += 1u64 }
+        return move vis
+    }
+    compute_visible_indices(s)
+}
+
+pub fn selected_item_path(s: AppState) -> str {
+    let vis = visible_indices(s)
+    if vis.is_empty() { return "" }
+    let ix = if bento_is_active(s) {
+        bento_selected_vis_ix(s, vis.view_of()) ?? 0u64
+    } else if s.selected_ix < vis.len() {
+        s.selected_ix
+    } else {
+        0u64
+    }
+    let items = active_items(s)
+    items[vis[ix]].path.clone()
+}
+
+pub fn selected_item_id(s: AppState) -> str {
+    let vis = visible_indices(s)
+    if vis.is_empty() { return "" }
+    let ix = if bento_is_active(s) {
+        bento_selected_vis_ix(s, vis.view_of()) ?? 0u64
+    } else if s.selected_ix < vis.len() {
+        s.selected_ix
+    } else {
+        0u64
+    }
+    let items = active_items(s)
+    items[vis[ix]].id.clone()
+}
+
+pub fn visible_media_paths_around_selection(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    let vis = visible_indices(s)
+    if vis.is_empty() { return move out }
+    let items = active_items(s)
+    let start = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+    let i = start
+    while i < vis.len() && out.len() < 4u64 {
+        let idx = vis[i]
+        if idx < items.len() {
+            let p = items[idx].path
+            if !p.is_empty() { out.push(p.clone()) }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+pub fn visible_gif_thumb_paths(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    if !gif_grid_is_active(s) { return move out }
+    let vis = visible_indices(s)
+    if vis.is_empty() { return move out }
+    let items = active_items(s)
+    let cols = visual_grid_cols(s)
+    let start = s.scroll_row * cols
+    let end_raw = start + (cols * 3u64) // visible 2 rows + 1 row lookahead
+    let end = if end_raw < vis.len() { end_raw } else { vis.len() }
+    let i = if start < vis.len() { start } else { 0u64 }
+    while i < end {
+        let idx = vis[i]
+        if idx < items.len() {
+            let p = items[idx].path
+            if !p.is_empty() && !s.gif_thumbs_tried.contains(p) {
+                out.push(p.clone())
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+pub fn visible_icon_names(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    if gif_grid_is_active(s) || command_bar_only(s) { return move out }
+    let vis = visible_indices(s)
+    if vis.is_empty() { return move out }
+    let items = active_items(s)
+    if bento_is_active(s) {
+        let (left, right, _) = bento_panes(s, vis.view_of())
+        let li: u64 = 0u64
+        while li < left.len() {
+            let nm = items[vis[left[li]]].icon_name
+            if !nm.is_empty() && !s.icons_tried.contains(nm) { out.push(nm.clone()) }
+            li += 1u64
+        }
+        let ri: u64 = 0u64
+        while ri < right.len() {
+            let nm = items[vis[right[ri]]].icon_name
+            if !nm.is_empty() && !s.icons_tried.contains(nm) { out.push(nm.clone()) }
+            ri += 1u64
+        }
+        return move out
+    }
+    let (start, end) = if emoji_grid_is_active(s) {
+        let cols = visual_grid_cols(s)
+        let st = s.scroll_row * cols
+        let en = st + (cols * 6u64) // visible 5 rows + 1 row lookahead
+        (if st < vis.len() { st } else { 0u64 }, if en < vis.len() { en } else { vis.len() })
+    } else {
+        let cap = page_cap(s)
+        let st = if s.scroll_row < vis.len() { s.scroll_row } else { 0u64 }
+        let en = st + cap
+        (st, if en < vis.len() { en } else { vis.len() })
+    }
+    let i = start
+    while i < end {
+        let nm = items[vis[i]].icon_name
+        if !nm.is_empty() && !s.icons_tried.contains(nm) {
+            out.push(nm.clone())
+        }
+        i += 1u64
+    }
+    move out
+}
+
+fn provider_models(provider: str) -> Vec<str> {
+    let _ = provider
+    ["default"]
+}
+
+fn sync_model_slot_to_provider(mut sb: condenser.contract.SlotBar) {
+    if sb.mode_tag != "bb" || sb.slots.len() < 3u64 { return }
+    let prov = sb.slots[1u64].value
+    let valid = provider_models(prov)
+    let cur = sb.slots[2u64].value
+    let still_ok = false
+    let i: u64 = 0u64
+    while i < valid.len() {
+        if valid[i] == cur { still_ok = true }
+        i += 1u64
+    }
+    sb.slots[2u64].choices = move valid
+    if !still_ok {
+        sb.slots[2u64].value = "default"
+    }
+}
+
+pub fn make_slot_bar(mode: str, snap: condenser.contract.LiveSnapshot) -> condenser.contract.SlotBar {
+    if mode.starts_with("act:") {
+        let aid = mode[4u64..mode.len()].clone()
+        let ai: u64 = 0u64
+        while ai < snap.configured_actions.len() {
+            if snap.configured_actions[ai].id == aid {
+                let ca = snap.configured_actions[ai]
+                return condenser.contract.SlotBar {
+                    active: true,
+                    mode_tag: ca.title.clone(),
+                    action_id: ca.id.clone(),
+                    focused_slot: .Some(0u64),
+                    slots: ca.args.clone(),
+                }
+            }
+            ai += 1u64
+        }
+    }
+    let projs: Vec<str> = if snap.bb_projects.is_empty() {
+        let fb: Vec<str> = ["default"]
+        move fb
+    } else {
+        snap.bb_projects.clone()
+    }
+    let def_p = projs[0].clone()
+    if mode == "shuvcode" {
+        return condenser.contract.SlotBar {
+            active: true,
+            mode_tag: "shuv",
+            focused_slot: .Some(0u64),
+            slots: [
+                condenser.contract.Slot { id: "project", label: "project", value: def_p, choices: move projs },
+            ],
+        }
+    }
+    if mode == "pi" {
+        return condenser.contract.SlotBar {
+            active: true,
+            mode_tag: "pi",
+            focused_slot: .Some(1u64),
+            slots: [
+                condenser.contract.Slot { id: "project", label: "project", value: def_p, choices: move projs },
+                condenser.contract.Slot { id: "model", label: "model", value: "default", choices: provider_models("pi") },
+            ],
+        }
+    }
+    condenser.contract.SlotBar {
+        active: true,
+        mode_tag: "bb",
+        focused_slot: .Some(1u64),
+        slots: [
+            condenser.contract.Slot { id: "project", label: "project", value: def_p, choices: move projs },
+            condenser.contract.Slot { id: "harness", label: "provider", value: "pi", choices: snap.harnesses.clone() },
+            condenser.contract.Slot { id: "model", label: "model", value: "default", choices: provider_models("pi") },
+        ],
+    }
+}
+
+pub fn slot_value(sb: condenser.contract.SlotBar, id: str) -> str {
+    let i: u64 = 0u64
+    while i < sb.slots.len() {
+        if sb.slots[i].id == id { return sb.slots[i].value.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn slot_command_preview(sb: condenser.contract.SlotBar, prompt: str) -> str {
+    let p_trim = prompt.trim()
+    let esc_p = p_trim.replace("\"", "\\\"")
+    if sb.mode_tag == "shuv" {
+        let base = condenser.contract.interpolate_slots("cd ~/dev/$${project} && shuvcode", sb.slots.view_of())
+        return if !esc_p.is_empty() { "$base -p \"$esc_p\"" } else { move base }
+    }
+    if sb.mode_tag == "pi" {
+        let m = slot_value(sb, "model")
+        let m_flag = if !m.is_empty() && m != "default" { " --model \"$m\"" } else { "" }
+        let base = condenser.contract.interpolate_slots("cd ~/dev/$${project} && pi", sb.slots.view_of())
+        return if !esc_p.is_empty() { "$base$m_flag \"$esc_p\"" } else { "$base$m_flag" }
+    }
+    let m = slot_value(sb, "model")
+    let m_flag = if !m.is_empty() && m != "default" { " --model \"$m\"" } else { "" }
+    let base = condenser.contract.interpolate_slots("bb thread spawn --project $${project} --provider $${harness}", sb.slots.view_of())
+    if !esc_p.is_empty() { "$base$m_flag --prompt \"$esc_p\"" } else { "$base$m_flag --prompt <type prompt above>" }
+}
+
+fn keep_selection_in_view(mut s: AppState, total: u64) {
+    if total == 0u64 {
+        s.selected_ix = 0u64
+        s.scroll_row = 0u64
+        return
+    }
+    if s.selected_ix >= total { s.selected_ix = total - 1u64 }
+    if emoji_grid_is_active(s) || gif_grid_is_active(s) {
+        let cols = visual_grid_cols(s)
+        let vis_rows: u64 = if gif_grid_is_active(s) { 2u64 } else { 5u64 }
+        let total_rows = (total + cols - 1u64) / cols
+        let sel_row = s.selected_ix / cols
+        if sel_row < s.scroll_row {
+            s.scroll_row = sel_row
+        } else if sel_row >= s.scroll_row + vis_rows {
+            s.scroll_row = (sel_row + 1u64) - vis_rows
+        }
+        let max_scroll = if total_rows > vis_rows { total_rows - vis_rows } else { 0u64 }
+        if s.scroll_row > max_scroll { s.scroll_row = max_scroll }
+        return
+    }
+    let cap = page_cap(s)
+    if s.selected_ix < s.scroll_row {
+        s.scroll_row = s.selected_ix
+    } else if s.selected_ix >= s.scroll_row + cap {
+        s.scroll_row = (s.selected_ix + 1u64) - cap
+    }
+    let max_scroll = if total > cap { total - cap } else { 0u64 }
+    if s.scroll_row > max_scroll { s.scroll_row = max_scroll }
+}
+
+fn can_cycle_home_deck(s: AppState) -> bool {
+    if s.layout != .Minimal || s.action_sheet_open { return false }
+    let q = s.query.trim()
+    q.is_empty() || q == "$" || q == ":" || q == ";"
+}
+
+// ---------------------------------------------------------------------------
+// Shared Optical Chrome: Field Shortcuts, Footer, Scrollable Windowed List
+// ---------------------------------------------------------------------------
+
+fn bind_field_keys(mut v: ui.View<Msg>, s: AppState) {
+    let q_t = s.query.trim()
+    let in_vgrid = !s.action_sheet_open && (emoji_grid_is_active(s) || gif_grid_is_active(s))
+    if in_vgrid {
+        let cols = visual_grid_cols(s).to_i64()
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(cols))
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(0 - cols))
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, .MoveSelection(-1))
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, .MoveSelection(1))
+        v.on_key(ui.KeyIn.Tab, ui.Mods {}, .MoveSelection(1))
+    } else {
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(1))
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(-1))
+        v.on_key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+    }
+    v.on_key(ui.KeyIn.PageDown, ui.Mods {}, .MoveSelection(if in_vgrid { visual_grid_cols(s).to_i64() * 3 } else { 6 }))
+    v.on_key(ui.KeyIn.PageUp, ui.Mods {}, .MoveSelection(if in_vgrid { 0 - (visual_grid_cols(s).to_i64() * 3) } else { -6 }))
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, if q_t.starts_with("?") { .SubmitAgent } else { .ActivateSelected })
+    v.on_key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if s.layout == .Minimal && s.split_tab == 0u8 { .CloseApp } else { .BackToMinimal })
+    v.on_key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .CycleTheme) // Ctrl+T
+    v.on_key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .CycleTheme)
+    v.on_key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .CycleSplitTab) // Ctrl+L (works EVERYWHERE!)
+    v.on_key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .CycleSplitTab)
+    v.on_key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, .CycleFolderSort) // Ctrl+S
+    v.on_key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, .CycleFolderSort)
+    // Pure-keyboard secondary actions (Ctrl+1 / Ctrl+2 / Ctrl+3, Alt+C copy, Ctrl+O browse parent)
+    v.on_key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(0u64))
+    v.on_key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(1u64))
+    v.on_key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(2u64))
+    v.on_key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { opt: true }, .CopySelected)  // Alt+C
+    v.on_key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, .BrowseParent) // Ctrl+O
+    v.on_key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { cmd: true }, .ToggleVoice)  // Ctrl+M (BB voice dictation!)
+    v.on_key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { ctrl: true }, .ToggleVoice)
+    v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .ToggleActionSheet) // Ctrl+K Actions Sheet!
+    v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .ToggleActionSheet)
+    if can_cycle_home_deck(s) {
+        v.on_key(ui.KeyIn.Right, ui.Mods { ctrl: true }, .CycleHomeDeck(1))
+        v.on_key(ui.KeyIn.Right, ui.Mods { cmd: true }, .CycleHomeDeck(1))
+        v.on_key(ui.KeyIn.Left, ui.Mods { ctrl: true }, .CycleHomeDeck(-1))
+        v.on_key(ui.KeyIn.Left, ui.Mods { cmd: true }, .CycleHomeDeck(-1))
+    }
+    if s.query.is_empty() && s.layout == .FolderBrowse {
+        v.on_key(ui.KeyIn.Backspace, ui.Mods {}, .BrowseParent)
+    }
+    if s.query.is_empty() && bento_is_active(s) {
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, .MoveHorizontal(-1))
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, .MoveHorizontal(1))
+    } else if s.query.is_empty() && !command_bar_only(s) && (s.layout == .Minimal || s.layout == .FolderBrowse) {
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, .CycleSplitTab)
+    }
+}
+
+fn draw_footer(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: condenser.theme.Palette,
+    primary_label: str,
+    total_vis: u64,
+    show_inspect: bool,
+    show_slots_hint: bool,
+) {
+    let foot_st = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(16.0, 0.0) })
+    let theme_lbl = v.style(ui.Style { font: f_med(11.5), color: .Some(p.muted) })
+    let stat_lbl = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.subtle) })
+    let act_pri = v.style(ui.Style { font: f_med(11.5), color: .Some(p.ink) })
+    let act_sec = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.muted) })
+    let vsep_st = v.style(ui.Style { bg: .Some(p.hairline) })
+    let hover_pill = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) })
+
+    draw_hline(mut v, "sep_foot", p.hairline)
+    let has_sheet_actions = (s.layout == .Minimal || s.layout == .FolderBrowse) && actions_for_selected(s).len() > 1u64
+    v.row("footer", ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, style: foot_st }) { mut v =>
+        v.row("f_left", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if s.voice_state == 1u8 && s.layout == .VoicePill {
+                let rec_st = v.style(ui.Style { font: f_semi(11.0), color: .Some(p.red) })
+                v.text("f_rec", "● Listening", rec_st)
+            } else if s.voice_state == 2u8 && s.layout == .VoicePill {
+                let tr_st = v.style(ui.Style { font: f_med(11.0), color: .Some(p.primary) })
+                v.text("f_tr", "◌ Transcribing…", tr_st)
+            } else if !s.toast.is_empty() {
+                let is_err = s.toast.contains("error") || s.toast.contains("non-zero") || s.toast.contains("failed") || s.toast.contains("Permission")
+                let toast_st = v.style(ui.Style { font: f_med(11.0), color: .Some(if is_err { p.amber } else { p.muted }) })
+                v.text("f_toast", clip_text(s.toast, 48u64), toast_st)
+            } else if emoji_grid_is_active(s) || gif_grid_is_active(s) {
+                let g_vis = visible_indices(s)
+                let g_items = active_items(s)
+                if !g_vis.is_empty() {
+                    let g_sel = if s.selected_ix < g_vis.len() { s.selected_ix } else { 0u64 }
+                    if g_vis[g_sel] < g_items.len() {
+                        let gi = g_items[g_vis[g_sel]]
+                        let info_s = if gif_grid_is_active(s) {
+                            "${gi.title}  ·  ${g_sel + 1u64} / ${g_vis.len()}"
+                        } else if !gi.subtitle.is_empty() {
+                            "${gi.title}  ·  ${gi.subtitle}"
+                        } else {
+                            gi.title.clone()
+                        }
+                        let info_st = v.style(ui.Style { font: f_med(11.5), color: .Some(p.muted) })
+                        v.text("f_grid_info", clip_text(info_s, 54u64), info_st)
+                    }
+                }
+            } else if s.layout == .AgentCanvas && (s.agent_streaming || s.cmd_async_running) {
+                v.text("f_bg", "Esc to hide", stat_lbl)
+            }
+        }
+
+        v.row("f_right", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            if !primary_label.is_empty() {
+                v.row("f_pri", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: hover_pill }) { mut v =>
+                    v.on_click(.ActivateSelected)
+                    v.text("l", primary_label, act_pri)
+                    keycap_return(mut v, "k_ret", p)
+                }
+            }
+            if has_sheet_actions {
+                if !primary_label.is_empty() {
+                    v.rect("f_vsk", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(14.0), style: vsep_st })
+                }
+                v.row("f_acts", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: hover_pill }) { mut v =>
+                    v.on_click(.ToggleActionSheet)
+                    v.text("l", "Actions", act_sec)
+                    keycap_text(mut v, "k_ck", "^K", p)
+                }
+            }
+            if show_inspect {
+                let insp_lbl = if s.split_tab == 0u8 { "Preview" } else if s.split_tab == 1u8 { "Details" } else { "Close" }
+                if !primary_label.is_empty() || has_sheet_actions {
+                    v.rect("f_vs1", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(14.0), style: vsep_st })
+                }
+                v.row("f_insp", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: hover_pill }) { mut v =>
+                    v.on_click(.CycleSplitTab)
+                    v.text("l", insp_lbl, act_sec)
+                    if s.query.is_empty() {
+                        keycap_right(mut v, "k_arr", p)
+                    } else {
+                        keycap_tab(mut v, "k_tab_p", p)
+                    }
+                }
+            }
+            if show_slots_hint {
+                if !primary_label.is_empty() || show_inspect || has_sheet_actions {
+                    v.rect("f_vs2", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(14.0), style: vsep_st })
+                }
+                v.row("f_sl", ui.Box { w: .Hug, align: .Center, gap: 7.0, style: hover_pill }) { mut v =>
+                    v.on_click(if s.layout == .InlineSlots { .FocusNextSlot } else { .OpenSlotMode("bb") })
+                    v.text("l", if s.layout == .InlineSlots { "Next Slot" } else { "Slots" }, act_sec)
+                    keycap_tab(mut v, "k_tab", p)
+                }
+            }
+        }
+    }
+}
+
+fn draw_list_row(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    ix: u64,
+    it: condenser.contract.Item,
+    is_sel: bool,
+    compact: bool,
+    p: condenser.theme.Palette,
+) {
+    let row_st = v.style(ui.Style {
+        bg: if is_sel { .Some(p.sel_fill) } else { .None },
+        hover_bg: .Some(p.hover),
+        radius: 8.0,
+        squircle: true,
+        pad: ui.Insets.xy(10.0, 0.0),
+    })
+    let title_st = v.style(ui.Style { font: if is_sel { f_semi(13.0) } else { f_med(13.0) }, color: .Some(p.ink) })
+    let sub_st = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.muted) })
+    let meta_st = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.subtle) })
+
+    let title_s = if it.kind == .File || it.kind == .AgentMedia {
+        clip_filename(it.title, if compact { 32u64 } else { 44u64 })
+    } else {
+        clip_text(it.title, if compact { 28u64 } else { 42u64 })
+    }
+    let sub_s = clip_text(it.subtitle, 62u64)
+    let real_icon: ui.ImageId = if !it.icon_name.is_empty() {
+        s.icon_ids.get(it.icon_name) ?? ui.ImageId.none()
+    } else {
+        ui.ImageId.none()
+    }
+
+    v.row_ix(ix, ui.Box {
+        w: .Fill,
+        h: ui.Sizing.fixed(36.0),
+        align: .Center,
+        justify: .SpaceBetween,
+        gap: 10.0,
+        style: row_st,
+    }) { mut v =>
+        v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+            if !real_icon.is_none() {
+                let ic_wrap = v.style(ui.Style { radius: 5.0, squircle: true, clip_children: true })
+                let img_st = v.style(ui.Style {})
+                v.row("ic_w", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, style: ic_wrap }) { mut v =>
+                    v.image_styled("ic_img", ui.Size { w: 22.0, h: 22.0 }, real_icon, img_st)
+                }
+            } else {
+                item_icon_for_item(mut v, "ic", it, p)
+            }
+            v.text("t", title_s, title_st)
+            if !compact && !sub_s.is_empty() {
+                v.text("s", sub_s, sub_st)
+            }
+        }
+        if !it.meta_right.is_empty() {
+            v.text("m", it.meta_right, meta_st)
+        }
+    }
+    // Left-click selects (or activates if already selected / double-clicked); Right-click cycles Split Lens!
+    v.on_input_masked(ui.InputMask.of(.Down), |move ev| {
+        match ev.kind {
+            .Down { button, clicks } => {
+                if button == ui.Button.Right {
+                    ui.Reply.Send(.RightClickRow(ix))
+                } else if button == ui.Button.Left {
+                    ui.Reply.Send(.ClickRow(ix, clicks >= 2u32))
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            _ => ui.Reply.Pass
+        }
+    })
+}
+
+fn draw_windowed_list(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    items: [condenser.contract.Item],
+    vis: [u64],
+    sel: u64,
+    compact: bool,
+    show_sections: bool,
+    p: condenser.theme.Palette,
+) {
+    let sec_st = v.style(ui.Style {
+        font: f_med(10.5),
+        color: .Some(p.subtle),
+        pad: ui.Insets { top: 6.0, right: 10.0, bottom: 2.0, left: 14.0 },
+    })
+    let sec_first_st = v.style(ui.Style {
+        font: f_med(10.5),
+        color: .Some(p.subtle),
+        pad: ui.Insets { top: 2.0, right: 10.0, bottom: 2.0, left: 14.0 },
+    })
+    let list_pad = v.style(ui.Style { pad: ui.Insets { top: 6.0, right: 4.0, bottom: 6.0, left: 8.0 } })
+
+    let q_trim = s.query.trim()
+    let is_agent_q = s.layout != .FolderBrowse && q_trim.starts_with("?")
+    let calc_opt: Option<str> = if !is_agent_q && s.layout != .FolderBrowse { condenser.index.eval_math(s.query) } else { .None }
+
+    v.row("list_wrap", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+        v.col("list_col", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: list_pad }) { mut v =>
+            if is_agent_q {
+                // Keep the search input itself clean — no duplicate query-echo card
+            } else if calc_opt is .Some(ans) {
+                let calc_box = v.style(ui.Style {
+                    bg: .Some(p.primary_soft),
+                    border: .Some(p.primary),
+                    border_w: 1.0,
+                    radius: 8.0,
+                    squircle: true,
+                    pad: ui.Insets.xy(14.0, 9.0),
+                })
+                let calc_val = v.style(ui.Style { font: f_semi(17.0), color: .Some(p.ink) })
+                v.row("calc_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: calc_box }) { mut v =>
+                    v.on_click(.RunAction(condenser.contract.Action {
+                        key_hint: "RET", label: "Copy", kind: .CopyText, target: ans.clone(), primary: true,
+                    }))
+                    v.text("cv", "= $ans", calc_val)
+                }
+            }
+
+            if vis.is_empty() {
+                if !is_agent_q && (calc_opt is .None) {
+                    let empty_card = v.style(ui.Style {
+                        bg: .Some(p.slot_bg),
+                        hover_bg: .Some(p.hover),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        pad: ui.Insets.xy(14.0, 12.0),
+                    })
+                    let et_title = v.style(ui.Style { font: f_med(13.0), color: .Some(p.muted) })
+                    let et_sub = v.style(ui.Style { font: f_med(12.0), color: .Some(p.primary) })
+                    v.row("empty_ask", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: empty_card }) { mut v =>
+                        v.on_click(.ActivateSelected)
+                        v.text("et", "No matches", et_title)
+                        v.text("es", "Ask Condenser ↵", et_sub)
+                    }
+                }
+            } else {
+                let cap = page_cap(s)
+                let start = if s.scroll_row < vis.len() { s.scroll_row } else { 0u64 }
+                let end_raw = start + cap
+                let end = if end_raw < vis.len() { end_raw } else { vis.len() }
+
+                let last_sec = ""
+                let li = start
+                while li < end {
+                    let it = items[vis[li]]
+                    if show_sections && s.query.trim().is_empty() {
+                        let sec = section_for_kind(it.kind)
+                        if sec != last_sec {
+                            v.text("sec_$li", sec, if li == start { sec_first_st } else { sec_st })
+                            last_sec = sec
+                        }
+                    }
+                    draw_list_row(mut v, s, li, it, li == sel, compact, p)
+                    li += 1u64
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy > 0.5 { ui.Reply.Send(.ScrollBy(2)) }
+                    else if dy < -0.5 { ui.Reply.Send(.ScrollBy(-2)) }
+                    else { ui.Reply.Take }
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+
+        let cap = page_cap(s)
+        if vis.len() > cap {
+            let track_h: f32 = 340.0
+            let thumb_h_raw = (cap.to_f32() / vis.len().to_f32()) * track_h
+            let thumb_h = if thumb_h_raw < 28.0 { 28.0 } else { thumb_h_raw }
+            let max_s = (vis.len() - cap).to_f32()
+            let ratio = if max_s > 0.0 { s.scroll_row.to_f32() / max_s } else { 0.0 }
+            let top_gap = ratio * (track_h - thumb_h)
+            let track_st = v.style(ui.Style { pad: ui.Insets { top: 10.0, right: 5.0, bottom: 10.0, left: 0.0 } })
+            let thumb_st = v.style(ui.Style { bg: .Some(p.outer_rim), radius: 2.0 })
+            let sp_st = v.style(ui.Style {})
+            v.col("sbar", ui.Box { w: ui.Sizing.fixed(8.0), h: .Fill, style: track_st }) { mut v =>
+                if top_gap > 1.0 {
+                    v.rect("sp", ui.Box { w: ui.Sizing.fixed(3.0), h: ui.Sizing.fixed(top_gap), style: sp_st })
+                }
+                v.rect("th", ui.Box { w: ui.Sizing.fixed(3.0), h: ui.Sizing.fixed(thumb_h), style: thumb_st })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Split Lens Right Pane (Preview Tab + Details & Permissions Tab)
+// Works identically on Minimal AND inside FolderBrowse!
+// ---------------------------------------------------------------------------
+
+fn draw_split_detail(mut v: ui.View<Msg>, s: AppState, cur: condenser.contract.Item, p: condenser.theme.Palette) {
+    let title_st = v.style(ui.Style { font: f_semi(14.5), color: .Some(p.ink) })
+    let sub_st = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.muted) })
+    let sec_lbl = v.style(ui.Style { font: f_med(10.5), color: .Some(p.subtle) })
+    let kv_k = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.muted) })
+    let kv_v = v.style(ui.Style { font: f_mono(11.0), color: .Some(p.ink) })
+    let code_st = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 9.0,
+        squircle: true,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let code_txt = v.style(ui.Style {
+        font: ui.Font { size_pt: 11.0, face: FACE_SANS_MONO, explicit_face: true, line_height: 16.0 },
+        color: .Some(p.code_ink),
+    })
+
+    // Clean header (no duplicate Preview/Details pill tabs — footer Tab toggle already owns switching!)
+    v.col("dh", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+        v.text("dt", clip_text(cur.title, 44u64), title_st)
+        if !cur.subtitle.is_empty() {
+            v.text("ds", clip_text(cur.subtitle, 54u64), sub_st)
+        }
+    }
+
+    if s.split_tab == 2u8 {
+        // Tab 2: Real OS Details & POSIX Permissions (`stat`)
+        if !s.detail_rows.is_empty() && cur.path == s.preview_path {
+            v.col("stat_tbl", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                let ri: u64 = 0u64
+                while ri < s.detail_rows.len() {
+                    if ri > 0u64 { draw_hline(mut v, "sl_$ri", p.hairline) }
+                    let r_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+                    v.row_ix(ri, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: r_st }) { mut v =>
+                        v.text("k", s.detail_rows[ri].key, kv_k)
+                        let v_raw = s.detail_rows[ri].val
+                        let v_disp = if s.detail_rows[ri].key == "Path" {
+                            let sp = if !s.home.is_empty() && v_raw.starts_with(s.home) { "~${v_raw[s.home.len()..v_raw.len()]}" } else { v_raw.clone() }
+                            clip_filename(sp, 54u64)
+                        } else {
+                            clip_text(v_raw, 48u64)
+                        }
+                        v.text("v", v_disp, kv_v)
+                    }
+                    ri += 1u64
+                }
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < cur.lens.len() {
+                if cur.lens[i] is .Kv { rows } {
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                        let ri: u64 = 0u64
+                        while ri < rows.len() {
+                            if ri > 0u64 { draw_hline(mut v, "dl_$ri", p.hairline) }
+                            let r_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+                            v.row_ix(ri, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: r_st }) { mut v =>
+                                v.text("k", rows[ri].key, kv_k)
+                                v.text("v", clip_text(rows[ri].val, 46u64), kv_v)
+                            }
+                            ri += 1u64
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+    } else {
+        // Tab 1: Rich Media (Image / Video / 2x2 Folder Contact Grid / PDF / Audio Waveform) / Text Preview!
+        let has_visual = !s.thumb_id.is_none()
+            && (cur.kind == .AgentMedia || cur.kind == .File || cur.kind == .Folder || cur.kind == .Clipboard)
+            && cur.path == s.thumb_path
+        let has_loading = !has_visual && !s.thumb_loading_path.is_empty() && cur.path == s.thumb_loading_path && cur.kind != .Folder
+        if has_visual {
+            let stage_st = v.style(ui.Style {
+                bg: .Some(p.recessed),
+                border: .Some(p.hairline),
+                border_w: 1.0,
+                radius: 8.0,
+                squircle: true,
+                clip_children: true,
+            })
+            let img_st = v.style(ui.Style {})
+            let meta_st = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.subtle) })
+            v.col("thumb_wrap", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("thumb_frame", ui.Box {
+                    w: ui.Sizing.fixed(448.0),
+                    h: ui.Sizing.fixed(270.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: stage_st,
+                }) { mut v =>
+                    v.image_styled("thumb_img", ui.Size { w: 448.0, h: 270.0 }, s.thumb_id, img_st)
+                }
+                if !s.preview_meta.is_empty() {
+                    v.text("thumb_meta", s.preview_meta, meta_st)
+                }
+            }
+        } else if has_loading {
+            let stage_st = v.style(ui.Style {
+                bg: .Some(p.recessed),
+                border: .Some(p.hairline),
+                border_w: 1.0,
+                radius: 8.0,
+                squircle: true,
+            })
+            let ld_st = v.style(ui.Style { font: f_reg(12.0), color: .Some(p.subtle) })
+            v.row("thumb_load", ui.Box { w: ui.Sizing.fixed(448.0), h: ui.Sizing.fixed(270.0), align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                v.text("tl", "Loading preview…", ld_st)
+            }
+        } else if !s.text_preview.is_empty() && cur.path == s.preview_path {
+            v.col("md_prev", ui.Box { w: .Fill, style: code_st }) { mut v =>
+                v.text("mp", s.text_preview, code_txt)
+            }
+        }
+
+        // Standard hairline Information rows & Code (omitted when rich visual preview owns the stage; full stat lives on Details ⇥)
+        let i: u64 = 0u64
+        while i < cur.lens.len() {
+            match cur.lens[i] {
+                .Kv { rows } => {
+                    if !has_visual && !has_loading && (s.text_preview.is_empty() || cur.path != s.preview_path) {
+                        v.col_ix(i, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                            let ri: u64 = 0u64
+                            while ri < rows.len() {
+                                if ri > 0u64 { draw_hline(mut v, "kvl_$ri", p.hairline) }
+                                let kv_row_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 5.0) })
+                                v.row_ix(ri, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: kv_row_st }) { mut v =>
+                                    v.text("k", rows[ri].key, kv_k)
+                                    v.text("v", clip_text(rows[ri].val, 42u64), kv_v)
+                                }
+                                ri += 1u64
+                            }
+                        }
+                    }
+                }
+                .Code { lang, text } => {
+                    let _ = lang
+                    v.col_ix(i, ui.Box { w: .Fill, style: code_st }) { mut v =>
+                        v.text("c", text, code_txt)
+                    }
+                }
+                .Text { body } => {
+                    let body_st = v.style(ui.Style {
+                        font: ui.Font { size_pt: 12.5, face: FACE_SANS_REG, explicit_face: true, line_height: 19.0 },
+                        color: .Some(p.muted),
+                    })
+                    v.text("txt_$i", body, body_st)
+                }
+                _ => {}
+            }
+            i += 1u64
+        }
+    }
+
+    // Secondary actions live on Ctrl+1/2/3 & Alt+C (footer already shows primary action — zero clipped bottom buttons!)
+}
+
+fn draw_list_or_split_body(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    items: [condenser.contract.Item],
+    vis: [u64],
+    sel: u64,
+    show_sections: bool,
+    p: condenser.theme.Palette,
+) {
+    if is_split_open(s) {
+        let right_st = v.style(ui.Style { bg: .Some(p.surface), pad: ui.Insets.xy(20.0, 14.0), scroll_fade_top: 12u8 })
+        v.row("split_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("left_box", ui.Box { w: ui.Sizing.fixed(390.0), h: .Fill }) { mut v =>
+                draw_windowed_list(mut v, s, items, vis, sel, true, show_sections, p)
+            }
+            draw_vline(mut v, "mid_sep", p.hairline)
+            v.scroll("right", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: right_st }) { mut v =>
+                if !vis.is_empty() {
+                    draw_split_detail(mut v, s, items[vis[sel]], p)
+                }
+            }
+        }
+    } else {
+        draw_windowed_list(mut v, s, items, vis, sel, false, show_sections, p)
+    }
+}
+
+fn draw_bento_item_icon(mut v: ui.View<Msg>, s: AppState, it: condenser.contract.Item, p: condenser.theme.Palette) {
+    let real_icon: ui.ImageId = if !it.icon_name.is_empty() {
+        s.icon_ids.get(it.icon_name) ?? ui.ImageId.none()
+    } else {
+        ui.ImageId.none()
+    }
+    if !real_icon.is_none() {
+        let ic_wrap = v.style(ui.Style { radius: 5.0, squircle: true, clip_children: true })
+        let img_st = v.style(ui.Style {})
+        v.row("ic_w", ui.Box { w: ui.Sizing.fixed(20.0), h: ui.Sizing.fixed(20.0), align: .Center, justify: .Center, style: ic_wrap }) { mut v =>
+            v.image_styled("ic_img", ui.Size { w: 20.0, h: 20.0 }, real_icon, img_st)
+        }
+    } else {
+        item_icon_for_item(mut v, "ic", it, p)
+    }
+}
+
+fn widget_chip_label(id: str) -> str {
+    if id == "stats" || id == "system-stats" { return "System" }
+    if id == "audio" || id == "audio-routing" { return "Audio" }
+    if id == "ports" || id == "listening-ports" { return "Ports" }
+    if id == "disks" || id == "disk-usage" { return "Disks" }
+    if id == "repos" || id == "git-repos" { return "Repos" }
+    if id == "network" { return "Network" }
+    if id == "battery" { return "Battery" }
+    if id == "clock" { return "Clock" }
+    if id == "quota" { return "Quota" }
+    let clean = id.replace("-", " ").replace("_", " ")
+    if clean.is_empty() { return id.clone() }
+    let b0 = clean.byte(0u64)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let up = std.bytes.Bytes.with_capacity(clean.len())
+        up.push_byte(b0 - 32u8)
+        let i: u64 = 1u64
+        while i < clean.len() { up.push_byte(clean.byte(i)); i += 1u64 }
+        return up.to_str() ?? move clean
+    }
+    move clean
+}
+
+pub fn command_bar_only(s: AppState) -> bool {
+    s.layout == .Minimal
+        && s.split_tab == 0u8
+        && !s.action_sheet_open
+        && s.voice_state == 0u8
+        && s.query.trim().is_empty()
+        && !s.home_expanded
+}
+
+fn bento_is_active(s: AppState) -> bool {
+    s.layout == .Minimal
+        && s.split_tab == 0u8
+        && s.snap.ui.bento_home
+        && s.home_expanded
+        && s.query.trim().is_empty()
+        && !s.snap.items.is_empty()
+}
+
+fn bento_pinned_widgets(s: AppState) -> Vec<str> {
+    if !s.snap.ui.pinned_widgets.is_empty() {
+        return s.snap.ui.pinned_widgets.clone()
+    }
+    ["stats", "audio", "ports"]
+}
+
+fn item_matches_layout_kind(it: condenser.contract.Item, k: str) -> bool {
+    if k == "window" { return it.kind == .Window }
+    if k == "media" { return it.kind == .AgentMedia }
+    if k == "thread" { return it.kind == .Thread }
+    if k == "file" { return it.kind == .File }
+    if k == "clipboard" { return it.kind == .Clipboard }
+    if k == "folder" { return it.kind == .Folder }
+    if k == "app" { return it.kind == .App }
+    if k == "harness" { return it.kind == .Harness }
+    false
+}
+
+fn kind_list_has(kinds: [str], it: condenser.contract.Item) -> bool {
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        if item_matches_layout_kind(it, kinds[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn bento_panes(s: AppState, vis: [u64]) -> (Vec<u64>, Vec<u64>, Vec<str>) {
+    let items = s.snap.items.view_of()
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let apps_fill: Vec<u64> = []
+    let clip_cap = s.snap.ui.right_clip_max
+    let has_custom_left = !s.snap.ui.left_kinds.is_empty()
+    let has_custom_right = !s.snap.ui.right_kinds.is_empty()
+
+    // Primary left pane: live windows first (or configured left_kinds), right pane: capped clipboard + folders/apps
+    let vi: u64 = 0u64
+    while vi < vis.len() {
+        let it = items[vis[vi]]
+        let is_l_pri = if has_custom_left {
+            item_matches_layout_kind(it, s.snap.ui.left_kinds[0u64])
+        } else {
+            it.kind == .Window
+        }
+        let is_r_clip = it.kind == .Clipboard && (!has_custom_right || kind_list_has(s.snap.ui.right_kinds.view_of(), it))
+        if is_l_pri && left.len() < 7u64 {
+            left.push(vi)
+        } else if is_r_clip && right.len() < clip_cap {
+            right.push(vi)
+        }
+        vi += 1u64
+    }
+    let vi2: u64 = 0u64
+    while vi2 < vis.len() {
+        let it = items[vis[vi2]]
+        let is_l_sec = if has_custom_left {
+            kind_list_has(s.snap.ui.left_kinds.view_of(), it) && !item_matches_layout_kind(it, s.snap.ui.left_kinds[0u64])
+        } else {
+            it.kind == .AgentMedia || it.kind == .Thread || it.kind == .File
+        }
+        let is_r_sec = if has_custom_right {
+            kind_list_has(s.snap.ui.right_kinds.view_of(), it) && it.kind != .Clipboard
+        } else {
+            it.kind == .App || it.kind == .Harness || it.kind == .Folder
+        }
+        if left.len() < 7u64 && is_l_sec {
+            left.push(vi2)
+        } else if apps_fill.len() < 7u64 && is_r_sec {
+            apps_fill.push(vi2)
+        }
+        vi2 += 1u64
+    }
+    // Fill right pane adaptively with apps/actions when clipboard has fewer than 7 entries
+    let ai: u64 = 0u64
+    while ai < apps_fill.len() && right.len() < 7u64 {
+        right.push(apps_fill[ai])
+        ai += 1u64
+    }
+    // If left is still sparse, pull remaining apps so the primary pane is never awkwardly empty
+    if left.is_empty() {
+        let fi: u64 = 0u64
+        while fi < vis.len() && left.len() < 7u64 {
+            left.push(fi)
+            fi += 1u64
+        }
+    }
+    let widgets = bento_pinned_widgets(s)
+    (move left, move right, move widgets)
+}
+
+fn bento_selected_action(s: AppState, vis: [u64]) -> Option<condenser.contract.Action> {
+    let (left, right, widgets) = bento_panes(s, vis)
+    let items = s.snap.items.view_of()
+    if s.bento_zone == 2u8 && !widgets.is_empty() {
+        let wi = if s.bento_ix < widgets.len() { s.bento_ix } else { 0u64 }
+        let wid = widgets[wi]
+        return .Some(condenser.contract.Action {
+            key_hint: "RET",
+            label: "Open ${widget_chip_label(wid)}",
+            kind: .AskAgent,
+            target: "WIZARD:$wid",
+            primary: true,
+        })
+    }
+    let pane = if s.bento_zone == 1u8 && !right.is_empty() { right.view_of() } else { left.view_of() }
+    if pane.is_empty() { return .None }
+    let idx = if s.bento_ix < pane.len() { s.bento_ix } else { 0u64 }
+    let row_ix = pane[idx]
+    if row_ix < vis.len() {
+        return .Some(items[vis[row_ix]].default_action.clone())
+    }
+    .None
+}
+
+fn bento_selected_vis_ix(s: AppState, vis: [u64]) -> Option<u64> {
+    if s.bento_zone == 2u8 { return .None }
+    let (left, right, _) = bento_panes(s, vis)
+    let pane = if s.bento_zone == 1u8 && !right.is_empty() { right.view_of() } else { left.view_of() }
+    if pane.is_empty() { return .None }
+    let idx = if s.bento_ix < pane.len() { s.bento_ix } else { 0u64 }
+    .Some(pane[idx])
+}
+
+fn draw_bento_home(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    items: [condenser.contract.Item],
+    vis: [u64],
+    p: condenser.theme.Palette,
+) {
+    let hdr_st = v.style(ui.Style {
+        font: f_med(10.5),
+        color: .Some(p.subtle),
+        pad: ui.Insets { top: 8.0, right: 14.0, bottom: 5.0, left: 14.0 },
+    })
+    let hdr_active = v.style(ui.Style {
+        font: f_semi(10.5),
+        color: .Some(p.muted),
+        pad: ui.Insets { top: 8.0, right: 14.0, bottom: 5.0, left: 14.0 },
+    })
+    let vline_st = v.style(ui.Style { bg: .Some(p.hairline) })
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let row_sel = v.style(ui.Style {
+        bg: .Some(p.sel_fill),
+        hover_bg: .Some(p.hover),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let bar_on = v.style(ui.Style { bg: .Some(p.primary), radius: 1.0 })
+    let bar_off = v.style(ui.Style {})
+    let t_st = v.style(ui.Style { font: f_reg(12.5), color: .Some(p.ink) })
+    let t_sel = v.style(ui.Style { font: f_semi(12.5), color: .Some(p.ink) })
+    let m_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
+    let m_sel = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.muted) })
+    let empty_st = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.subtle), pad: ui.Insets.xy(14.0, 10.0) })
+    let chip_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let chip_sel = v.style(ui.Style {
+        bg: .Some(p.sel_fill),
+        hover_bg: .Some(p.hover),
+        pad: ui.Insets.xy(12.0, 0.0),
+    })
+    let chip_lbl = v.style(ui.Style { font: f_med(11.5), color: .Some(p.muted) })
+    let chip_lbl_sel = v.style(ui.Style { font: f_semi(11.5), color: .Some(p.ink) })
+    let dot_st = v.style(ui.Style { bg: .Some(p.subtle), corners: .Circle })
+    let dot_sel = v.style(ui.Style { bg: .Some(p.primary), corners: .Circle })
+
+    let (left, right, widgets) = bento_panes(s, vis)
+    let left_has_win = !left.is_empty() && items[vis[left[0u64]]].kind == .Window
+    let right_has_clip = !right.is_empty() && items[vis[right[0u64]]].kind == .Clipboard
+
+    v.col("bento", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // 1. Main adaptive 2-pane workspace (pure keyboard: ↑/↓ within pane, ←/→ across hairline, ↓ into bottom pinned strip)
+        v.row("b_mid", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.col("b_left", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                v.text("bl_h", if left_has_win { "Active & Recent" } else { "Recent" }, if s.bento_zone == 0u8 { hdr_active } else { hdr_st })
+                if left.is_empty() {
+                    v.text("bl_e", "Nothing open", empty_st)
+                } else {
+                    let li: u64 = 0u64
+                    while li < left.len() {
+                        let it = items[vis[left[li]]]
+                        let is_sel = s.bento_zone == 0u8 && s.bento_ix == li
+                        v.row_ix(li, ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, gap: 8.0, style: if is_sel { row_sel } else { row_st } }) { mut v =>
+                            v.on_click(.RunAction(it.default_action.clone()))
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                v.rect("ind", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(18.0), style: if is_sel { bar_on } else { bar_off } })
+                                draw_bento_item_icon(mut v, s, it, p)
+                                v.text("t", clip_text(it.title, 30u64), if is_sel { t_sel } else { t_st })
+                            }
+                            if !it.meta_right.is_empty() {
+                                v.text("m", clip_text(it.meta_right, 10u64), if is_sel { m_sel } else { m_st })
+                            }
+                        }
+                        li += 1u64
+                    }
+                }
+            }
+
+            v.rect("b_vsep", ui.Box { w: ui.Sizing.fixed(1.0), h: .Fill, style: vline_st })
+
+            v.col("b_right", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                v.text("br_h", if right_has_clip { "Clipboard & Apps" } else { "Apps & Actions" }, if s.bento_zone == 1u8 { hdr_active } else { hdr_st })
+                if right.is_empty() {
+                    v.text("br_e", "Empty", empty_st)
+                } else {
+                    let ri: u64 = 0u64
+                    while ri < right.len() {
+                        let it = items[vis[right[ri]]]
+                        let is_sel = s.bento_zone == 1u8 && s.bento_ix == ri
+                        let sw_rgb: Option<u32> = if it.kind == .Clipboard { condenser.theme.parse_hex_rgb(it.title.trim()) } else { .None }
+                        v.row_ix(ri, ui.Box { w: .Fill, h: ui.Sizing.fixed(36.0), align: .Center, justify: .SpaceBetween, gap: 8.0, style: if is_sel { row_sel } else { row_st } }) { mut v =>
+                            v.on_click(.RunAction(it.default_action.clone()))
+                            v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                                v.rect("ind", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(18.0), style: if is_sel { bar_on } else { bar_off } })
+                                if sw_rgb is .Some(rgb) {
+                                    let sw_c = ui.Color.from_rgb(rgb, 1.0)
+                                    let sw_st = v.style(ui.Style { bg: .Some(sw_c), border: .Some(p.outer_rim), border_w: 1.0, radius: 3.0 })
+                                    v.rect("sw", ui.Box { w: ui.Sizing.fixed(14.0), h: ui.Sizing.fixed(14.0), style: sw_st })
+                                } else {
+                                    draw_bento_item_icon(mut v, s, it, p)
+                                }
+                                v.text("t", clip_text(it.title, 30u64), if is_sel { t_sel } else { t_st })
+                            }
+                            if !it.meta_right.is_empty() {
+                                v.text("m", clip_text(it.meta_right, 10u64), if is_sel { m_sel } else { m_st })
+                            }
+                        }
+                        ri += 1u64
+                    }
+                }
+            }
+        }
+
+        // 2. Bottom Pinned Strip (keyboard reachable via ↓ or Tab; ←/→ steps across pinned widgets; ↵ opens)
+        if !widgets.is_empty() {
+            draw_hline(mut v, "b_sep2", p.hairline)
+            v.row("b_widgets", ui.Box { w: .Fill, h: ui.Sizing.fixed(38.0), gap: 0.0 }) { mut v =>
+                let wi: u64 = 0u64
+                while wi < widgets.len() && wi < 5u64 {
+                    let wid = widgets[wi]
+                    let is_sel = s.bento_zone == 2u8 && s.bento_ix == wi
+                    if wi > 0u64 {
+                        v.rect("wv_$wi", ui.Box { w: ui.Sizing.fixed(1.0), h: .Fill, style: vline_st })
+                    }
+                    v.col_ix(wi, ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: if is_sel { chip_sel } else { chip_st } }) { mut v =>
+                        v.on_click(.RunAction(condenser.contract.Action {
+                            key_hint: "RET",
+                            label: "Open ${widget_chip_label(wid)}",
+                            kind: .AskAgent,
+                            target: "WIZARD:$wid",
+                            primary: true,
+                        }))
+                        v.row("wc", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+                            v.rect("wd", ui.Box { w: ui.Sizing.fixed(5.0), h: ui.Sizing.fixed(5.0), style: if is_sel { dot_sel } else { dot_st } })
+                            v.text("wl", widget_chip_label(wid), if is_sel { chip_lbl_sel } else { chip_lbl })
+                        }
+                        v.rect("wb", ui.Box { w: .Fill, h: ui.Sizing.fixed(2.0), style: if is_sel { bar_on } else { bar_off } })
+                    }
+                    wi += 1u64
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 1: Minimal Monolith (740×492, expands to 940×560 when Split Lens open!)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Declarative Multi-Column Visual GPU Grids (`:` Emoji 8-col & `;` GIF 4-col)
+// ---------------------------------------------------------------------------
+
+fn draw_grid_scrollbar(mut v: ui.View<Msg>, total_rows: u64, vis_rows: u64, scroll_row: u64, track_h: f32, p: condenser.theme.Palette) {
+    if total_rows <= vis_rows { return }
+    let thumb_h_raw = (vis_rows.to_f32() / total_rows.to_f32()) * track_h
+    let thumb_h = if thumb_h_raw < 32.0 { 32.0 } else { thumb_h_raw }
+    let max_s = (total_rows - vis_rows).to_f32()
+    let ratio = if max_s > 0.0 { scroll_row.to_f32() / max_s } else { 0.0 }
+    let clamped_r = if ratio > 1.0 { 1.0 } else if ratio < 0.0 { 0.0 } else { ratio }
+    let top_gap = clamped_r * (track_h - thumb_h)
+    let track_st = v.style(ui.Style { pad: ui.Insets { top: 12.0, right: 6.0, bottom: 12.0, left: 0.0 } })
+    let thumb_st = v.style(ui.Style { bg: .Some(p.outer_rim), radius: 2.0 })
+    let sp_st = v.style(ui.Style {})
+    v.col("gsbar", ui.Box { w: ui.Sizing.fixed(10.0), h: .Fill, style: track_st }) { mut v =>
+        if top_gap > 1.0 {
+            v.rect("sp", ui.Box { w: ui.Sizing.fixed(3.0), h: ui.Sizing.fixed(top_gap), style: sp_st })
+        }
+        v.rect("th", ui.Box { w: ui.Sizing.fixed(3.0), h: ui.Sizing.fixed(thumb_h), style: thumb_st })
+    }
+}
+
+fn draw_emoji_grid(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    items: [condenser.contract.Item],
+    vis: [u64],
+    sel: u64,
+    p: condenser.theme.Palette,
+) {
+    let cols = visual_grid_cols(s)
+    let total_rows = if vis.is_empty() { 0u64 } else { (vis.len() + cols - 1u64) / cols }
+    let max_sr = if total_rows > 5u64 { total_rows - 5u64 } else { 0u64 }
+    let start_row = if s.scroll_row <= max_sr { s.scroll_row } else { max_sr }
+    let start = start_row * cols
+    let grid_pad = v.style(ui.Style { pad: ui.Insets { top: 12.0, right: if total_rows > 5u64 { 6.0 } else { 16.0 }, bottom: 12.0, left: 16.0 } })
+    let cell_norm = v.style(ui.Style {
+        bg: .Some(p.recessed),
+        hover_bg: .Some(p.hover),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 10.0,
+        squircle: true,
+    })
+    let cell_sel = v.style(ui.Style {
+        bg: .Some(p.sel_fill),
+        hover_bg: .Some(p.hover),
+        border: .Some(p.primary),
+        border_w: 1.5,
+        radius: 10.0,
+        squircle: true,
+    })
+    let gen_txt = v.style(ui.Style { font: f_med(10.5), color: .Some(p.primary) })
+    let kao_txt = v.style(ui.Style { font: f_mono(11.0), color: .Some(p.ink) })
+    let img_st = v.style(ui.Style {})
+    let empty_st = v.style(ui.Style { font: f_reg(12.5), color: .Some(p.subtle) })
+
+    v.row("emoji_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy > 0.5 { ui.Reply.Send(.ScrollBy(1)) }
+                    else if dy < -0.5 { ui.Reply.Send(.ScrollBy(-1)) }
+                    else { ui.Reply.Take }
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+        v.col("emoji_grid", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: grid_pad }) { mut v =>
+            if vis.is_empty() {
+                v.row("eg_e", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("t", "No matching emojis", empty_st)
+                }
+            } else {
+                let r: u64 = 0u64
+                while r < 5u64 {
+                    let row_start = start + r * cols
+                    if row_start >= vis.len() { break }
+                    v.row_ix(r, ui.Box { w: .Fill, h: ui.Sizing.fixed(72.0), gap: 8.0 }) { mut v =>
+                        let c: u64 = 0u64
+                        while c < cols {
+                            let ix = row_start + c
+                            if ix < vis.len() && vis[ix] < items.len() {
+                                let it = items[vis[ix]]
+                                let is_sel = ix == sel
+                                let real_ic: ui.ImageId = if !it.icon_name.is_empty() {
+                                    s.icon_ids.get(it.icon_name) ?? ui.ImageId.none()
+                                } else {
+                                    ui.ImageId.none()
+                                }
+                                v.col_ix(c, ui.Box {
+                                    w: .Fill,
+                                    h: ui.Sizing.fixed(72.0),
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: if is_sel { cell_sel } else { cell_norm },
+                                }) { mut v =>
+                                    v.on_click(.ClickRow(ix, true))
+                                    if !real_ic.is_none() {
+                                        v.image_styled("em", ui.Size { w: 40.0, h: 40.0 }, real_ic, img_st)
+                                    } else if it.id.starts_with("genemoji:") {
+                                        v.text("gn", "+ Gen", gen_txt)
+                                    } else {
+                                        v.text("km", clip_text(it.title, 10u64), kao_txt)
+                                    }
+                                }
+                            } else {
+                                v.rect("sp_$c", ui.Box { w: .Fill, h: ui.Sizing.fixed(72.0) })
+                            }
+                            c += 1u64
+                        }
+                    }
+                    r += 1u64
+                }
+            }
+        }
+        draw_grid_scrollbar(mut v, total_rows, 5u64, start_row, 384.0, p)
+    }
+}
+
+fn draw_gif_grid(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    items: [condenser.contract.Item],
+    vis: [u64],
+    sel: u64,
+    p: condenser.theme.Palette,
+) {
+    let cols = visual_grid_cols(s)
+    let total_rows = if vis.is_empty() { 0u64 } else { (vis.len() + cols - 1u64) / cols }
+    let max_sr = if total_rows > 2u64 { total_rows - 2u64 } else { 0u64 }
+    let start_row = if s.scroll_row <= max_sr { s.scroll_row } else { max_sr }
+    let start = start_row * cols
+    let grid_pad = v.style(ui.Style { pad: ui.Insets { top: 12.0, right: if total_rows > 2u64 { 6.0 } else { 16.0 }, bottom: 12.0, left: 16.0 } })
+    let card_norm = v.style(ui.Style {
+        bg: .Some(p.recessed),
+        hover_bg: .Some(p.hover),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 10.0,
+        squircle: true,
+        clip_children: true,
+    })
+    let card_sel = v.style(ui.Style {
+        bg: .Some(p.sel_fill),
+        hover_bg: .Some(p.hover),
+        border: .Some(p.primary),
+        border_w: 2.0,
+        radius: 10.0,
+        squircle: true,
+        clip_children: true,
+    })
+    let img_st = v.style(ui.Style {})
+    let empty_st = v.style(ui.Style { font: f_reg(12.5), color: .Some(p.subtle) })
+
+    v.row("gif_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Wheel), |move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => {
+                    if dy > 0.5 { ui.Reply.Send(.ScrollBy(1)) }
+                    else if dy < -0.5 { ui.Reply.Send(.ScrollBy(-1)) }
+                    else { ui.Reply.Take }
+                }
+                _ => ui.Reply.Pass
+            }
+        })
+        v.col("gif_grid", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: grid_pad }) { mut v =>
+            if vis.is_empty() {
+                v.row("gg_e", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("t", if s.gif_loading { "Loading GIFs…" } else { "No GIFs found" }, empty_st)
+                }
+            } else {
+                let r: u64 = 0u64
+                while r < 2u64 {
+                    let row_start = start + r * cols
+                    if row_start >= vis.len() { break }
+                    v.row_ix(r, ui.Box { w: .Fill, h: ui.Sizing.fixed(184.0), gap: 10.0 }) { mut v =>
+                        let c: u64 = 0u64
+                        while c < cols {
+                            let ix = row_start + c
+                            if ix < vis.len() && vis[ix] < items.len() {
+                                let it = items[vis[ix]]
+                                let is_sel = ix == sel
+                                let tid: ui.ImageId = if !it.path.is_empty() {
+                                    s.gif_thumbs.get(it.path) ?? ui.ImageId.none()
+                                } else {
+                                    ui.ImageId.none()
+                                }
+                                v.row_ix(c, ui.Box {
+                                    w: .Fill,
+                                    h: ui.Sizing.fixed(184.0),
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: if is_sel { card_sel } else { card_norm },
+                                }) { mut v =>
+                                    v.on_click(.ClickRow(ix, true))
+                                    if !tid.is_none() {
+                                        v.image_styled("gim", ui.Size { w: 200.0, h: 178.0 }, tid, img_st)
+                                    } else {
+                                        v.text("gl", "GIF", empty_st)
+                                    }
+                                }
+                            } else {
+                                v.rect("gsp_$c", ui.Box { w: .Fill, h: ui.Sizing.fixed(184.0) })
+                            }
+                            c += 1u64
+                        }
+                    }
+                    r += 1u64
+                }
+            }
+        }
+        draw_grid_scrollbar(mut v, total_rows, 2u64, start_row, 378.0, p)
+    }
+}
+
+fn draw_minimal(s: AppState, vis: [u64], sel: u64, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    let top_st = v.style(ui.Style { pad: ui.Insets.xy(18.0, 0.0) })
+    let search_st = v.style(ui.Style {
+        bg: .Some(p.canvas),
+        border: .None,
+        font: f_reg(16.0),
+        color: .Some(if s.query.is_empty() { p.muted } else { p.ink }),
+        caret_ink: .Some(p.primary),
+        pad: ui.Insets.xy(4.0, 0.0),
+    })
+    let hint_txt = v.style(ui.Style { font: f_reg(12.0), color: .Some(p.subtle) })
+
+    let bar_only = command_bar_only(s)
+    let deck_pill = v.style(ui.Style {
+        hover_bg: .Some(p.hover),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 4.0),
+    })
+    let deck_lbl = v.style(ui.Style { font: f_med(11.0), color: .Some(p.subtle) })
+
+    v.row("top", ui.Box { w: .Fill, h: ui.Sizing.fixed(56.0), align: .Center, gap: 12.0, style: top_st }) { mut v =>
+        ic_condenser(mut v, "logo", p.subtle, p.primary)
+        v.field(
+            "query",
+            "Search, :emoji, ;gif, >cmd, /modes, ?ask…",
+            s.query,
+            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(34.0), style: search_st },
+            |move txt| { .QueryChanged(move txt) },
+        )
+        bind_field_keys(mut v, s)
+        if bar_only {
+            v.row("deck_hint", ui.Box { w: .Hug, align: .Center, gap: 5.0, style: deck_pill }) { mut v =>
+                v.on_click(.CycleHomeDeck(1))
+                v.text("dh_t", "Bento", deck_lbl)
+                keycap_text(mut v, "dh_k", "^→", p)
+            }
+        }
+    }
+    if bar_only { return }
+
+    draw_hline(mut v, "sep_top", p.hairline)
+    let in_bento = bento_is_active(s) && !vis.is_empty()
+    let in_emoji_grid = emoji_grid_is_active(s)
+    let in_gif_grid = gif_grid_is_active(s)
+    let cur_items = active_items(s)
+    if in_bento {
+        draw_bento_home(mut v, s, cur_items, vis, p)
+    } else if in_emoji_grid {
+        draw_emoji_grid(mut v, s, cur_items, vis, sel, p)
+    } else if in_gif_grid {
+        draw_gif_grid(mut v, s, cur_items, vis, sel, p)
+    } else {
+        draw_list_or_split_body(mut v, s, cur_items, vis, sel, true, p)
+    }
+
+    let has_calc = condenser.index.eval_math(s.query) is .Some(_)
+    let q_t = s.query.trim()
+    let sel_has_inspect = if in_bento || vis.is_empty() || has_calc || q_t.starts_with("?") || q_t.starts_with(">") || q_t.starts_with("@") || q_t.starts_with(";") || q_t.starts_with("/") {
+        false
+    } else if vis[sel] < cur_items.len() {
+        let cur_it = cur_items[vis[sel]]
+        if q_t.starts_with(":") { !cur_it.path.is_empty() } else { true }
+    } else {
+        false
+    }
+    let pri_lbl = if in_bento {
+        if bento_selected_action(s, vis) is .Some(ba) { ba.label.clone() } else { "Open" }
+    } else if q_t.starts_with("?") {
+        "Ask"
+    } else if has_calc {
+        "Copy"
+    } else if !vis.is_empty() && vis[sel] < cur_items.len() {
+        cur_items[vis[sel]].default_action.label.clone()
+    } else {
+        "Ask"
+    }
+    draw_footer(mut v, s, p, pri_lbl, vis.len(), sel_has_inspect, false)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 2: Inline Sortable Folder Browser (740×492 -> 940×560 with Split Lens!)
+// ---------------------------------------------------------------------------
+
+fn draw_folder_browse(s: AppState, vis: [u64], sel: u64, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    let top_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+    let back_st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0, pad: ui.Insets.all(4.0) })
+    let dir_pill = v.style(ui.Style {
+        bg: .Some(p.slot_bg),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 7.0,
+        squircle: true,
+        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let dir_txt = v.style(ui.Style { font: f_semi(12.0), color: .Some(p.primary) })
+    let filter_st = v.style(ui.Style {
+        bg: .Some(p.canvas),
+        border: .None,
+        font: f_reg(15.0),
+        color: .Some(if s.query.is_empty() { p.muted } else { p.ink }),
+        caret_ink: .Some(p.primary),
+        pad: ui.Insets.xy(4.0, 0.0),
+    })
+    let sort_pill = v.style(ui.Style {
+        bg: .Some(p.slot_bg),
+        hover_bg: .Some(p.hover),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let sort_txt = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.muted) })
+
+    v.row("top", ui.Box { w: .Fill, h: ui.Sizing.fixed(56.0), align: .Center, gap: 9.0, style: top_st }) { mut v =>
+        v.row("bk_b", ui.Box { w: .Hug, align: .Center, style: back_st }) { mut v =>
+            v.on_click(.BackToMinimal)
+            ic_back_chevron(mut v, "bk", p.muted)
+        }
+        v.row("dir_p", ui.Box { w: .Hug, align: .Center, style: dir_pill }) { mut v =>
+            v.text("dp", clip_text(short_folder_label(s.folder_path, s.home), 28u64), dir_txt)
+        }
+        v.field(
+            "query",
+            "Filter files in folder...",
+            s.query,
+            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: filter_st },
+            |move txt| { .QueryChanged(move txt) },
+        )
+        bind_field_keys(mut v, s)
+        v.row("sort_b", ui.Box { w: .Hug, align: .Center, gap: 5.0, style: sort_pill }) { mut v =>
+            v.on_click(.CycleFolderSort)
+            v.text("st", "Sort: ${sort_label(s.folder_sort)}", sort_txt)
+        }
+    }
+
+    draw_hline(mut v, "sep_top", p.hairline)
+    draw_list_or_split_body(mut v, s, s.folder_items.view_of(), vis, sel, false, p)
+
+    let pri_lbl = if !vis.is_empty() { s.folder_items[vis[sel]].default_action.label.clone() } else { "Open" }
+    draw_footer(mut v, s, p, pri_lbl, vis.len(), true, false)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 3: Inline Slots (740×468 — Labeled Frosted Pills + Provider-Matched Models)
+// ---------------------------------------------------------------------------
+
+fn draw_inline_slots(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    let top_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+    let mode_st = v.style(ui.Style { font: f_semi(15.0), color: .Some(p.primary) })
+    let prompt_st = v.style(ui.Style {
+        bg: .Some(p.canvas),
+        border: .None,
+        font: f_reg(14.5),
+        color: .Some(if s.query.is_empty() { p.muted } else { p.ink }),
+        caret_ink: .Some(p.primary),
+        pad: ui.Insets.xy(4.0, 0.0),
+    })
+    let list_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0), scroll_fade_top: 14u8 })
+    let sec_st = v.style(ui.Style {
+        font: f_med(10.5),
+        color: .Some(p.subtle),
+        pad: ui.Insets { top: 4.0, right: 10.0, bottom: 6.0, left: 14.0 },
+    })
+
+    let foc_ix = s.slot_bar.focused_slot ?? 0u64
+
+    v.row("top", ui.Box { w: .Fill, h: ui.Sizing.fixed(56.0), align: .Center, gap: 8.0, style: top_st }) { mut v =>
+        v.row("back_b", ui.Box { w: .Hug, align: .Center }) { mut v =>
+            v.on_click(.BackToMinimal)
+            ic_back_chevron(mut v, "bk", p.muted)
+        }
+        v.text("mtag", s.slot_bar.mode_tag, mode_st)
+
+        let si: u64 = 0u64
+        while si < s.slot_bar.slots.len() {
+            let sl = s.slot_bar.slots[si]
+            let is_foc = si == foc_ix
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if is_foc { p.primary_soft } else { p.slot_bg }),
+                hover_bg: .Some(p.hover),
+                border: .Some(if is_foc { p.primary } else { p.hairline }),
+                border_w: 1.0,
+                radius: 7.0,
+                squircle: true,
+                pad: ui.Insets.xy(8.0, 4.0),
+            })
+            let key_st = v.style(ui.Style { font: f_mono(9.5), color: .Some(p.subtle) })
+            let val_st = v.style(ui.Style {
+                font: if is_foc { f_semi(11.5) } else { f_med(11.5) },
+                color: .Some(if is_foc { p.primary } else { p.ink }),
+            })
+            v.row_ix(si, ui.Box { w: .Hug, align: .Center, gap: 4.0, style: pill_st }) { mut v =>
+                v.on_click(.FocusSlot(si))
+                v.text("k", "${sl.label}:", key_st)
+                v.text("v", clip_text(sl.value, 18u64), val_st)
+            }
+            si += 1u64
+        }
+
+        v.field(
+            "query",
+            "Prompt…",
+            s.query,
+            ui.FieldSpec { w: .Fill, h: ui.Sizing.fixed(32.0), style: prompt_st },
+            |move txt| { .QueryChanged(move txt) },
+        )
+        bind_field_keys(mut v, s)
+    }
+
+    draw_hline(mut v, "sep_top", p.hairline)
+
+    v.scroll("slot_choices", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: list_st }) { mut v =>
+        if foc_ix < s.slot_bar.slots.len() {
+            let cur_slot = s.slot_bar.slots[foc_ix]
+            v.text("sh", cur_slot.label, sec_st)
+            let ci: u64 = 0u64
+            while ci < cur_slot.choices.len() {
+                let ch = cur_slot.choices[ci]
+                let is_sel = ci == s.slot_choice_ix
+                let is_cur = ch == cur_slot.value
+                let row_st = v.style(ui.Style {
+                    bg: if is_sel { .Some(p.sel_fill) } else { .None },
+                    hover_bg: .Some(p.hover),
+                    radius: 8.0,
+                    squircle: true,
+                    pad: ui.Insets.xy(12.0, 0.0),
+                })
+                let lbl_st = v.style(ui.Style {
+                    font: if is_sel || is_cur { f_semi(13.0) } else { f_reg(13.0) },
+                    color: .Some(if is_cur { p.primary } else { p.ink }),
+                })
+                let tag_st = v.style(ui.Style { font: f_med(12.0), color: .Some(p.primary) })
+                v.row_ix(ci, ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(36.0),
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    style: row_st,
+                }) { mut v =>
+                    v.on_click(.PickSlotChoice(ci))
+                    v.text("c", ch, lbl_st)
+                    if is_cur { v.text("act", "✓", tag_st) }
+                }
+                ci += 1u64
+            }
+        }
+    }
+
+    draw_footer(mut v, s, p, "Launch ${s.slot_bar.mode_tag}", 0u64, false, true)
+}
+
+// ---------------------------------------------------------------------------
+// Mode 4: Agent Canvas (740×468 — Loose Borderless Generative Lines)
+// ---------------------------------------------------------------------------
+
+fn count_agent_controls(ops: [condenser.contract.GenOp]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if ops[i] is .Controls { items } { total += items.len() }
+        i += 1u64
+    }
+    total
+}
+
+fn find_agent_control(ops: [condenser.contract.GenOp], target_ix: u64) -> Option<condenser.contract.ControlItem> {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if ops[i] is .Controls { items } {
+            let j: u64 = 0u64
+            while j < items.len() {
+                if seen == target_ix { return .Some(items[j].clone()) }
+                seen += 1u64
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    let pill_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(16.0, 0.0) })
+    let active_c = if s.voice_state == 1u8 {
+        if s.voice_continuous { p.emerald } else { p.red }
+    } else {
+        p.primary
+    }
+    let dot_st = v.style(ui.Style {
+        bg: .Some(active_c),
+        corners: .Circle,
+    })
+    let lbl_st = v.style(ui.Style {
+        font: f_semi(12.0),
+        color: .Some(active_c),
+    })
+    let hint_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
+    let state_lbl = if s.voice_state == 1u8 {
+        if s.voice_continuous { "Live" } else { "Listening" }
+    } else {
+        "Transcribing…"
+    }
+
+    v.row("vpill", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0, style: pill_st }) { mut v =>
+        v.row("pl", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+            v.rect("pd", ui.Box { w: ui.Sizing.fixed(9.0), h: ui.Sizing.fixed(9.0), style: dot_st })
+            v.text("pt", state_lbl, lbl_st)
+        }
+        v.row("pwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            let n = if s.voice_bars.is_empty() { 28u64 } else { s.voice_bars.len() }
+            let bi: u64 = 0u64
+            while bi < n {
+                let lvl = if bi < s.voice_bars.len() { s.voice_bars[bi] } else { 10u64 }
+                let bh_raw = (lvl.to_f32() / 100.0) * 28.0
+                let bh = if bh_raw < 4.0 { 4.0 } else { bh_raw }
+                let bar_c = if s.voice_state == 2u8 {
+                    p.primary
+                } else if lvl >= 72u64 {
+                    active_c
+                } else if lvl >= 32u64 {
+                    p.primary
+                } else {
+                    p.muted
+                }
+                let bst = v.style(ui.Style { bg: .Some(bar_c), radius: 2.0 })
+                v.rect("pwb_$bi", ui.Box { w: ui.Sizing.fixed(5.0), h: ui.Sizing.fixed(bh), style: bst })
+                bi += 1u64
+            }
+        }
+        if s.voice_state == 1u8 {
+            v.text("ph", if s.voice_continuous { "Esc stop" } else { "↵ Finish" }, hint_st)
+        }
+    }
+}
+
+fn draw_voice_waveform_strip(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    if s.voice_state == 0u8 || s.layout == .VoicePill { return }
+    let strip_st = v.style(ui.Style {
+        bg: .Some(p.recessed),
+        pad: ui.Insets.xy(16.0, 9.0),
+    })
+    let rec_dot = v.style(ui.Style {
+        bg: .Some(if s.voice_state == 1u8 { p.red } else { p.primary }),
+        corners: .Circle,
+    })
+    let title_st = v.style(ui.Style {
+        font: f_semi(11.5),
+        color: .Some(if s.voice_state == 1u8 { p.red } else { p.primary }),
+    })
+    let hint_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
+
+    v.row("voice_strip", ui.Box { w: .Fill, h: ui.Sizing.fixed(40.0), align: .Center, justify: .SpaceBetween, gap: 14.0, style: strip_st }) { mut v =>
+        v.row("vl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("vd", ui.Box { w: ui.Sizing.fixed(8.0), h: ui.Sizing.fixed(8.0), style: rec_dot })
+            v.text("vt", if s.voice_state == 1u8 { "Listening" } else { "Transcribing…" }, title_st)
+        }
+        v.row("vwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            let n = if s.voice_bars.is_empty() { 28u64 } else { s.voice_bars.len() }
+            let bi: u64 = 0u64
+            while bi < n {
+                let lvl = if bi < s.voice_bars.len() { s.voice_bars[bi] } else { 10u64 }
+                let bh_raw = (lvl.to_f32() / 100.0) * 22.0
+                let bh = if bh_raw < 3.0 { 3.0 } else { bh_raw }
+                let bar_c = if s.voice_state == 2u8 {
+                    p.primary
+                } else if lvl >= 72u64 {
+                    p.red
+                } else if lvl >= 32u64 {
+                    p.primary
+                } else {
+                    p.muted
+                }
+                let bst = v.style(ui.Style { bg: .Some(bar_c), radius: 2.0 })
+                v.rect("wb_$bi", ui.Box { w: ui.Sizing.fixed(5.0), h: ui.Sizing.fixed(bh), style: bst })
+                bi += 1u64
+            }
+        }
+        if s.voice_state == 1u8 {
+            v.text("vh", "Ctrl+M Finish", hint_st)
+        }
+    }
+    draw_hline(mut v, "sep_voice", p.hairline)
+}
+
+fn tone_color(t: condenser.contract.Tone, p: condenser.theme.Palette) -> ui.Color {
+    match t {
+        .Ok => p.emerald
+        .Warn => p.amber
+        .Danger => p.red
+        .Neutral => p.subtle
+        .Accent => p.primary
+    }
+}
+
+fn draw_agent_canvas(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
+    let top_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+    let back_st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 6.0, pad: ui.Insets.all(4.0) })
+    let top_title = v.style(ui.Style { font: f_med(13.0), color: .Some(p.muted) })
+    let work_lbl = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.subtle) })
+    let dot_st = v.style(ui.Style { bg: .Some(p.primary), corners: .Circle })
+
+    // Never duplicate the prompt across top bar and body!
+    // When body has its own distinct Header title (e.g. "Your top 10 cuss words"), show a quiet
+    // single-line breadcrumb of the prompt in the top bar; otherwise just show "Condenser".
+    let body_has_distinct_hdr = false
+    let hi_chk: u64 = 0u64
+    while hi_chk < s.agent_ops.len() {
+        if s.agent_ops[hi_chk] is .Header { title, .. } {
+            if !title.is_empty() && title != s.agent_prompt {
+                body_has_distinct_hdr = true
+            }
+            break
+        }
+        hi_chk += 1u64
+    }
+    let bar_label = if body_has_distinct_hdr && !s.agent_prompt.is_empty() {
+        clip_text(s.agent_prompt, 58u64)
+    } else {
+        "Condenser"
+    }
+
+    v.row("h_top", ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), align: .Center, justify: .SpaceBetween, style: top_st }) { mut v =>
+        v.row("hl", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("bk_btn", ui.Box { w: .Hug, align: .Center, style: back_st }) { mut v =>
+                v.on_click(.BackToMinimal)
+                ic_back_chevron(mut v, "bk", p.muted)
+            }
+            v.text("ht", bar_label, top_title)
+        }
+        if s.agent_streaming || s.cmd_async_running {
+            v.row("hr_work", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("wl", "Working", work_lbl)
+                v.rect("dot", ui.Box { w: ui.Sizing.fixed(7.0), h: ui.Sizing.fixed(7.0), style: dot_st })
+            }
+        }
+    }
+
+    draw_hline(mut v, "sep_top", p.hairline)
+
+    let body_st = v.style(ui.Style { pad: ui.Insets.xy(22.0, 16.0), scroll_fade_top: 14u8 })
+    let h_title = v.style(ui.Style { font: f_semi(15.0), color: .Some(p.ink) })
+    let h_sub = v.style(ui.Style { font: f_reg(11.5), color: .Some(p.muted) })
+    let prose_st = v.style(ui.Style {
+        font: ui.Font { size_pt: 13.0, face: FACE_SANS_REG, explicit_face: true, line_height: 20.0 },
+        color: .Some(p.ink),
+    })
+    let kv_k = v.style(ui.Style { font: f_reg(12.0), color: .Some(p.muted) })
+    let kv_v = v.style(ui.Style { font: f_mono(11.5), color: .Some(p.ink) })
+    let code_box = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        border: .Some(p.hairline),
+        border_w: 1.0,
+        radius: 9.0,
+        squircle: true,
+        pad: ui.Insets.xy(14.0, 11.0),
+    })
+    let code_lang = v.style(ui.Style { font: f_mono(9.5), color: .Some(p.subtle) })
+    let code_txt = v.style(ui.Style { font: f_mono(11.5), color: .Some(p.code_ink) })
+
+    v.scroll("h_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: body_st }) { mut v =>
+        let i: u64 = 0u64
+        while i < s.agent_ops.len() {
+            match s.agent_ops[i] {
+                .Header { title, subtitle, badge, tone } => {
+                    let show_badge = !badge.is_empty() && (tone == .Warn || tone == .Danger)
+                    let b_col = tone_color(tone, p)
+                    let b_bg = if tone == .Danger { p.red_soft } else { p.amber_soft }
+                    let badge_st = v.style(ui.Style {
+                        bg: .Some(b_bg),
+                        border: .Some(b_col),
+                        border_w: 1.0,
+                        radius: 6.0,
+                        pad: ui.Insets.xy(8.0, 2.0),
+                    })
+                    let badge_t = v.style(ui.Style { font: f_mono(9.5), color: .Some(b_col) })
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("ht_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                            v.text("t", title, h_title)
+                            if show_badge {
+                                v.row("bg", ui.Box { w: .Hug, align: .Center, style: badge_st }) { mut v =>
+                                    v.text("bt", badge, badge_t)
+                                }
+                            }
+                        }
+                        if !subtitle.is_empty() { v.text("s", subtitle, h_sub) }
+                    }
+                }
+                .Text { body } => { v.text("txt_$i", body, prose_st) }
+                .Controls { items } => {
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(p.recessed),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        pad: ui.Insets.xy(10.0, 8.0),
+                    })
+                    let track_st = v.style(ui.Style { bg: .Some(p.slot_bg), radius: 6.0 })
+                    let mv_st = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.muted) })
+                    let mv_sel = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.ink) })
+                    let ctrl_base: u64 = 0u64
+                    let pi: u64 = 0u64
+                    while pi < i {
+                        if s.agent_ops[pi] is .Controls { items: prev_items } { ctrl_base += prev_items.len() }
+                        pi += 1u64
+                    }
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 4.0, style: well_st }) { mut v =>
+                        let ci: u64 = 0u64
+                        while ci < items.len() {
+                            let ctl = items[ci]
+                            let g_ix = ctrl_base + ci
+                            let is_sel = g_ix == s.widget_sel_ix
+                            let row_st = v.style(ui.Style {
+                                bg: if is_sel { .Some(p.sel_fill) } else { .None },
+                                hover_bg: .Some(p.hover),
+                                radius: 7.0,
+                                squircle: true,
+                                pad: ui.Insets.xy(10.0, 7.0),
+                            })
+                            let ret_st = v.style(ui.Style { bg: if is_sel { .Some(p.primary) } else { .None }, radius: 2.0 })
+                            let lbl_st = v.style(ui.Style {
+                                font: if is_sel || ctl.active { f_semi(11.5) } else { f_reg(11.5) },
+                                color: .Some(if ctl.active { p.primary } else { p.ink }),
+                            })
+                            let has_slider = !ctl.cmd_dec.is_empty() || !ctl.cmd_inc.is_empty() || ctl.pct > 0u64
+                            let pct_f = if ctl.pct > 100u64 { 100.0 } else { ctl.pct.to_f32() }
+                            let bar_w = (pct_f / 100.0) * 630.0
+                            let fill_w = if bar_w < 8.0 && ctl.pct > 0u64 { 8.0 } else { bar_w }
+                            let fill_st = v.style(ui.Style { bg: .Some(tone_color(ctl.tone, p)), radius: 6.0 })
+                            let star = if has_slider {
+                                if ctl.active { "★ " } else { "  " }
+                            } else {
+                                if is_sel { "▶ " } else { "• " }
+                            }
+                            let ret_h: f32 = if has_slider { 32.0 } else { 18.0 }
+                            v.row_ix(ci, ui.Box { w: .Fill, align: .Center, gap: 9.0, style: row_st }) { mut v =>
+                                v.on_click(.SelectWidgetControl(g_ix))
+                                v.rect("ret", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(ret_h), style: ret_st })
+                                v.col("ct", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                    v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("l", "${star}${clip_text(ctl.label, 46u64)}", lbl_st)
+                                        v.text("v", clip_text(ctl.value, 32u64), if is_sel { mv_sel } else { mv_st })
+                                    }
+                                    if has_slider {
+                                        v.row("trk", ui.Box { w: .Fill, h: ui.Sizing.fixed(12.0), style: track_st }) { mut v =>
+                                            if fill_w > 0.5 {
+                                                v.rect("fl", ui.Box { w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(12.0), style: fill_st })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ci += 1u64
+                        }
+                    }
+                }
+                .Stats { items } => {
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(p.recessed),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        clip_children: true,
+                    })
+                    let inner_st = v.style(ui.Style { pad: ui.Insets.xy(13.0, 10.0) })
+                    let sl_st = v.style(ui.Style { font: f_mono(9.5), color: .Some(p.subtle) })
+                    let sv_st = v.style(ui.Style { font: f_semi(18.5), color: .Some(p.ink) })
+                    let ss_st = v.style(ui.Style { font: f_reg(10.5), color: .Some(p.muted) })
+                    v.row_ix(i, ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        let si: u64 = 0u64
+                        while si < items.len() && si < 4u64 {
+                            let st_card = items[si]
+                            let tc = tone_color(st_card.tone, p)
+                            let top_bar = v.style(ui.Style { bg: .Some(tc) })
+                            let dot_c = v.style(ui.Style { bg: .Some(tc), corners: .Circle })
+                            v.col_ix(si, ui.Box { w: .Fill, gap: 0.0, style: card_st }) { mut v =>
+                                v.rect("bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(2.0), style: top_bar })
+                                v.col("in", ui.Box { w: .Fill, gap: 4.0, style: inner_st }) { mut v =>
+                                    v.row("hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                        v.text("lb", clip_text(st_card.label, 18u64), sl_st)
+                                        v.rect("dt", ui.Box { w: ui.Sizing.fixed(6.0), h: ui.Sizing.fixed(6.0), style: dot_c })
+                                    }
+                                    v.text("vl", clip_text(st_card.value, 18u64), sv_st)
+                                    if !st_card.sub.is_empty() {
+                                        v.text("sb", clip_text(st_card.sub, 24u64), ss_st)
+                                    }
+                                }
+                            }
+                            si += 1u64
+                        }
+                    }
+                }
+                .Meters { items } => {
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(p.recessed),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        pad: ui.Insets.xy(15.0, 12.0),
+                    })
+                    let track_st = v.style(ui.Style { bg: .Some(p.slot_bg), radius: 4.0 })
+                    let ml_st = v.style(ui.Style { font: f_med(12.0), color: .Some(p.ink) })
+                    let mv_st = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.muted) })
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 11.0, style: well_st }) { mut v =>
+                        let mi: u64 = 0u64
+                        while mi < items.len() {
+                            let mr = items[mi]
+                            let tc = tone_color(mr.tone, p)
+                            let pct_f = if mr.pct > 100u64 { 100.0 } else { mr.pct.to_f32() }
+                            let bar_w = (pct_f / 100.0) * 650.0
+                            let fill_w = if bar_w < 5.0 && mr.pct > 0u64 { 5.0 } else { bar_w }
+                            let fill_st = v.style(ui.Style { bg: .Some(tc), radius: 4.0 })
+                            let pct_st = v.style(ui.Style { font: f_mono(10.5), color: .Some(tc) })
+                            v.col_ix(mi, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                v.row("top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("l", clip_text(mr.label, 38u64), ml_st)
+                                    v.row("rv", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                        v.text("v", clip_text(mr.value, 30u64), mv_st)
+                                        v.text("p", "${mr.pct}%", pct_st)
+                                    }
+                                }
+                                v.row("trk", ui.Box { w: .Fill, h: ui.Sizing.fixed(7.0), style: track_st }) { mut v =>
+                                    if fill_w > 0.5 {
+                                        v.rect("fl", ui.Box { w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(7.0), style: fill_st })
+                                    }
+                                }
+                            }
+                            mi += 1u64
+                        }
+                    }
+                }
+                .Sparkline { title, right_label, bars } => {
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(p.recessed),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        pad: ui.Insets.xy(14.0, 11.0),
+                    })
+                    let st_t = v.style(ui.Style { font: f_med(11.5), color: .Some(p.ink) })
+                    let st_r = v.style(ui.Style { font: f_mono(10.5), color: .Some(p.subtle) })
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 8.0, style: well_st }) { mut v =>
+                        v.row("sh", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("t", clip_text(title, 40u64), st_t)
+                            if !right_label.is_empty() {
+                                v.text("r", clip_text(right_label, 30u64), st_r)
+                            }
+                        }
+                        v.row("bars", ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), align: .End, gap: 4.0 }) { mut v =>
+                            let bi: u64 = 0u64
+                            while bi < bars.len() {
+                                let b = bars[bi]
+                                let bh_raw = (b.pct.to_f32() / 100.0) * 42.0
+                                let bh = if bh_raw < 3.0 { 3.0 } else { bh_raw }
+                                let b_st = v.style(ui.Style { bg: .Some(tone_color(b.tone, p)), radius: 2.0 })
+                                v.rect("sb_$bi", ui.Box { w: .Fill, h: ui.Sizing.fixed(bh), style: b_st })
+                                bi += 1u64
+                            }
+                        }
+                    }
+                }
+                .Table { headers, rows } => {
+                    let well_st = v.style(ui.Style {
+                        bg: .Some(p.recessed),
+                        border: .Some(p.hairline),
+                        border_w: 1.0,
+                        radius: 10.0,
+                        squircle: true,
+                        pad: ui.Insets.xy(14.0, 9.0),
+                    })
+                    let th_st = v.style(ui.Style { font: f_mono(9.5), color: .Some(p.subtle) })
+                    let td_first = v.style(ui.Style { font: f_med(11.5), color: .Some(p.ink) })
+                    let td_val = v.style(ui.Style { font: f_mono(11.0), color: .Some(p.muted) })
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 0.0, style: well_st }) { mut v =>
+                        let n_cols = if !headers.is_empty() { headers.len() } else if !rows.is_empty() { rows[0u64].cells.len() } else { 1u64 }
+                        if !headers.is_empty() {
+                            let hr_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) })
+                            v.row("thead", ui.Box { w: .Fill, align: .Center, gap: 12.0, style: hr_st }) { mut v =>
+                                let hi: u64 = 0u64
+                                while hi < headers.len() {
+                                    let cw: ui.Sizing = if hi == 0u64 && n_cols >= 3u64 {
+                                        ui.Sizing.fixed(110.0)
+                                    } else if hi + 1u64 == n_cols && n_cols >= 3u64 {
+                                        ui.Sizing.fixed(160.0)
+                                    } else {
+                                        .Fill
+                                    }
+                                    let align_j = if hi + 1u64 == n_cols && n_cols >= 2u64 { ui.Justify.End } else { ui.Justify.Start }
+                                    v.row_ix(hi, ui.Box { w: cw, align: .Center, justify: align_j }) { mut v =>
+                                        v.text("h", clip_text(headers[hi], 24u64), th_st)
+                                    }
+                                    hi += 1u64
+                                }
+                            }
+                        }
+                        let ri: u64 = 0u64
+                        while ri < rows.len() && ri < 32u64 {
+                            draw_hline(mut v, "trh_$ri", p.hairline)
+                            let tr_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 5.0) })
+                            v.row_ix(ri, ui.Box { w: .Fill, align: .Center, gap: 12.0, style: tr_st }) { mut v =>
+                                let ci: u64 = 0u64
+                                while ci < rows[ri].cells.len() {
+                                    let cw: ui.Sizing = if ci == 0u64 && n_cols >= 3u64 {
+                                        ui.Sizing.fixed(110.0)
+                                    } else if ci + 1u64 == n_cols && n_cols >= 3u64 {
+                                        ui.Sizing.fixed(160.0)
+                                    } else {
+                                        .Fill
+                                    }
+                                    let align_j = if ci + 1u64 == n_cols && n_cols >= 2u64 { ui.Justify.End } else { ui.Justify.Start }
+                                    v.row_ix(ci, ui.Box { w: cw, align: .Center, justify: align_j }) { mut v =>
+                                        v.text("c", clip_text(rows[ri].cells[ci], 30u64), if ci == 0u64 { td_first } else { td_val })
+                                    }
+                                    ci += 1u64
+                                }
+                            }
+                            ri += 1u64
+                        }
+                    }
+                }
+                .Kv { rows } => {
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                        let ri: u64 = 0u64
+                        while ri < rows.len() {
+                            draw_hline(mut v, "hl_$ri", p.hairline)
+                            let r_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 7.0) })
+                            v.row_ix(ri, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, style: r_st }) { mut v =>
+                                v.text("k", rows[ri].key, kv_k)
+                                v.text("v", rows[ri].val, kv_v)
+                            }
+                            ri += 1u64
+                        }
+                    }
+                }
+                .Code { lang, text } => {
+                    v.col_ix(i, ui.Box { w: .Fill, gap: 5.0, style: code_box }) { mut v =>
+                        if !lang.is_empty() { v.text("lg", lang, code_lang) }
+                        v.text("cd", text, code_txt)
+                    }
+                }
+                .Actions { items } => {
+                    let has_controls = count_agent_controls(s.agent_ops.view_of()) > 0u64
+                    let has_confirm = !items.is_empty() && items[0u64].needs_confirm
+                    if has_confirm {
+                        let warn_banner = v.style(ui.Style {
+                            bg: .Some(p.amber_soft),
+                            border: .Some(p.amber),
+                            border_w: 1.0,
+                            radius: 8.0,
+                            squircle: true,
+                            pad: ui.Insets.xy(12.0, 7.0),
+                        })
+                        let wb_t = v.style(ui.Style { font: f_med(11.5), color: .Some(p.amber) })
+                        v.row("conf_warn_$i", ui.Box { w: .Fill, align: .Center, style: warn_banner }) { mut v =>
+                            v.text("wt", "⚠ Permission required — review command above, then press Enter to run or Esc to cancel.", wb_t)
+                        }
+                    }
+                    // Single action authority: when footer already owns primary (ai==0 & !has_controls & !has_confirm),
+                    // skip duplicating the primary button as a giant blue pill — show secondary pills cleanly!
+                    let start_ai: u64 = if !has_controls && !has_confirm && items.len() >= 1u64 { 1u64 } else { 0u64 }
+                    if start_ai < items.len() {
+                        v.row_ix(i, ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                            let ai = start_ai
+                            while ai < items.len() {
+                                let act = items[ai]
+                                let is_prominent = act.primary && act.needs_confirm
+                                let b_st = if is_prominent {
+                                    v.style(ui.Style { bg: .Some(p.amber), radius: 8.0, squircle: true, pad: ui.Insets.xy(13.0, 7.0) })
+                                } else {
+                                    v.style(ui.Style { bg: .Some(p.slot_bg), hover_bg: .Some(p.hover), border: .Some(p.hairline), border_w: 1.0, radius: 8.0, squircle: true, pad: ui.Insets.xy(11.0, 6.0) })
+                                }
+                                let bl = v.style(ui.Style { font: f_med(11.5), color: .Some(if is_prominent { p.primary_ink } else { p.ink }) })
+                                let bk = v.style(ui.Style { font: f_mono(10.0), color: .Some(if is_prominent { p.primary_ink } else { p.subtle }) })
+                                let hk = if is_prominent {
+                                    "↵"
+                                } else if has_controls && ai == 0u64 {
+                                    "1"
+                                } else if act.kind == .CopyText {
+                                    "C"
+                                } else if act.kind == .RunHarness {
+                                    "T"
+                                } else {
+                                    "${ai + 1u64}"
+                                }
+                                v.row_ix(ai, ui.Box { w: .Hug, align: .Center, gap: 7.0, style: b_st }) { mut v =>
+                                    v.on_click(.RunAction(act.clone()))
+                                    v.text("l", act.label, bl)
+                                    v.text("k", hk, bk)
+                                }
+                                ai += 1u64
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1u64
+        }
+    }
+
+    let h_pri_lbl = if find_agent_control(s.agent_ops.view_of(), s.widget_sel_ix) is .Some(ctl) {
+        if ctl.cmd_select.contains(" play ") {
+            "Play"
+        } else if ctl.cmd_select.contains(" open ") {
+            "Open"
+        } else if ctl.cmd_select.contains("wpctl set-default") {
+            "Set default"
+        } else if ctl.cmd_select.contains("--grant") {
+            clip_text(ctl.label, 22u64)
+        } else {
+            "Select"
+        }
+    } else {
+        let found_lbl = ""
+        let fi: u64 = 0u64
+        while fi < s.agent_ops.len() {
+            if s.agent_ops[fi] is .Actions { items } {
+                if !items.is_empty() && !items[0u64].label.is_empty() {
+                    found_lbl = items[0u64].label.clone()
+                }
+                break
+            }
+            fi += 1u64
+        }
+        move found_lbl
+    }
+    draw_footer(mut v, s, p, h_pri_lbl, 0u64, false, false)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Adaptive Draw Dispatch
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let p = pal(s)
+    let vis = visible_indices(s)
+    let sel = if vis.is_empty() { 0u64 } else if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if (s.layout == .Minimal && s.split_tab == 0u8) || s.layout == .VoicePill { .CloseApp } else { .BackToMinimal })
+    let in_vgrid_top = !s.action_sheet_open && (emoji_grid_is_active(s) || gif_grid_is_active(s))
+    if in_vgrid_top {
+        let cols = visual_grid_cols(s).to_i64()
+        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(cols))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(0 - cols))
+        v.key(ui.KeyIn.Left, ui.Mods {}, .MoveSelection(-1))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .MoveSelection(1))
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .MoveSelection(cols * 3))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .MoveSelection(0 - (cols * 3)))
+    } else {
+        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(1))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(-1))
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .MoveSelection(6))
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .MoveSelection(-6))
+        if s.query.is_empty() && bento_is_active(s) {
+            v.key(ui.KeyIn.Left, ui.Mods {}, .MoveHorizontal(-1))
+            v.key(ui.KeyIn.Right, ui.Mods {}, .MoveHorizontal(1))
+        } else if s.query.is_empty() && !command_bar_only(s) && (s.layout == .Minimal || s.layout == .FolderBrowse) {
+            v.key(ui.KeyIn.Right, ui.Mods {}, .CycleSplitTab)
+        }
+    }
+    if can_cycle_home_deck(s) {
+        v.key(ui.KeyIn.Right, ui.Mods { ctrl: true }, .CycleHomeDeck(1))
+        v.key(ui.KeyIn.Right, ui.Mods { cmd: true }, .CycleHomeDeck(1))
+        v.key(ui.KeyIn.Left, ui.Mods { ctrl: true }, .CycleHomeDeck(-1))
+        v.key(ui.KeyIn.Left, ui.Mods { cmd: true }, .CycleHomeDeck(-1))
+    }
+    // CRITICAL FIX: on AgentCanvas, Enter ALWAYS activates Agent's primary button (never re-submits `?`!)
+    let enter_msg = if s.layout == .VoicePill {
+        Msg.ToggleVoice
+    } else if s.layout == .AgentCanvas {
+        Msg.ActivateSelected
+    } else if s.query.trim().starts_with("?") {
+        Msg.SubmitAgent
+    } else {
+        Msg.ActivateSelected
+    }
+    v.key(ui.KeyIn.Enter, ui.Mods {}, enter_msg)
+    if s.layout == .AgentCanvas {
+        // 100% keyboard-first Agent shell runner & interactive widgets:
+        // ↑/↓ pick control, ←/→ adjust slider, Space/Enter select default, M mute, R refresh, Y/1-3 buttons, T terminal, C copy, N back!
+        v.key(ui.KeyIn.Left, ui.Mods {}, .WidgetControlStep(-1))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .WidgetControlStep(1))
+        v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods {}, .WidgetControlStep(-1)) // -
+        v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods {}, .WidgetControlStep(1))  // =
+        v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods {}, .WidgetControlStep(1))  // +
+        v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods {}, .WidgetControlToggle)  // m (mute/toggle)
+        v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods {}, .WidgetControlSelect)   // Space
+        v.key(ui.KeyIn.Char { ch: 121u32 }, ui.Mods {}, .ActivateSelected)     // y
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods {}, .AgentRefresh)        // r
+        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods {}, .AgentRunTerminal)    // t
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, .AgentCopy)            // c
+        v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods {}, .BackToMinimal)        // n
+        v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods {}, .RunAgentAction(0u64)) // 1
+        v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods {}, .RunAgentAction(1u64)) // 2
+        v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods {}, .RunAgentAction(2u64)) // 3
+        v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, .PromoteToBb) // Ctrl+B promote handoff to configured external thread runner
+        v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, .PromoteToBb)
+    }
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+    v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .CycleTheme)
+    v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .CycleTheme)
+    v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .CycleSplitTab)
+    v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .CycleSplitTab)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true }, .CycleFolderSort)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true }, .CycleFolderSort)
+    v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(0u64))
+    v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(1u64))
+    v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, .RunSecondaryAction(2u64))
+    v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { cmd: true }, .ToggleVoice)
+    v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { ctrl: true }, .ToggleVoice)
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .ToggleActionSheet)
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .ToggleActionSheet)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.canvas),
+        border: .Some(p.outer_rim),
+        border_w: 1.0,
+        radius: p.radius,
+        squircle: true,
+        clip_children: true,
+    })
+    let top_glint_st = v.style(ui.Style { bg: .Some(p.top_rim) })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.col("main_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.rect("top_glint", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0), style: top_glint_st })
+            draw_voice_waveform_strip(s, p, mut v)
+            match s.layout {
+                .Minimal => draw_minimal(s, vis.view_of(), sel, p, mut v)
+                .FolderBrowse => draw_folder_browse(s, vis.view_of(), sel, p, mut v)
+                .InlineSlots => draw_inline_slots(s, p, mut v)
+                .AgentCanvas => draw_agent_canvas(s, p, mut v)
+                .VoicePill => draw_voice_pill(s, p, mut v)
+            }
+        }
+        if s.action_sheet_open {
+            draw_action_sheet_overlay(mut v, s, p)
+        }
+    }
+}
+
+/// Single-source-of-truth action list for the currently highlighted item (used by Footer, Enter, and Ctrl+K Action Sheet).
+pub fn actions_for_selected(s: AppState) -> Vec<condenser.contract.Action> {
+    let out: Vec<condenser.contract.Action> = []
+    if s.layout != .Minimal && s.layout != .FolderBrowse { return move out }
+    let vis = visible_indices(s)
+    if vis.is_empty() { return move out }
+    let ix = if bento_is_active(s) {
+        if bento_selected_vis_ix(s, vis.view_of()) is .Some(vix) { vix } else { return move out }
+    } else if s.selected_ix < vis.len() {
+        s.selected_ix
+    } else {
+        0u64
+    }
+    let items = active_items(s)
+    if vis[ix] >= items.len() { return move out }
+    let cur = items[vis[ix]]
+    let found_lens = false
+    let li: u64 = 0u64
+    while li < cur.lens.len() {
+        if cur.lens[li] is .Actions { items: acts } {
+            let ai: u64 = 0u64
+            while ai < acts.len() {
+                out.push(acts[ai].clone())
+                ai += 1u64
+            }
+            found_lens = true
+        }
+        li += 1u64
+    }
+    if !found_lens && !cur.default_action.label.is_empty() {
+        out.push(cur.default_action.clone())
+    }
+    if !cur.path.is_empty() {
+        let has_copy = false
+        let ci: u64 = 0u64
+        while ci < out.len() {
+            if out[ci].kind == .CopyText { has_copy = true }
+            ci += 1u64
+        }
+        if !has_copy {
+            out.push(condenser.contract.Action {
+                key_hint: "C",
+                label: "Copy Path",
+                kind: .CopyText,
+                target: cur.path.clone(),
+                primary: false,
+            })
+        }
+    }
+    move out
+}
+
+fn draw_action_sheet_overlay(mut v: ui.View<Msg>, s: AppState, p: condenser.theme.Palette) {
+    let acts = actions_for_selected(s)
+    if acts.is_empty() { return }
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000u32, if p.is_light { 0.14 } else { 0.34 })),
+        pad: ui.Insets { top: 12.0, right: 14.0, bottom: 44.0, left: 14.0 },
+    })
+    let sheet_st = v.style(ui.Style {
+        bg: .Some(p.raised),
+        border: .Some(p.outer_rim),
+        border_w: 1.0,
+        radius: 11.0,
+        squircle: true,
+        pad: ui.Insets.xy(6.0, 6.0),
+    })
+    let hdr_st = v.style(ui.Style {
+        font: f_mono(10.0),
+        color: .Some(p.subtle),
+        pad: ui.Insets { top: 4.0, right: 8.0, bottom: 6.0, left: 8.0 },
+    })
+    let r_norm = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 7.0, squircle: true, pad: ui.Insets.xy(9.0, 7.0) })
+    let r_sel = v.style(ui.Style { bg: .Some(p.sel_fill), hover_bg: .Some(p.hover), radius: 7.0, squircle: true, pad: ui.Insets.xy(9.0, 7.0) })
+    let l_norm = v.style(ui.Style { font: f_reg(12.5), color: .Some(p.ink) })
+    let l_sel = v.style(ui.Style { font: f_semi(12.5), color: .Some(p.ink) })
+
+    v.col("act_scrim", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: scrim_st }) { mut v =>
+        v.on_click(.CloseActionSheet)
+        v.col("act_sheet", ui.Box { w: ui.Sizing.fixed(286.0), gap: 2.0, style: sheet_st }) { mut v =>
+            v.text("as_h", "ACTIONS", hdr_st)
+            draw_hline(mut v, "as_sep", p.hairline)
+            let ai: u64 = 0u64
+            while ai < acts.len() {
+                let act = acts[ai]
+                let is_sel = ai == s.action_sheet_ix
+                v.row_ix(ai, ui.Box {
+                    w: .Fill,
+                    align: .Center,
+                    justify: .SpaceBetween,
+                    gap: 8.0,
+                    style: if is_sel { r_sel } else { r_norm },
+                }) { mut v =>
+                    v.on_click(.ActionSheetPick(ai))
+                    v.text("l", act.label, if is_sel { l_sel } else { l_norm })
+                    if ai == 0u64 {
+                        keycap_return(mut v, "kr", p)
+                    } else if !act.key_hint.is_empty() {
+                        keycap_text(mut v, "kh", "^${act.key_hint}", p)
+                    }
+                }
+                ai += 1u64
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State Reducer
+// ---------------------------------------------------------------------------
+
+fn agent_primary_code_or_text(ops: [condenser.contract.GenOp]) -> str {
+    let i: u64 = 0u64
+    while i < ops.len() {
+        if ops[i] is .Code { lang: _, text } {
+            if !text.trim().is_empty() { return text.trim().clone() }
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < ops.len() {
+        if ops[j] is .Text { body } {
+            if !body.trim().is_empty() { return body.trim().clone() }
+        }
+        j += 1u64
+    }
+    ""
+}
+
+fn activate_current(mut s: AppState) -> Option<condenser.contract.Action> {
+    if command_bar_only(s) {
+        s.home_expanded = true
+        s.bento_zone = 0u8
+        s.bento_ix = 0u64
+        refresh_visible(mut s)
+        return .None
+    }
+    if s.action_sheet_open {
+        let acts = actions_for_selected(s)
+        let idx = s.action_sheet_ix
+        s.action_sheet_open = false
+        s.action_sheet_ix = 0u64
+        if idx < acts.len() {
+            return .Some(acts[idx].clone())
+        }
+        return .None
+    }
+    if s.layout == .AgentCanvas {
+        // If this mini-widget has interactive Controls (e.g. PipeWire Audio Panel), Enter activates the selected control!
+        if find_agent_control(s.agent_ops.view_of(), s.widget_sel_ix) is .Some(ctl) {
+            if !ctl.cmd_select.is_empty() {
+                return .Some(condenser.contract.Action {
+                    key_hint: "CTL", label: ctl.label.clone(), kind: .RunCmd, target: ctl.cmd_select.clone(), primary: true,
+                })
+            }
+        }
+        let i: u64 = 0u64
+        while i < s.agent_ops.len() {
+            if s.agent_ops[i] is .Actions { items } {
+                if !items.is_empty() { return .Some(items[0u64].clone()) }
+            }
+            i += 1u64
+        }
+        // Fallback: if Agent emitted a Code block with no explicit Actions op, run it!
+        let cmd = agent_primary_code_or_text(s.agent_ops.view_of())
+        if !cmd.is_empty() {
+            return .Some(condenser.contract.Action {
+                key_hint: "RET", label: "Run command", kind: .RunCmd, target: move cmd, primary: true,
+            })
+        }
+        return .None
+    }
+    if s.layout != .FolderBrowse && s.layout != .InlineSlots {
+        if condenser.index.eval_math(s.query) is .Some(ans) {
+            return .Some(condenser.contract.Action {
+                key_hint: "RET", label: "Copy Result", kind: .CopyText, target: move ans, primary: true,
+            })
+        }
+    }
+    if s.layout == .InlineSlots {
+        if !s.slot_bar.action_id.is_empty() {
+            return .Some(condenser.contract.Action {
+                key_hint: "RET", label: "Run ${s.slot_bar.mode_tag}", kind: .RunConfigured, target: s.slot_bar.action_id.clone(), primary: true,
+            })
+        }
+        let cmd = slot_command_preview(s.slot_bar, s.query)
+        return .Some(condenser.contract.Action {
+            key_hint: "RET", label: "Launch ${s.slot_bar.mode_tag}", kind: .RunHarness, target: move cmd, primary: true,
+        })
+    }
+    let vis = visible_indices(s)
+    if bento_is_active(s) && !vis.is_empty() {
+        if bento_selected_action(s, vis.view_of()) is .Some(bact) {
+            if bact.kind == .OpenSlots {
+                s.slot_bar = make_slot_bar(bact.target, s.snap)
+                s.layout = .InlineSlots
+                s.split_tab = 0u8
+                s.query = ""
+                s.slot_choice_ix = 0u64
+                return .None
+            }
+            if bact.kind == .AskAgent && bact.target.is_empty() {
+                s.query = "? "
+                s.selected_ix = 0u64
+                s.scroll_row = 0u64
+                return .None
+            }
+            return .Some(move bact)
+        }
+    }
+    if vis.is_empty() {
+        let qt = s.query.trim()
+        if !qt.is_empty() {
+            let clean = if qt.starts_with("?") { qt[1u64..qt.len()].trim().clone() } else { qt.clone() }
+            if !clean.is_empty() {
+                s.agent_prompt = clean.clone()
+                s.agent_route = clean.clone()
+                s.query = ""
+                s.widget_sel_ix = 0u64
+                return .Some(condenser.contract.Action {
+                    key_hint: "RET", label: "Ask", kind: .AskAgent, target: move clean, primary: true,
+                })
+            }
+        }
+        return .None
+    }
+    let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+    let items = active_items(s)
+    if vis[ix] >= items.len() { return .None }
+    let act = items[vis[ix]].default_action.clone()
+    if act.kind == .SetQuery {
+        s.query = act.target.clone()
+        s.selected_ix = 0u64
+        s.scroll_row = 0u64
+        refresh_visible(mut s)
+        return .None
+    }
+    if act.kind == .OpenSlots {
+        s.slot_bar = make_slot_bar(act.target, s.snap)
+        s.layout = .InlineSlots
+        s.split_tab = 0u8
+        s.query = ""
+        s.slot_choice_ix = 0u64
+        return .None
+    }
+    if act.kind == .AskAgent && act.target.is_empty() {
+        // Selecting "Ask Condenser" from the list puts `? ` in the bar so you can type a question right away
+        s.query = "? "
+        s.selected_ix = 0u64
+        s.scroll_row = 0u64
+        return .None
+    }
+    .Some(move act)
+}
+
+fn sync_auto_preview(mut s: AppState) {
+    if s.layout != .Minimal { return }
+    let q = s.query.trim()
+    // Never hijack visual grids (`:` emoji grid, `;` GIF grid) or empty/agent queries into Split Preview!
+    if q.is_empty() || q.starts_with("?") || q.starts_with(":") || q.starts_with(";") {
+        if s.split_tab > 0u8 {
+            s.split_tab = 0u8
+            s.split_auto = false
+        }
+        return
+    }
+    if s.split_user_closed { return }
+    let vis = visible_indices(s)
+    if vis.is_empty() {
+        if s.split_auto {
+            s.split_tab = 0u8
+            s.split_auto = false
+        }
+        return
+    }
+    let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+    let items = active_items(s)
+    if vis[ix] >= items.len() { return }
+    let it = items[vis[ix]]
+    let wants_preview = !it.path.is_empty() && (it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder || it.kind == .Clipboard)
+    if wants_preview {
+        if s.split_tab == 0u8 {
+            s.split_tab = 1u8
+            s.split_auto = true
+        }
+    } else if s.split_auto {
+        s.split_tab = 0u8
+        s.split_auto = false
+    }
+}
+
+pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Action> {
+    match move msg {
+        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .PollVoice | .TickVoiceWave | .PromoteToBb | .CloseApp => .None
+        .QueryChanged(q) => {
+            if s.layout == .InlineSlots && q.ends_with("/") {
+                s.query = q[0u64..(q.len() - 1u64)].clone()
+                if !s.slot_bar.slots.is_empty() {
+                    let cur = s.slot_bar.focused_slot ?? 0u64
+                    s.slot_bar.focused_slot = .Some((cur + 1u64) % s.slot_bar.slots.len())
+                    s.slot_choice_ix = 0u64
+                }
+                return .None
+            }
+            let ql = to_lower_ascii(q)
+            if s.layout != .InlineSlots && s.layout != .FolderBrowse && ql == "bb " {
+                s.slot_bar = make_slot_bar("bb", s.snap)
+                s.layout = .InlineSlots
+                s.split_tab = 0u8
+                s.query = ""
+                s.slot_choice_ix = 0u64
+                return .None
+            }
+            if s.layout != .InlineSlots && s.layout != .FolderBrowse && (ql == "shuv " || ql == "shuvcode ") {
+                s.slot_bar = make_slot_bar("shuvcode", s.snap)
+                s.layout = .InlineSlots
+                s.split_tab = 0u8
+                s.query = ""
+                s.slot_choice_ix = 0u64
+                return .None
+            }
+            if s.layout != .InlineSlots && s.layout != .FolderBrowse && ql == "pi " {
+                s.slot_bar = make_slot_bar("pi", s.snap)
+                s.layout = .InlineSlots
+                s.split_tab = 0u8
+                s.query = ""
+                s.slot_choice_ix = 0u64
+                return .None
+            }
+            if !q.trim().is_empty() {
+                s.home_expanded = false
+            }
+            s.query = move q
+            s.selected_ix = 0u64
+            s.scroll_row = 0u64
+            s.split_user_closed = false
+            refresh_visible(mut s)
+            sync_auto_preview(mut s)
+            .None
+        }
+        .SelectIndex(ix) => {
+            let vis = visible_indices(s)
+            s.selected_ix = ix
+            keep_selection_in_view(mut s, vis.len())
+            sync_auto_preview(mut s)
+            .None
+        }
+        .ClickRow(ix, is_double) => {
+            let was_sel = s.selected_ix == ix
+            let vis = visible_indices(s)
+            s.selected_ix = ix
+            keep_selection_in_view(mut s, vis.len())
+            if is_double || was_sel {
+                return activate_current(mut s)
+            }
+            .None
+        }
+        .RightClickRow(ix) => {
+            let vis = visible_indices(s)
+            let same = s.selected_ix == ix
+            s.selected_ix = ix
+            keep_selection_in_view(mut s, vis.len())
+            if same {
+                s.split_tab = (s.split_tab + 1u8) % 3u8
+            } else if s.split_tab == 0u8 {
+                s.split_tab = 1u8
+            }
+            keep_selection_in_view(mut s, vis.len())
+            .None
+        }
+        .MoveSelection(delta) => {
+            if s.action_sheet_open {
+                let n = actions_for_selected(s).len().to_i64()
+                if n > 0 {
+                    s.action_sheet_ix = ((s.action_sheet_ix.to_i64() + delta + n) % n).to_u64()
+                }
+                return .None
+            }
+            if s.layout == .AgentCanvas {
+                let nc = count_agent_controls(s.agent_ops.view_of()).to_i64()
+                if nc > 0 {
+                    let next_c = ((s.widget_sel_ix.to_i64() + delta + nc) % nc).to_u64()
+                    s.widget_sel_ix = next_c
+                }
+                return .None
+            }
+            if s.layout == .InlineSlots {
+                let fi = s.slot_bar.focused_slot ?? 0u64
+                if fi < s.slot_bar.slots.len() {
+                    let n = s.slot_bar.slots[fi].choices.len().to_i64()
+                    if n > 0 {
+                        let next_ix = ((s.slot_choice_ix.to_i64() + delta + n) % n).to_u64()
+                        s.slot_choice_ix = next_ix
+                        s.slot_bar.slots[fi].value = s.slot_bar.slots[fi].choices[next_ix].clone()
+                        sync_model_slot_to_provider(mut s.slot_bar)
+                    }
+                }
+                return .None
+            }
+            if command_bar_only(s) {
+                if delta > 0 {
+                    s.home_expanded = true
+                    s.bento_zone = 0u8
+                    s.bento_ix = 0u64
+                    s.scroll_row = 0u64
+                    refresh_visible(mut s)
+                }
+                return .None
+            }
+            let vis = visible_indices(s)
+            if bento_is_active(s) && !vis.is_empty() {
+                let (left, right, widgets) = bento_panes(s, vis.view_of())
+                if s.bento_zone == 2u8 {
+                    let col = if s.bento_last_col == 1u8 && !right.is_empty() { 1u8 } else { 0u8 }
+                    let pane_len = if col == 1u8 { right.len() } else { left.len() }
+                    s.bento_zone = col
+                    s.bento_ix = if delta < 0 && pane_len > 0u64 { pane_len - 1u64 } else { 0u64 }
+                    return .None
+                }
+                let pane_len = if s.bento_zone == 1u8 && !right.is_empty() { right.len() } else { left.len() }
+                if pane_len == 0u64 { return .None }
+                let cur = s.bento_ix.to_i64()
+                let next = cur + delta
+                if next >= pane_len.to_i64() {
+                    if !widgets.is_empty() {
+                        s.bento_last_col = s.bento_zone
+                        s.bento_zone = 2u8
+                        s.bento_ix = 0u64
+                    } else {
+                        s.bento_ix = 0u64
+                    }
+                } else if next < 0 {
+                    if !widgets.is_empty() {
+                        s.bento_last_col = s.bento_zone
+                        s.bento_zone = 2u8
+                        s.bento_ix = 0u64
+                    } else {
+                        s.bento_ix = pane_len - 1u64
+                    }
+                } else {
+                    s.bento_ix = next.to_u64()
+                }
+                return .None
+            }
+            if !vis.is_empty() {
+                let n = vis.len().to_i64()
+                let cur = s.selected_ix.to_i64()
+                let raw_next = cur + delta
+                let next = if delta == 1 || delta == -1 {
+                    (raw_next + n) % n
+                } else if raw_next < 0 {
+                    0
+                } else if raw_next >= n {
+                    n - 1
+                } else {
+                    raw_next
+                }
+                s.selected_ix = next.to_u64()
+                keep_selection_in_view(mut s, vis.len())
+                sync_auto_preview(mut s)
+            }
+            .None
+        }
+        .MoveHorizontal(delta) => {
+            let vis = visible_indices(s)
+            if !bento_is_active(s) || vis.is_empty() { return .None }
+            let (left, right, widgets) = bento_panes(s, vis.view_of())
+            if s.bento_zone == 2u8 {
+                let wn = if widgets.len() > 5u64 { 5u64 } else { widgets.len() }
+                if wn > 0u64 {
+                    let ni = (s.bento_ix.to_i64() + delta + wn.to_i64()) % wn.to_i64()
+                    s.bento_ix = ni.to_u64()
+                }
+                return .None
+            }
+            if delta > 0 && s.bento_zone == 0u8 && !right.is_empty() {
+                s.bento_zone = 1u8
+                s.bento_last_col = 1u8
+                if s.bento_ix >= right.len() { s.bento_ix = right.len() - 1u64 }
+            } else if delta < 0 && s.bento_zone == 1u8 && !left.is_empty() {
+                s.bento_zone = 0u8
+                s.bento_last_col = 0u8
+                if s.bento_ix >= left.len() { s.bento_ix = left.len() - 1u64 }
+            }
+            .None
+        }
+        .CycleHomeDeck(delta) => {
+            if s.layout != .Minimal { return .None }
+            let q = s.query.trim()
+            let cur: i64 = if q.is_empty() {
+                if s.home_expanded { 1 } else { 0 }
+            } else if q == "$" {
+                2
+            } else if q == ":" {
+                3
+            } else if q == ";" {
+                4
+            } else {
+                0
+            }
+            let next = (cur + delta + 5) % 5
+            s.split_tab = 0u8
+            s.split_auto = false
+            s.split_user_closed = false
+            s.action_sheet_open = false
+            s.action_sheet_ix = 0u64
+            s.selected_ix = 0u64
+            s.scroll_row = 0u64
+            s.bento_zone = 0u8
+            s.bento_ix = 0u64
+            s.bento_last_col = 0u8
+            if next == 0 {
+                s.query = ""
+                s.home_expanded = false
+            } else if next == 1 {
+                s.query = ""
+                s.home_expanded = true
+            } else if next == 2 {
+                s.query = "$"
+                s.home_expanded = false
+            } else if next == 3 {
+                s.query = ":"
+                s.home_expanded = false
+            } else {
+                s.query = ";"
+                s.home_expanded = false
+            }
+            refresh_visible(mut s)
+            .None
+        }
+        .ScrollBy(delta) => {
+            let vis = visible_indices(s)
+            let total = vis.len()
+            if emoji_grid_is_active(s) || gif_grid_is_active(s) {
+                let cols = visual_grid_cols(s)
+                let vis_rows: u64 = if gif_grid_is_active(s) { 2u64 } else { 5u64 }
+                let total_rows = if total == 0u64 { 0u64 } else { (total + cols - 1u64) / cols }
+                if total_rows > vis_rows {
+                    let max_s = (total_rows - vis_rows).to_i64()
+                    let next_s = s.scroll_row.to_i64() + delta
+                    let clamped = if next_s < 0 { 0 } else if next_s > max_s { max_s } else { next_s }
+                    s.scroll_row = clamped.to_u64()
+                    let min_ix = s.scroll_row * cols
+                    let max_ix_raw = (s.scroll_row + vis_rows) * cols - 1u64
+                    let max_ix = if max_ix_raw < total { max_ix_raw } else { total - 1u64 }
+                    if s.selected_ix < min_ix { s.selected_ix = min_ix }
+                    else if s.selected_ix > max_ix { s.selected_ix = max_ix }
+                }
+                return .None
+            }
+            let cap = page_cap(s)
+            if total > cap {
+                let max_s = (total - cap).to_i64()
+                let next_s = s.scroll_row.to_i64() + delta
+                let clamped = if next_s < 0 { 0 } else if next_s > max_s { max_s } else { next_s }
+                s.scroll_row = clamped.to_u64()
+                if s.selected_ix < s.scroll_row { s.selected_ix = s.scroll_row }
+                else if s.selected_ix >= s.scroll_row + cap { s.selected_ix = s.scroll_row + cap - 1u64 }
+            }
+            .None
+        }
+        .CycleSplitTab => {
+            if emoji_grid_is_active(s) || gif_grid_is_active(s) {
+                return .None
+            }
+            if s.layout == .Minimal || s.layout == .FolderBrowse {
+                let vis = visible_indices(s)
+                if bento_is_active(s) && !vis.is_empty() {
+                    if bento_selected_vis_ix(s, vis.view_of()) is .Some(vix) {
+                        s.selected_ix = vix
+                    }
+                }
+                s.split_tab = (s.split_tab + 1u8) % 3u8
+                s.split_auto = false
+                s.split_user_closed = s.split_tab == 0u8
+                keep_selection_in_view(mut s, vis.len())
+            }
+            .None
+        }
+        .SetSplitTab(tab) => {
+            if s.layout == .Minimal || s.layout == .FolderBrowse {
+                s.split_tab = tab % 3u8
+                s.split_auto = false
+                s.split_user_closed = s.split_tab == 0u8
+                let vis = visible_indices(s)
+                keep_selection_in_view(mut s, vis.len())
+            }
+            .None
+        }
+        .BackToMinimal => {
+            if s.action_sheet_open {
+                s.action_sheet_open = false
+                s.action_sheet_ix = 0u64
+                return .None
+            }
+            if s.split_tab > 0u8 {
+                s.split_tab = 0u8
+                s.split_auto = false
+                s.split_user_closed = true
+                return .None
+            }
+            s.layout = .Minimal
+            s.slot_bar.active = false
+            s.agent_streaming = false
+            s.query = ""
+            s.selected_ix = 0u64
+            s.scroll_row = 0u64
+            s.split_auto = false
+            s.split_user_closed = false
+            s.bento_zone = 0u8
+            s.bento_ix = 0u64
+            s.bento_last_col = 0u8
+            refresh_visible(mut s)
+            .None
+        }
+        .CycleFolderSort => {
+            if s.layout == .FolderBrowse {
+                s.folder_sort = (s.folder_sort + 1u8) % 3u8
+                return .Some(condenser.contract.Action {
+                    key_hint: "S", label: "Sort", kind: .BrowseDir, target: s.folder_path.clone(), primary: false,
+                })
+            }
+            .None
+        }
+        .CycleTheme => {
+            if !s.themes.is_empty() {
+                s.theme_ix = (s.theme_ix + 1u64) % s.themes.len()
+                s.toast = theme_label(s)
+            }
+            .None
+        }
+        .OpenSlotMode(mode) => {
+            s.slot_bar = make_slot_bar(mode, s.snap)
+            s.layout = .InlineSlots
+            s.split_tab = 0u8
+            s.slot_choice_ix = 0u64
+            .None
+        }
+        .FocusSlot(ix) => {
+            if ix < s.slot_bar.slots.len() {
+                s.slot_bar.focused_slot = .Some(ix)
+                s.slot_choice_ix = 0u64
+            }
+            .None
+        }
+        .FocusNextSlot => {
+            if bento_is_active(s) {
+                let vis = visible_indices(s)
+                let (left, right, widgets) = bento_panes(s, vis.view_of())
+                if s.bento_zone == 0u8 && !right.is_empty() {
+                    s.bento_zone = 1u8
+                    s.bento_last_col = 1u8
+                    if s.bento_ix >= right.len() { s.bento_ix = right.len() - 1u64 }
+                } else if s.bento_zone != 2u8 && !widgets.is_empty() {
+                    s.bento_zone = 2u8
+                    s.bento_ix = 0u64
+                } else {
+                    s.bento_zone = 0u8
+                    s.bento_last_col = 0u8
+                    if !left.is_empty() && s.bento_ix >= left.len() { s.bento_ix = left.len() - 1u64 }
+                }
+                return .None
+            }
+            if s.layout != .InlineSlots {
+                // In search / folder browse: Tab opens slots ONLY if the selected item uses slots;
+                // otherwise Tab cleanly toggles Split Lens Preview instead of hijacking into BB Slots!
+                let vis = visible_indices(s)
+                if !vis.is_empty() {
+                    let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+                    let items = active_items(s)
+                    let act = items[vis[ix]].default_action
+                    if act.kind == .OpenSlots {
+                        s.slot_bar = make_slot_bar(act.target, s.snap)
+                        s.layout = .InlineSlots
+                        s.split_tab = 0u8
+                        s.slot_choice_ix = 0u64
+                        return .None
+                    }
+                }
+                if s.layout == .Minimal || s.layout == .FolderBrowse {
+                    s.split_tab = (s.split_tab + 1u8) % 3u8
+                    s.split_auto = false
+                    s.split_user_closed = s.split_tab == 0u8
+                    keep_selection_in_view(mut s, vis.len())
+                }
+                return .None
+            } else if !s.slot_bar.slots.is_empty() {
+                let cur = s.slot_bar.focused_slot ?? 0u64
+                s.slot_bar.focused_slot = .Some((cur + 1u64) % s.slot_bar.slots.len())
+                s.slot_choice_ix = 0u64
+            }
+            .None
+        }
+        .PickSlotChoice(ci) => {
+            let fi = s.slot_bar.focused_slot ?? 0u64
+            if fi < s.slot_bar.slots.len() && ci < s.slot_bar.slots[fi].choices.len() {
+                s.slot_bar.slots[fi].value = s.slot_bar.slots[fi].choices[ci].clone()
+                s.slot_choice_ix = ci
+                sync_model_slot_to_provider(mut s.slot_bar)
+            }
+            .None
+        }
+        .SubmitAgent => {
+            let q = s.query.trim()
+            let clean_q = if q.starts_with("?") { q[1u64..q.len()].trim().clone() } else { q.clone() }
+            if clean_q.is_empty() { return .None }
+            s.agent_prompt = clean_q.clone()
+            s.agent_route = clean_q.clone()
+            s.query = ""
+            .Some(condenser.contract.Action {
+                key_hint: "RET", label: "Ask", kind: .AskAgent, target: move clean_q, primary: true,
+            })
+        }
+        .AgentCopy => {
+            // Dispatch the actual advertised CopyText action button first (fixes quota [C]!)
+            let i: u64 = 0u64
+            while i < s.agent_ops.len() {
+                if s.agent_ops[i] is .Actions { items } {
+                    let ai: u64 = 0u64
+                    while ai < items.len() {
+                        if items[ai].kind == .CopyText {
+                            return .Some(items[ai].clone())
+                        }
+                        ai += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            let txt = agent_primary_code_or_text(s.agent_ops.view_of())
+            if txt.is_empty() { return .None }
+            .Some(condenser.contract.Action {
+                key_hint: "C", label: "Copy", kind: .CopyText, target: move txt, primary: false,
+            })
+        }
+        .AgentRunTerminal => {
+            let i: u64 = 0u64
+            while i < s.agent_ops.len() {
+                if s.agent_ops[i] is .Actions { items } {
+                    let ai: u64 = 0u64
+                    while ai < items.len() {
+                        if items[ai].kind == .RunHarness {
+                            return .Some(items[ai].clone())
+                        }
+                        ai += 1u64
+                    }
+                }
+                i += 1u64
+            }
+            let cmd = agent_primary_code_or_text(s.agent_ops.view_of())
+            if cmd.is_empty() { return .None }
+            .Some(condenser.contract.Action {
+                key_hint: "T", label: "Run in Terminal", kind: .RunHarness, target: move cmd, primary: true,
+            })
+        }
+        .AgentRefresh => {
+            let q = if !s.agent_route.trim().is_empty() { s.agent_route.trim().clone() } else { s.agent_prompt.trim().clone() }
+            if q.is_empty() { return .None }
+            .Some(condenser.contract.Action {
+                key_hint: "R", label: "Refresh", kind: .AskAgent, target: move q, primary: false,
+            })
+        }
+        .SelectWidgetControl(ix) => {
+            let was_sel = s.widget_sel_ix == ix
+            s.widget_sel_ix = ix
+            if was_sel {
+                if find_agent_control(s.agent_ops.view_of(), ix) is .Some(ctl) {
+                    if !ctl.cmd_select.is_empty() {
+                        return .Some(condenser.contract.Action {
+                            key_hint: "CTL", label: ctl.label.clone(), kind: .RunCmd, target: ctl.cmd_select.clone(), primary: true,
+                        })
+                    }
+                }
+            }
+            .None
+        }
+        .WidgetControlSelect => {
+            if find_agent_control(s.agent_ops.view_of(), s.widget_sel_ix) is .Some(ctl) {
+                if !ctl.cmd_select.is_empty() {
+                    return .Some(condenser.contract.Action {
+                        key_hint: "CTL", label: ctl.label.clone(), kind: .RunCmd, target: ctl.cmd_select.clone(), primary: true,
+                    })
+                }
+            }
+            .None
+        }
+        .WidgetControlStep(delta) => {
+            if find_agent_control(s.agent_ops.view_of(), s.widget_sel_ix) is .Some(ctl) {
+                let cmd = if delta < 0 { ctl.cmd_dec.clone() } else { ctl.cmd_inc.clone() }
+                if !cmd.is_empty() {
+                    return .Some(condenser.contract.Action {
+                        key_hint: "CTL", label: "", kind: .RunCmd, target: move cmd, primary: false,
+                    })
+                }
+            }
+            .None
+        }
+        .WidgetControlToggle => {
+            if find_agent_control(s.agent_ops.view_of(), s.widget_sel_ix) is .Some(ctl) {
+                if !ctl.cmd_toggle.is_empty() {
+                    return .Some(condenser.contract.Action {
+                        key_hint: "CTL", label: "", kind: .RunCmd, target: ctl.cmd_toggle.clone(), primary: false,
+                    })
+                }
+            }
+            .None
+        }
+        .RunAgentAction(btn_ix) => {
+            let i: u64 = 0u64
+            while i < s.agent_ops.len() {
+                if s.agent_ops[i] is .Actions { items } {
+                    if btn_ix < items.len() {
+                        return .Some(items[btn_ix].clone())
+                    }
+                }
+                i += 1u64
+            }
+            if btn_ix == 0u64 { return activate_current(mut s) }
+            .None
+        }
+        .ToggleActionSheet => {
+            if s.action_sheet_open {
+                s.action_sheet_open = false
+                s.action_sheet_ix = 0u64
+            } else if !actions_for_selected(s).is_empty() {
+                s.action_sheet_open = true
+                s.action_sheet_ix = 0u64
+            }
+            .None
+        }
+        .CloseActionSheet => {
+            s.action_sheet_open = false
+            s.action_sheet_ix = 0u64
+            .None
+        }
+        .ActionSheetPick(idx) => {
+            let acts = actions_for_selected(s)
+            s.action_sheet_open = false
+            s.action_sheet_ix = 0u64
+            if idx < acts.len() {
+                return .Some(acts[idx].clone())
+            }
+            .None
+        }
+        .RunSecondaryAction(btn_ix) => {
+            let vis = visible_indices(s)
+            if vis.is_empty() { return .None }
+            let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+            let items = active_items(s)
+            let cur = items[vis[ix]]
+            let i: u64 = 0u64
+            while i < cur.lens.len() {
+                if cur.lens[i] is .Actions { items: acts } {
+                    if btn_ix < acts.len() {
+                        let chosen = acts[btn_ix].clone()
+                        if chosen.kind == .OpenSlots {
+                            s.slot_bar = make_slot_bar(chosen.target, s.snap)
+                            s.layout = .InlineSlots
+                            s.split_tab = 0u8
+                            s.slot_choice_ix = 0u64
+                            return .None
+                        }
+                        return .Some(move chosen)
+                    }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .CopySelected => {
+            let vis = visible_indices(s)
+            if vis.is_empty() { return .None }
+            let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+            let items = active_items(s)
+            let cur = items[vis[ix]]
+            let to_copy = if !cur.path.is_empty() {
+                cur.path.clone()
+            } else if !cur.thread_id.is_empty() {
+                "@thread:${cur.thread_id}"
+            } else {
+                cur.title.clone()
+            }
+            .Some(condenser.contract.Action {
+                key_hint: "C", label: "Copy", kind: .CopyText, target: move to_copy, primary: false,
+            })
+        }
+        .BrowseParent => {
+            if s.layout == .FolderBrowse {
+                if s.folder_path == s.home || s.folder_path == "/" || s.folder_path.is_empty() {
+                    s.layout = .Minimal
+                    s.split_tab = 0u8
+                    s.query = ""
+                    s.selected_ix = 0u64
+                    s.scroll_row = 0u64
+                    return .None
+                }
+                let par = try { std.path.parent(s.folder_path)? } catch { _ => s.home.clone() }
+                return .Some(condenser.contract.Action {
+                    key_hint: "O", label: "Parent Folder", kind: .BrowseDir, target: move par, primary: false,
+                })
+            }
+            let p = selected_item_path(s)
+            if !p.is_empty() {
+                let par = try { std.path.parent(p)? } catch { _ => s.home.clone() }
+                return .Some(condenser.contract.Action {
+                    key_hint: "O", label: "Browse Folder", kind: .BrowseDir, target: move par, primary: false,
+                })
+            }
+            .None
+        }
+        .ActivateSelected => activate_current(mut s)
+        .RunAction(act) => {
+            if act.kind == .OpenSlots {
+                s.slot_bar = make_slot_bar(act.target, s.snap)
+                s.layout = .InlineSlots
+                s.split_tab = 0u8
+                s.slot_choice_ix = 0u64
+                return .None
+            }
+            .Some(move act)
+        }
+    }
+}

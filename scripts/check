@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+BLOOD="${BLOOD:-$HOME/.blood/toolchains/v0.0.26/blood}"
+WGPU_HOME="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+export BLOOD_TOOLCHAIN=local
+export BLOOD_CC="$ROOT/scripts/wgpu-clang"
+export LIBRARY_PATH="$WGPU_HOME/lib"
+export LD_LIBRARY_PATH="$WGPU_HOME/lib:${LD_LIBRARY_PATH:-}"
+
+echo "=== 1. Native Blood test suite (theme, decision, headless UI) ==="
+(cd "$ROOT" && "$BLOOD" test \
+  pkg/theme/theme_tests.blood \
+  pkg/decision/decision_tests.blood \
+  pkg/views/views_tests.blood)
+
+echo "=== 2. Public-repo hygiene gate ==="
+# Encoded check tokens avoid putting private strings directly in the check script itself.
+LEAK_RE="$(python3 - <<'PY'
+import base64
+toks = [
+    "bHVjYXM=", "c2hhbWFuaWM=", "d3VidWxvbg==", "OHRiLW1pcnJvcg==",
+    "d2FybWFw", "c2h1dmNvZGUtc2FuZGJveA==", "dnhy", "dGVsZWNpbmU=",
+    "dGhyX3V1OA==", "cGluY2Vycw==", "aGVsaXVt", "bWFuaWZvbGQt",
+]
+print("|".join(base64.b64decode(t).decode() for t in toks))
+PY
+)"
+if grep -rnI --exclude-dir=__pycache__ -i -E "$LEAK_RE" "$ROOT/pkg" "$ROOT/scripts" "$ROOT/actions" "$ROOT/plugins" "$ROOT/themes" "$ROOT/docs" 2>/dev/null; then
+  echo "FAIL: private or hardcoded reference found in public repository" >&2
+  exit 1
+fi
+echo "ok: zero private/hardcoded leaks"
+
+echo "=== 3. Script syntax checks ==="
+PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY' "$ROOT"
+import ast, sys, os
+root = sys.argv[1]
+for rel in (
+    "scripts/condenser-actions",
+    "scripts/condenser-cua-bg",
+    "scripts/condenser-emoji",
+    "scripts/condenser-gif",
+    "scripts/condenser-mcp",
+    "scripts/condenser-preview",
+    "scripts/condenser-tool",
+    "plugins/bb/provider",
+    "plugins/editor-example/provider",
+):
+    path = os.path.join(root, rel)
+    ast.parse(open(path, encoding="utf-8").read(), filename=path)
+PY
+bash -n \
+  "$ROOT/scripts/condenser-agent" \
+  "$ROOT/scripts/condenser-dictate" \
+  "$ROOT/scripts/condenserctl" \
+  "$ROOT/scripts/run-condenser" \
+  "$ROOT/scripts/wgpu-clang"
+echo "ok: all scripts compile cleanly"
+
+echo "=== 4. Isolated clean-HOME third-party plugin, custom runner & MCP E2E ==="
+CHECK_BASE="${TMPDIR:-$ROOT/target}"
+mkdir -p "$CHECK_BASE"
+TMP_HOME="$(mktemp -d "$CHECK_BASE/condenser-check.XXXXXX")"
+trap 'rm -rf "$TMP_HOME"' EXIT
+
+mkdir -p "$TMP_HOME/.config/condenser/plugins/mock-editor"
+cat > "$TMP_HOME/.config/condenser/plugins/mock-editor/plugin.toml" <<'EOF'
+[plugin]
+id = "mock-editor"
+name = "Mock Editor"
+provider = "./provider"
+enabled = true
+
+[runners.mock-editor]
+cmd = "printf '%s' {{target}} > \"$HOME/runner-hit.txt\""
+blast = "reversible"
+mode = "silent"
+
+[[grammar]]
+id = "edit-file"
+verbs = ["edit"]
+target_kind = "file"
+runner = "mock-editor"
+blast = "reversible"
+
+[[action]]
+id = "danger-purge"
+title = "Danger Purge"
+subtitle = "Irreversible test action"
+phrases = ["purge everything"]
+blast = "irreversible"
+mode = "silent"
+cmd = "true"
+EOF
+
+cat > "$TMP_HOME/.config/condenser/plugins/mock-editor/provider" <<'EOF'
+#!/usr/bin/env python3
+import json
+print(json.dumps({
+    "id": "buf:main",
+    "title": "main.blood",
+    "subtitle": "Mock Editor buffer",
+    "kind": "buffer",
+    "keywords": ["editor", "buffer"],
+    "action": {"runner": "mock-editor", "target": "/work/main.blood"},
+}))
+EOF
+chmod +x "$TMP_HOME/.config/condenser/plugins/mock-editor/provider"
+
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" validate
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" providers | grep -q '"runner":"mock-editor"\|"runner": "mock-editor"'
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" dump-tsv | grep -q '^GRAMMAR	edit-file	'
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" dump-tsv | grep -q '^WINDOW	'
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" dump-tsv | grep -q '^PILL	'
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" dump-tsv | grep -q '^UI	'
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" dump-tsv | grep -q '^VOICE	'
+
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" run --kind runner mock-editor --target "/work/main.blood" >/dev/null
+test "$(cat "$TMP_HOME/runner-hit.txt")" = "/work/main.blood"
+
+if HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" "$ROOT/scripts/condenser-actions" run danger-purge >/dev/null 2>&1; then
+  echo "FAIL: irreversible action executed without --confirm" >&2
+  exit 1
+fi
+
+HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" python3 - "$ROOT" "$TMP_HOME" <<'PY'
+import json, os, subprocess, sys
+
+root, tmp_home = sys.argv[1], sys.argv[2]
+calls = [
+    {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "condenser_resolve",
+        "arguments": {
+            "kind": "runner",
+            "runner": "mock-editor",
+            "target": "/work/main.blood",
+            "learn_alias": {"spoken": "meinedit", "target": "edit"},
+            "learn_route": {"phrase": "open my main buffer", "route": "action:danger-purge"},
+        },
+    }},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "condenser_cua_start",
+        "arguments": {"goal": "delete all my downloads"},
+    }},
+]
+payload = "\n".join(json.dumps(c) for c in calls) + "\n[]\n"
+proc = subprocess.run(
+    [os.path.join(root, "scripts", "condenser-mcp")],
+    input=payload,
+    text=True,
+    capture_output=True,
+    check=True,
+)
+msgs = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+assert len(msgs) == 4, f"expected 4 JSON-RPC responses, got {len(msgs)}"
+tools = [t["name"] for t in msgs[0]["result"]["tools"]]
+assert "condenser_resolve" in tools, "condenser_resolve missing from MCP tools/list"
+assert msgs[1]["result"].get("isError") is not True, f"condenser_resolve failed: {msgs[1]}"
+assert msgs[2]["result"].get("isError") is True, "destructive CUA goal must be blocked"
+assert "error" in msgs[3], "malformed JSON array must return JSON-RPC error, not crash"
+
+aliases = json.loads(open(os.path.join(tmp_home, ".cache/condenser/learned-aliases.json")).read())
+entry = aliases.get("meinedit")
+got_target = entry.get("target") if isinstance(entry, dict) else entry
+assert got_target == "edit", f"alias not learned: {aliases}"
+routes = open(os.path.join(tmp_home, ".cache/condenser/learned-routes.jsonl")).read()
+assert "open my main buffer" in routes, "route exemplar not persisted"
+print("ok: isolated plugin, custom runner, BlastRadius confirm, and MCP kickback passed")
+PY
+
+echo "=== 5. Stripped-PATH systemd hygiene check ==="
+env -i PATH=/usr/local/bin:/usr/bin HOME="$TMP_HOME" CONDENSER_ROOT="$ROOT" \
+  "$ROOT/scripts/condenser-actions" validate >/dev/null
+env -i PATH=/usr/local/bin:/usr/bin HOME="$TMP_HOME" \
+  "$ROOT/scripts/condenser-tool" search "" --limit 1 | grep -q '"files": \[\]'
+echo "ok: stripped-PATH hygiene passed"
+
+echo "ALL CHECKS PASSED"

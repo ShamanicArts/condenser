@@ -1,0 +1,347 @@
+namespace condenser.contract
+
+// ---------------------------------------------------------------------------
+// Condenser Core Domain Contract
+//
+// Everything — local providers (Open Windows, Desktop Apps, Live File Search,
+// Sortable Folder Browser, Recent Media, Configurable Actions) AND
+// async agent NDJSON streams — renders through one typed contract.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Now
+    Agents
+    Apps
+    Files
+    Clip
+    Ai
+}
+
+pub fn scope_label(sc: Scope) -> str {
+    match sc {
+        .Now => "Now"
+        .Agents => "Agents"
+        .Apps => "Apps"
+        .Files => "Files"
+        .Clip => "Clip"
+        .Ai => "AI"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    AgentMedia
+    Window
+    App
+    Thread
+    Folder
+    File
+    Clipboard
+    Harness
+    Agent
+}
+
+pub fn kind_tag(k: ItemKind) -> str {
+    match k {
+        .AgentMedia => "MP4"
+        .Window => "WIN"
+        .App => "APP"
+        .Thread => "BB"
+        .Folder => "DIR"
+        .File => "FILE"
+        .Clipboard => "CLIP"
+        .Harness => "RUN"
+        .Agent => "AI"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Neutral
+    Accent
+    Ok
+    Warn
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActionKind {
+    PlayMpv
+    OpenFile
+    BrowseDir
+    FocusWindow
+    LaunchApp
+    OpenBbThread
+    OpenSlots
+    RunHarness
+    AskAgent
+    CopyText
+    RunCmd
+    RunConfigured
+    RunRunner
+    PasteEmoji
+    SetQuery
+    RunWidgetStream
+    CycleTheme
+}
+
+@derive(Eq, Show)
+pub struct Action {
+    pub key_hint: str = "RET"
+    pub label: str = ""
+    pub kind: ActionKind = .CopyText
+    pub target: str = ""
+    pub primary: bool = false
+    pub auto_run: bool = false
+    pub needs_confirm: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Slot {
+    pub id: str = ""
+    pub label: str = ""
+    pub value: str = ""
+    pub choices: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct KvRow {
+    pub key: str = ""
+    pub val: str = ""
+}
+
+@derive(Eq, Show)
+pub struct StatCard {
+    pub label: str = ""
+    pub value: str = ""
+    pub sub: str = ""
+    pub tone: Tone = .Accent
+}
+
+@derive(Eq, Show)
+pub struct MeterRow {
+    pub label: str = ""
+    pub value: str = ""
+    pub pct: u64 = 0u64
+    pub tone: Tone = .Accent
+}
+
+@derive(Eq, Show)
+pub struct SparkBar {
+    pub pct: u64 = 0u64
+    pub tone: Tone = .Accent
+}
+
+@derive(Eq, Show)
+pub struct TableRow {
+    pub cells: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct GridTile {
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub image_path: str = ""
+    pub action: Action = Action {}
+}
+
+@derive(Eq, Show)
+pub struct ControlItem {
+    pub label: str = ""
+    pub value: str = ""
+    pub pct: u64 = 0u64
+    pub active: bool = false
+    pub muted: bool = false
+    pub tone: Tone = .Accent
+    pub cmd_select: str = ""
+    pub cmd_dec: str = ""
+    pub cmd_inc: str = ""
+    pub cmd_toggle: str = ""
+}
+
+@derive(Eq, Show)
+pub enum GenOp {
+    Header {
+        pub title: str
+        pub subtitle: str
+        pub badge: str
+        pub tone: Tone
+    }
+    Stats {
+        pub items: Vec<StatCard>
+    }
+    Controls {
+        pub items: Vec<ControlItem>
+    }
+    Meters {
+        pub items: Vec<MeterRow>
+    }
+    Sparkline {
+        pub title: str
+        pub right_label: str
+        pub bars: Vec<SparkBar>
+    }
+    Table {
+        pub headers: Vec<str>
+        pub rows: Vec<TableRow>
+    }
+    Grid {
+        pub columns: u64
+        pub items: Vec<GridTile>
+    }
+    Slots {
+        pub items: Vec<Slot>
+    }
+    Kv {
+        pub rows: Vec<KvRow>
+    }
+    Code {
+        pub lang: str
+        pub text: str
+    }
+    Text {
+        pub body: str
+    }
+    Actions {
+        pub items: Vec<Action>
+    }
+    Done {
+        pub toast: str
+    }
+}
+
+pub struct WindowConfig {
+    pub position: str = "top"
+    pub margin_top: i32 = 180
+    pub margin_bottom: i32 = 0
+    pub layer: str = "overlay"
+    pub width: f32 = 880.0
+    pub height: f32 = 520.0
+}
+
+pub struct PillConfig {
+    pub position: str = "top-center"
+    pub margin_top: i32 = 18
+    pub margin_bottom: i32 = 18
+    pub exclusive_zone: i32 = 0
+    pub keyboard: str = "on-demand"
+}
+
+pub struct VoiceConfig {
+    pub mode: str = "toggle"
+    pub silence_ms: u64 = 800u64
+}
+
+pub struct UiConfig {
+    pub start_mode: str = "bar"
+    pub bento_home: bool = true
+    pub pinned_widgets: Vec<str> = []
+    pub left_kinds: Vec<str> = []
+    pub right_kinds: Vec<str> = []
+    pub right_clip_max: u64 = 3u64
+    pub emoji_cols: u64 = 8u64
+    pub gif_cols: u64 = 4u64
+}
+
+pub struct DesktopConfig {
+    pub terminal: str = "xdg-terminal-exec"
+    pub launcher_prefix: str = ""
+    pub file_manager: str = "xdg-open"
+    pub media_player: str = "mpv --force-window=yes"
+    pub clipboard_adapter: str = "auto"
+}
+
+pub struct GrammarRule {
+    pub id: str = ""
+    pub verbs: Vec<str> = []
+    pub target_kind: str = "any"
+    pub runner: str = ""
+    pub blast: str = "reversible"
+    pub auto_threshold: u64 = 85u64
+}
+
+pub struct RouteExemplar {
+    pub route_id: str = ""
+    pub phrase: str = ""
+}
+
+pub struct ConfiguredAction {
+    pub id: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub mode: str = "silent"     // silent | terminal | widget | copy | open | agent
+    pub blast: str = "reversible" // read | reversible | external | irreversible
+    pub triggers: Vec<str> = []
+    pub args: Vec<Slot> = []
+}
+
+pub struct SlotBar {
+    pub active: bool = false
+    pub mode_tag: str = ""
+    pub action_id: str = ""
+    pub focused_slot: Option<u64> = .None
+    pub slots: Vec<Slot> = []
+}
+
+pub struct Item {
+    pub id: str = ""
+    pub kind: ItemKind = .App
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub search_text: str = ""
+    pub icon_name: str = ""
+    pub path: str = ""
+    pub thread_id: str = ""
+    pub badge: str = ""
+    pub meta_right: str = ""
+    pub default_action: Action = Action {}
+    pub lens: Vec<GenOp> = []
+    pub base_rank: i64 = 0
+    pub mtime: i64 = 0
+    pub size_bytes: u64 = 0u64
+}
+
+pub struct EmojiEntry {
+    pub glyph: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub search_lo: str = ""
+    pub image_path: str = ""
+}
+
+pub struct LiveSnapshot {
+    pub items: Vec<Item> = []
+    pub emojis: Vec<EmojiEntry> = []
+    pub desktop: DesktopConfig = DesktopConfig {}
+    pub window: WindowConfig = WindowConfig {}
+    pub pill: PillConfig = PillConfig {}
+    pub voice: VoiceConfig = VoiceConfig {}
+    pub ui: UiConfig = UiConfig {}
+    pub aliases: Vec<(str, str)> = []
+    pub routes: Vec<RouteExemplar> = []
+    pub grammars: Vec<GrammarRule> = []
+    pub configured_actions: Vec<ConfiguredAction> = []
+    pub bb_projects: Vec<str> = []
+    pub harnesses: Vec<str> = []
+    pub models: Vec<str> = []
+    pub agent_media_count: u64 = 0u64
+    pub window_count: u64 = 0u64
+    pub clip_count: u64 = 0u64
+    pub app_count: u64 = 0u64
+    pub thread_count: u64 = 0u64
+    pub file_count: u64 = 0u64
+}
+
+pub fn interpolate_slots(tmpl: str, slots: [Slot]) -> str {
+    let out = tmpl.clone()
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let needle = "$${${slots[i].id}}"
+        if out.contains(needle) {
+            out = out.replace(needle, slots[i].value)
+        }
+        i += 1u64
+    }
+    out
+}

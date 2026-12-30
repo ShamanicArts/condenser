@@ -1,0 +1,20 @@
+# Copy into ~/.config/condenser/themes/ to override the matching preset.
+# Change the ID to keep both themes in the catalog.
+id = "obsidian"
+name = "Obsidian Optical"
+
+# Use quoted RGB hex. Condenser derives hover, selection and muted colors.
+canvas = "#101216"
+surface = "#13161b"
+ink = "#edf0f5"
+primary = "#7cb8ff"
+primary_ink = "#0b0e13"
+warn = "#e8ae52"
+ok = "#5cc484"
+danger = "#e0626e"
+
+# Optional canvas alpha (0.5 through 1.0) and dimensions in pixels.
+opacity = 0.93
+radius = 14.0
+row_height = 36.0
+font_size = 13.0

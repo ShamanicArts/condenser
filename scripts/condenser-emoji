@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Condenser Emoji, Kaomoji, Custom Image Emote & GenEmoji adapter.
+
+Loads standard Unicode emojis, custom kaomoji/text faces (emojis.toml), and
+local image emotes from ~/.local/share/condenser/emojis/ (with seamless
+compatibility for existing ~/.local/share/elephant/emojis/ and
+~/.config/elephant/emojis.toml catalogues, plus a built-in fallback core set).
+"""
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONDENSER_DATA = HOME / ".local/share/condenser/emojis"
+CONDENSER_CUSTOM = HOME / ".config/condenser/emojis.toml"
+ELEPHANT_DATA = HOME / ".local/share/elephant/emojis"
+ELEPHANT_CUSTOM = HOME / ".config/elephant/emojis.toml"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+BUILTIN_FALLBACK = [
+    ("😀", "grinning face", "Smileys", "happy smile grin laugh"),
+    ("😂", "face with tears of joy", "Smileys", "lol laugh funny cry"),
+    ("🥹", "face holding back tears", "Smileys", "aww emotional proud"),
+    ("😎", "smiling face with sunglasses", "Smileys", "cool shades"),
+    ("🤔", "thinking face", "Smileys", "hmm think wonder"),
+    ("🫠", "melting face", "Smileys", "melt awkward cringe"),
+    ("🤯", "exploding head", "Smileys", "mind blown shocked"),
+    ("😡", "enraged face", "Smileys", "angry mad rage"),
+    ("💀", "skull", "Smileys", "dead lmao rip"),
+    ("🔥", "fire", "Symbols", "lit hot flame"),
+    ("✨", "sparkles", "Symbols", "magic shiny stars"),
+    ("💯", "hundred points", "Symbols", "100 perfect agree"),
+    ("🚀", "rocket", "Objects", "launch ship fast space"),
+    ("⚡", "high voltage", "Symbols", "fast lightning zap"),
+    ("👍", "thumbs up", "Gestures", "yes ok good approve"),
+    ("👎", "thumbs down", "Gestures", "no bad disapprove"),
+    ("👏", "clapping hands", "Gestures", "clap bravo applause"),
+    ("🙏", "folded hands", "Gestures", "please thanks pray"),
+    ("❤️", "red heart", "Symbols", "love heart"),
+    ("✅", "check mark button", "Symbols", "done yes pass ok"),
+    ("❌", "cross mark", "Symbols", "no fail wrong cancel"),
+    ("⚠️", "warning", "Symbols", "warn caution alert"),
+    ("🎉", "party popper", "Activities", "celebrate congrats hooray"),
+    ("👀", "eyes", "Body", "look watching sus"),
+    ("🧠", "brain", "Body", "smart mind think"),
+    ("🐛", "bug", "Animals", "insect software bug"),
+    ("🦀", "crab", "Animals", "rust crab"),
+    ("🎧", "headphone", "Objects", "audio music sound"),
+    ("🎬", "clapper board", "Objects", "video film movie"),
+    ("¯\\_(ツ)_/¯", "Shrug", "Kaomoji", "dunno whatever idk kaomoji"),
+    ("(╯°□°)╯︵ ┻━┻", "Table flip", "Kaomoji", "rage angry flip kaomoji"),
+    ("┬─┬ノ( º _ ºノ)", "Put the table back", "Kaomoji", "calm unflip kaomoji"),
+    ("( ͡° ͜ʖ ͡°)", "Lenny face", "Kaomoji", "lenny smirk kaomoji"),
+    ("ಠ_ಠ", "Disapproval", "Kaomoji", "stare judging really kaomoji"),
+    ("(ง •̀_•́)ง", "Fight me", "Kaomoji", "fight boxing kaomoji"),
+    ("(☞ﾟヮﾟ)☞", "Finger guns", "Kaomoji", "finger guns nice kaomoji"),
+]
+
+
+def clean_tsv(s: str) -> str:
+    return (s or "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def dump_tsv() -> None:
+    seen = set()
+
+    def emit(glyph: str, name: str, cat: str, kw: str, img: str = "") -> None:
+        g = clean_tsv(glyph)
+        n = clean_tsv(name)
+        if not n or (not g and not img):
+            return
+        key = (g, n.lower(), img)
+        if key in seen:
+            return
+        seen.add(key)
+        print(f"{g}\t{n}\t{clean_tsv(cat)}\t{clean_tsv(kw)}\t{clean_tsv(img)}")
+
+    # 1. Custom image emotes first (user's own stickers/GenEmoji — usually 0..20)
+    img_dirs = [CONDENSER_DATA / "images", ELEPHANT_DATA / "images"]
+    img_paths = []
+    for d in img_dirs:
+        if d.is_dir():
+            for p in d.rglob("*"):
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                    img_paths.append(p)
+    img_paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    seen_imgs = set()
+    for p in img_paths:
+        nm = p.stem.replace("_", " ").replace("-", " ").strip()
+        if nm.lower() in seen_imgs:
+            continue
+        seen_imgs.add(nm.lower())
+        emit("🖼", nm, "Custom emote", f"{nm} emote sticker image custom", str(p.resolve()))
+
+    # 2. Standard Unicode 18.0 emojis NEXT (so bare `:` immediately shows normal emojis, not only kaomoji!)
+    loaded_std = False
+    for std_path in (CONDENSER_DATA / "standard.json", ELEPHANT_DATA / "standard.json"):
+        if std_path.is_file():
+            try:
+                items = json.loads(std_path.read_text(encoding="utf-8"))
+                for it in items:
+                    val = str(it.get("value", "")).strip()
+                    nm = str(it.get("name", "")).strip()
+                    cat = str(it.get("category", "Emoji")).strip()
+                    kws = " ".join(str(k) for k in (it.get("keywords") or []))
+                    emit(val, nm, cat, kws)
+                loaded_std = True
+                break
+            except Exception:
+                pass
+
+    # 3. Custom text / kaomoji TOML entries (always searchable via :shrug, :table, :kaomoji, etc.)
+    for toml_path in (CONDENSER_CUSTOM, ELEPHANT_CUSTOM):
+        if toml_path.is_file():
+            try:
+                cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                for item in cfg.get("entries", []):
+                    nm = str(item.get("name", "")).strip()
+                    val = str(item.get("value", "")).strip()
+                    kws = item.get("keywords") or []
+                    kw_s = " ".join(str(k) for k in kws)
+                    if nm and val:
+                        emit(val, nm, "Kaomoji", f"{nm} {kw_s}")
+            except Exception:
+                pass
+
+    if not loaded_std:
+        for g, nm, cat, kw in BUILTIN_FALLBACK:
+            emit(g, nm, cat, kw)
+
+
+def send_paste_shortcut(is_image: bool) -> None:
+    if shutil.which("hyprctl"):
+        shortcut = "CTRL,V,activewindow" if is_image else "SHIFT,Insert,activewindow"
+        subprocess.run(
+            ["hyprctl", "dispatch", "sendshortcut", shortcut],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    elif shutil.which("wtype"):
+        args = ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"] if is_image else ["wtype", "-M", "shift", "-k", "Insert", "-m", "shift"]
+        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def copy_and_paste(text: str = "", image_path: str = "", copy_only: bool = False) -> int:
+    if image_path:
+        from PIL import Image
+        with Image.open(image_path) as im:
+            im.seek(0)
+            buf = io.BytesIO()
+            im.convert("RGBA").save(buf, format="PNG")
+            data = buf.getvalue()
+        subprocess.run(["wl-copy", "--type", "image/png"], input=data, check=True)
+        if not copy_only:
+            send_paste_shortcut(is_image=True)
+        return 0
+    if text:
+        subprocess.run(["wl-copy", "--type", "text/plain;charset=utf-8"], input=text.encode("utf-8"), check=True)
+        if not copy_only:
+            send_paste_shortcut(is_image=False)
+        return 0
+    return 1
+
+
+def load_gen_cmd() -> str:
+    for p in (HOME / ".config/condenser/config.toml", HOME / ".config/condenser/actions.toml"):
+        if p.is_file():
+            try:
+                cfg = tomllib.loads(p.read_text(encoding="utf-8"))
+                cmd = (cfg.get("emoji") or {}).get("gen_cmd")
+                if isinstance(cmd, str) and cmd.strip():
+                    return cmd.strip()
+            except Exception:
+                pass
+    return os.environ.get("CONDENSER_GENEMOJI_CMD", "").strip()
+
+
+def jemit(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def load_env_keys() -> dict[str, str]:
+    """Discover standard API keys from process env, dotenv files, systemd environment.d, and local CLI auth stores."""
+    wanted = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY")
+    found: dict[str, str] = {}
+    for k in wanted:
+        v = os.environ.get(k, "").strip()
+        if v:
+            found[k] = v
+
+    env_files = [
+        HOME / ".config/condenser/.env",
+        HOME / ".env",
+        *(sorted((HOME / ".config/environment.d").glob("*.conf")) if (HOME / ".config/environment.d").is_dir() else []),
+    ]
+    for p in env_files:
+        if not p.is_file():
+            continue
+        try:
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.startswith("export "):
+                    s = s[7:].strip()
+                if "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k in wanted and v and k not in found:
+                    found[k] = v
+        except Exception:
+            continue
+
+    # Standard local agent auth store fallback (if user already signed into openrouter/google/openai)
+    pi_auth = HOME / ".pi/agent/auth.json"
+    if pi_auth.is_file():
+        try:
+            auth = json.loads(pi_auth.read_text(encoding="utf-8"))
+            if isinstance(auth, dict):
+                for prov, env_k in (("google", "GEMINI_API_KEY"), ("gemini", "GEMINI_API_KEY"), ("openai", "OPENAI_API_KEY"), ("openrouter", "OPENROUTER_API_KEY")):
+                    if env_k in found:
+                        continue
+                    entry = auth.get(prov)
+                    tok = entry.get("key") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
+                    if isinstance(tok, str) and tok.strip():
+                        found[env_k] = tok.strip()
+        except Exception:
+            pass
+    return found
+
+
+def strip_flat_background(im):
+    """If an image has an opaque uniform background around the border, flood-fill remove it cleanly to transparent RGBA."""
+    from collections import deque
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    px = rgba.load()
+    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
+    if any(c[3] < 200 for c in corners):
+        return rgba
+    bg = corners[0][:3]
+    if any(abs(c[0] - bg[0]) + abs(c[1] - bg[1]) + abs(c[2] - bg[2]) > 45 for c in corners[1:]):
+        return rgba
+    visited = bytearray(w * h)
+    q = deque()
+    for x in range(w):
+        q.append((x, 0))
+        q.append((x, h - 1))
+    for y in range(h):
+        q.append((0, y))
+        q.append((w - 1, y))
+    while q:
+        x, y = q.popleft()
+        idx = y * w + x
+        if visited[idx]:
+            continue
+        visited[idx] = 1
+        r, g, b, a = px[x, y]
+        dist = abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2])
+        if dist <= 52:
+            px[x, y] = (r, g, b, 0)
+            if x > 0: q.append((x - 1, y))
+            if x + 1 < w: q.append((x + 1, y))
+            if y > 0: q.append((x, y - 1))
+            if y + 1 < h: q.append((x, y + 1))
+        elif dist <= 90:
+            # Soft anti-aliased edge feather
+            na = int(a * (dist - 52) / 38)
+            px[x, y] = (r, g, b, na)
+    bb = rgba.getbbox()
+    return rgba.crop(bb) if bb else rgba
+
+
+def setup_wizard() -> int:
+    """Interactive 1-step terminal setup for GenEmoji API keys (~/.config/condenser/.env, chmod 600)."""
+    env_path = HOME / ".config/condenser/.env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    print("Condenser GenEmoji Setup")
+    print("Pick a provider (saves key with chmod 600 to ~/.config/condenser/.env):")
+    print("  1) OpenRouter  (OPENROUTER_API_KEY)")
+    print("  2) Gemini      (GEMINI_API_KEY)")
+    print("  3) OpenAI      (OPENAI_API_KEY)")
+    choice = input("Provider [1-3]: ").strip() or "1"
+    var_map = {"1": "OPENROUTER_API_KEY", "2": "GEMINI_API_KEY", "3": "OPENAI_API_KEY"}
+    var = var_map.get(choice, "OPENROUTER_API_KEY")
+    import getpass
+    key = getpass.getpass(f"Paste {var}: ").strip()
+    if not key:
+        print("Cancelled.")
+        return 1
+    lines = []
+    if env_path.is_file():
+        lines = [ln for ln in env_path.read_text(encoding="utf-8").splitlines() if not ln.strip().startswith(f"{var}=")]
+    lines.append(f'{var}="{key}"')
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    print(f"Saved {var} to {env_path}. You can now run :gen <prompt> in Condenser!")
+    return 0
+
+
+def gen_emoji(prompt: str) -> int:
+    prompt = prompt.strip()
+    if not prompt:
+        jemit({"op": "header", "title": "GenEmoji", "subtitle": "Describe the custom emoji to generate", "badge": "", "tone": "warn"})
+        jemit({"op": "text", "body": "Usage: type `:gen <description>` (e.g. `:gen red dialup phone with devil horns`)."})
+        return 1
+
+    slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-")[:48] or "custom-emoji"
+    out_dir = CONDENSER_DATA / "images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{slug}.png"
+
+    jemit({"op": "header", "title": f"GenEmoji: {prompt}", "subtitle": "Generating custom 256x256 PNG emote...", "badge": "", "tone": "accent"})
+
+    custom_cmd = load_gen_cmd()
+    keys = load_env_keys()
+    gemini_key = keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY") or ""
+    openai_key = keys.get("OPENAI_API_KEY") or ""
+    openrouter_key = keys.get("OPENROUTER_API_KEY") or ""
+    raw_png = None
+    err_detail = ""
+    style_prompt = (
+        f"Create a single crisp, expressive modern Apple/Noto-style emoji icon of: {prompt}. "
+        "Centered subject filling 80% of the frame, bold clean silhouette legible at 32px, "
+        "pure solid flat white #FFFFFF background, no drop shadow on the background, no text, no watermark."
+    )
+
+    if custom_cmd and not raw_png:
+        cmd_s = custom_cmd.replace("{{prompt}}", subprocess.list2cmdline([prompt])).replace("{{out}}", str(out_path))
+        r = subprocess.run(["bash", "-lc", cmd_s], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and out_path.is_file():
+            raw_png = out_path.read_bytes()
+        else:
+            err_detail = (r.stderr or r.stdout or "custom gen_cmd failed").strip()[:220]
+
+    if gemini_key and not raw_png:
+        model = os.environ.get("CONDENSER_GENEMOJI_MODEL", "gemini-2.5-flash-image")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+        payload = {
+            "contents": [{"parts": [{"text": style_prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]},
+        }
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for cand in data.get("candidates", []):
+                for part in (cand.get("content") or {}).get("parts", []):
+                    inl = part.get("inlineData") or part.get("inline_data")
+                    if inl and inl.get("data"):
+                        raw_png = base64.b64decode(inl["data"])
+                        break
+                if raw_png:
+                    break
+        except Exception as e:
+            err_detail = str(e)[:220]
+
+    if openai_key and not raw_png:
+        url = "https://api.openai.com/v1/images/generations"
+        payload = {
+            "model": "gpt-image-1",
+            "prompt": style_prompt,
+            "size": "1024x1024",
+            "background": "transparent",
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            b64 = ((data.get("data") or [{}])[0]).get("b64_json")
+            if b64:
+                raw_png = base64.b64decode(b64)
+        except Exception as e:
+            err_detail = str(e)[:220]
+
+    if openrouter_key and not raw_png:
+        model = os.environ.get("CONDENSER_GENEMOJI_MODEL", "google/gemini-2.5-flash-image")
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": style_prompt}],
+            "modalities": ["image", "text"],
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {openrouter_key}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for choice in data.get("choices", []):
+                msg = choice.get("message") or {}
+                for img in msg.get("images") or []:
+                    u = (img.get("image_url") or {}).get("url") or img.get("url") or ""
+                    if u.startswith("data:") and "," in u:
+                        raw_png = base64.b64decode(u.split(",", 1)[1])
+                        break
+                if not raw_png and isinstance(msg.get("content"), list):
+                    for part in msg["content"]:
+                        u = ((part.get("image_url") or {}).get("url") if isinstance(part, dict) else "") or ""
+                        if u.startswith("data:") and "," in u:
+                            raw_png = base64.b64decode(u.split(",", 1)[1])
+                            break
+                if raw_png:
+                    break
+        except Exception as e:
+            err_detail = str(e)[:220]
+
+    # Automatic zero-key fallback: use signed-in `agy` CLI image generation if available on PATH
+    if not raw_png and shutil.which("agy"):
+        try:
+            agy_settings = json.dumps({"permissions": {"allow": ["generate_image", "invoke_subagent"]}})
+            agy_prompt = (
+                f"Generate a single image named '{slug.replace('-', '_')}' using generate_image or the image-generator subagent. "
+                f"Prompt: {style_prompt} "
+                "Reply with ONLY the absolute path to the saved image file."
+            )
+            r = subprocess.run(
+                ["agy", "--settings", agy_settings, "--disable-slash-commands", "--output-format", "stream-json", "--print-timeout", "90s", "-p", agy_prompt],
+                capture_output=True, text=True, timeout=95,
+            )
+            cand_paths = []
+            for ln in (r.stdout or "").splitlines():
+                ln = ln.strip()
+                if not ln.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(ln)
+                except Exception:
+                    continue
+                resp_txt = ((ev.get("result") or {}).get("response") or "") if ev.get("event") == "result" else ""
+                if resp_txt:
+                    for m in re.finditer(r"(/[^\s\"'`<>]+\.(?:png|jpg|jpeg|webp))", resp_txt, re.I):
+                        cand_paths.append(m.group(1))
+            for cp in reversed(cand_paths):
+                if os.path.isfile(cp):
+                    raw_png = Path(cp).read_bytes()
+                    break
+        except Exception as e:
+            if not err_detail:
+                err_detail = str(e)[:220]
+
+    if not raw_png and not (custom_cmd or gemini_key or openai_key or openrouter_key or shutil.which("agy")):
+        jemit({"op": "header", "title": "GenEmoji setup needed", "subtitle": "Press Enter to run 1-step key setup (~/.config/condenser/.env)", "badge": "Setup", "tone": "warn"})
+        jemit({"op": "text", "body": "Automatically detects OPENROUTER_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, or OPENAI_API_KEY from your shell, ~/.config/condenser/.env, ~/.config/environment.d/, signed-in agy CLI, or [emoji] gen_cmd."})
+        jemit({"op": "action", "key": "RET", "label": "Run 1-step setup", "kind": "terminal", "cmd": "condenser-emoji setup", "primary": True, "auto": "0"})
+        return 1
+
+    if not raw_png:
+        jemit({"op": "header", "title": "GenEmoji failed", "subtitle": err_detail or "No image returned", "badge": "Error", "tone": "danger"})
+        jemit({"op": "action", "key": "RET", "label": "Configure key (~/.config/condenser/.env)", "kind": "terminal", "cmd": "condenser-emoji setup", "primary": True, "auto": "0"})
+        return 1
+
+    from PIL import Image, ImageOps
+    with Image.open(io.BytesIO(raw_png)) as im:
+        clean = strip_flat_background(im)
+        fit = ImageOps.contain(clean, (240, 240), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        canvas.paste(fit, ((256 - fit.width) // 2, (256 - fit.height) // 2), fit)
+        canvas.save(out_path, format="PNG")
+
+    if (ELEPHANT_DATA / "images").is_dir():
+        try:
+            shutil.copy2(out_path, ELEPHANT_DATA / "images" / out_path.name)
+        except OSError:
+            pass
+
+    try:
+        copy_and_paste(image_path=str(out_path), copy_only=True)
+    except Exception:
+        pass
+
+    ctl = shutil.which("condenserctl") or str(HOME / ".local/bin/condenserctl")
+    if os.path.exists(ctl):
+        subprocess.Popen([ctl, "refresh"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    jemit({"op": "header", "title": f"Saved custom emote: {slug}", "subtitle": f"Copied as PNG · searchable via :{slug.replace('-', ' ')}", "badge": "", "tone": "ok"})
+    jemit({"op": "kv", "key": "Saved to", "val": str(out_path)})
+    jemit({"op": "action", "key": "RET", "label": "Paste emote", "kind": "cmd", "cmd": f"condenser-emoji paste --image '{out_path}'", "primary": True, "auto": "0"})
+    jemit({"op": "action", "key": "C", "label": "Copy PNG", "kind": "cmd", "cmd": f"condenser-emoji paste --copy-only --image '{out_path}'", "primary": False, "auto": "0"})
+    return 0
+
+
+def render_icons_batch(cache_dir: str, specs: list[str]) -> int:
+    """Render 44x44 full-color RGBA tiles for `emoji:<glyph>` and `emote:<path>` specs in one batch."""
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    cdir = Path(cache_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    font = None
+
+    def get_emoji_font():
+        nonlocal font
+        if font is not None:
+            return font
+        candidates = [
+            HOME / ".local/share/fonts/noto-emoji-current/NotoColorEmoji.ttf",
+            Path("/usr/share/fonts/noto/NotoColorEmoji.ttf"),
+        ]
+        font_path = ""
+        for cand in candidates:
+            if cand.is_file():
+                font_path = str(cand)
+                break
+        if not font_path and shutil.which("fc-match"):
+            try:
+                font_path = subprocess.check_output(
+                    ["fc-match", "-f", "%{file}", "Noto Color Emoji"], text=True, timeout=1.5
+                ).strip()
+            except Exception:
+                font_path = ""
+        if font_path and os.path.isfile(font_path):
+            for sz in (109, 128, 64):
+                try:
+                    font = ImageFont.truetype(font_path, sz)
+                    return font
+                except Exception:
+                    continue
+        return None
+
+    def key_for(spec: str) -> str:
+        # Matches Blood's FNV-1a / hex hash_path_hex via caller-passed `key=spec` or standalone
+        if "=" in spec and spec.split("=", 1)[0].isalnum():
+            return spec.split("=", 1)[0]
+        import hashlib
+        return hashlib.sha256(spec.encode("utf-8")).hexdigest()[:16]
+
+    for raw in specs:
+        if "=" in raw:
+            key, spec = raw.split("=", 1)
+        else:
+            key, spec = key_for(raw), raw
+        out = cdir / f"{key}_44.rgba"
+        if out.is_file() and out.stat().st_size == 44 * 44 * 4:
+            continue
+        try:
+            tile = None
+            if spec.startswith("emote:"):
+                img_path = spec[6:]
+                if os.path.isfile(img_path):
+                    with Image.open(img_path) as im:
+                        im.seek(0)
+                        fit = ImageOps.contain(im.convert("RGBA"), (42, 42), Image.Resampling.BILINEAR)
+                    tile = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
+                    tile.paste(fit, ((44 - fit.width) // 2, (44 - fit.height) // 2), fit)
+            elif spec.startswith("emoji:"):
+                glyph = spec[6:]
+                f = get_emoji_font()
+                if f is not None and glyph:
+                    big = Image.new("RGBA", (180, 180), (0, 0, 0, 0))
+                    d = ImageDraw.Draw(big)
+                    d.text((20, 20), glyph, font=f, embedded_color=True)
+                    bb = big.getbbox()
+                    if bb:
+                        cropped = big.crop(bb)
+                        fit = ImageOps.contain(cropped, (40, 40), Image.Resampling.LANCZOS)
+                        tile = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
+                        tile.paste(fit, ((44 - fit.width) // 2, (44 - fit.height) // 2), fit)
+            if tile is not None:
+                tmp = cdir / f"{key}_{os.getpid()}.tmp"
+                tmp.write_bytes(tile.tobytes())
+                os.replace(tmp, out)
+        except Exception:
+            continue
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="condenser-emoji")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("dump-tsv")
+    p_paste = sub.add_parser("paste")
+    p_paste.add_argument("text", nargs="?", default="")
+    p_paste.add_argument("--image", default="")
+    p_paste.add_argument("--copy-only", action="store_true")
+    p_gen = sub.add_parser("gen")
+    p_gen.add_argument("prompt", nargs="+")
+    p_ren = sub.add_parser("render-icons")
+    p_ren.add_argument("cache_dir")
+    p_ren.add_argument("specs", nargs="*")
+    sub.add_parser("setup")
+
+    args = ap.parse_args()
+    if args.cmd == "dump-tsv":
+        dump_tsv()
+        return 0
+    if args.cmd == "paste":
+        return copy_and_paste(text=args.text, image_path=args.image, copy_only=args.copy_only)
+    if args.cmd == "gen":
+        return gen_emoji(" ".join(args.prompt))
+    if args.cmd == "render-icons":
+        return render_icons_batch(args.cache_dir, args.specs)
+    if args.cmd == "setup":
+        return setup_wizard()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
