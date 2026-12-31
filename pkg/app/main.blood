@@ -996,6 +996,7 @@ pub fn main() -> u8 {
                                             s.voice_continuous = want_live
                                             s.voice_force_mode = 0u8
                                             s.voice_heard_speech = false
+                                            s.voice_speech_ticks = 0u64
                                             s.voice_silence_ticks = 0u64
                                             let _ = condenser.adapters.start_voice_dictation(s.home)
                                             s.voice_state = 1u8
@@ -1063,6 +1064,9 @@ pub fn main() -> u8 {
                                 if s.voice_state == 0u8 {
                                     s.voice_was_agent = (s.layout == .AgentCanvas) || s.query.trim().starts_with("?")
                                     s.voice_force_mode = 0u8
+                                    s.voice_heard_speech = false
+                                    s.voice_speech_ticks = 0u64
+                                    s.voice_silence_ticks = 0u64
                                     let _ = condenser.adapters.start_voice_dictation(s.home)
                                     s.voice_state = 1u8
                                     let init_bars: Vec<u64> = []
@@ -1078,21 +1082,31 @@ pub fn main() -> u8 {
                             } else if msg is .ToggleVoiceContinuous {
                                 s.voice_continuous = !s.voice_continuous
                                 s.voice_heard_speech = false
+                                s.voice_speech_ticks = 0u64
                                 s.voice_silence_ticks = 0u64
-                                s.toast = if s.voice_continuous { "Live call mode" } else { "" }
+                                s.toast = if s.voice_continuous {
+                                    if s.voice_force_mode == 2u8 { "Live Sky CUA" } else { "Live call mode" }
+                                } else { "" }
                                 if s.voice_state == 0u8 && s.layout == .VoicePill {
                                     let _ = condenser.adapters.start_voice_dictation(s.home)
                                     s.voice_state = 1u8
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .VoiceCommitMode(fm) {
-                                s.voice_force_mode = fm
-                                s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Sky CUA…" } else { "" }
-                                if s.voice_state == 1u8 {
+                                // Intuitive dual behavior:
+                                // - Pressed BEFORE speaking (<220ms speech): toggles armed mode (Sky / Copy) and keeps recording!
+                                // - Pressed AFTER speaking (>=220ms speech): stops recording now and routes straight to Sky / Copy!
+                                if s.voice_state == 1u8 && s.voice_speech_ticks >= 4u64 {
+                                    s.voice_force_mode = fm
                                     s.voice_heard_speech = false
+                                    s.voice_speech_ticks = 0u64
                                     s.voice_silence_ticks = 0u64
+                                    s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Sky CUA…" } else { "" }
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)
                                     s.voice_state = 2u8
+                                } else {
+                                    s.voice_force_mode = if s.voice_force_mode == fm { 0u8 } else { fm }
+                                    s.toast = if s.voice_force_mode == 2u8 { "Sky CUA armed" } else if s.voice_force_mode == 1u8 { "Copy armed" } else { "" }
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .TickVoiceWave {
@@ -1107,20 +1121,20 @@ pub fn main() -> u8 {
                                     while next_bars.len() < 27u64 { next_bars.push(8u64) }
                                     next_bars.push(lvl)
                                     s.voice_bars = move next_bars
-                                    // Silence-VAD auto-commit in persistent continuous voice mode!
-                                    if s.voice_continuous {
-                                        if lvl >= 18u64 {
-                                            s.voice_heard_speech = true
+                                    // Track speech energy in BOTH one-shot and continuous modes; auto-commit on silence in continuous mode!
+                                    if lvl >= 18u64 {
+                                        s.voice_heard_speech = true
+                                        s.voice_speech_ticks += 1u64
+                                        s.voice_silence_ticks = 0u64
+                                        if s.voice_continuous && !s.toast.is_empty() { s.toast = "" }
+                                    } else if s.voice_continuous && s.voice_heard_speech {
+                                        s.voice_silence_ticks += 1u64
+                                        if (s.voice_silence_ticks * 55u64) >= s.snap.voice.silence_ms {
+                                            s.voice_heard_speech = false
+                                            s.voice_speech_ticks = 0u64
                                             s.voice_silence_ticks = 0u64
-                                            if !s.toast.is_empty() { s.toast = "" }
-                                        } else if s.voice_heard_speech {
-                                            s.voice_silence_ticks += 1u64
-                                            if (s.voice_silence_ticks * 55u64) >= s.snap.voice.silence_ms {
-                                                s.voice_heard_speech = false
-                                                s.voice_silence_ticks = 0u64
-                                                let _ = condenser.adapters.stop_voice_dictation(s.home)
-                                                s.voice_state = 2u8
-                                            }
+                                            let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                            s.voice_state = 2u8
                                         }
                                     }
                                     if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
@@ -1131,8 +1145,11 @@ pub fn main() -> u8 {
                                     if done {
                                         let from_pill = s.layout == .VoicePill
                                         let force_mode = s.voice_force_mode
-                                        s.voice_force_mode = 0u8
+                                        if !s.voice_continuous { s.voice_force_mode = 0u8 }
                                         s.voice_state = 0u8
+                                        s.voice_heard_speech = false
+                                        s.voice_speech_ticks = 0u64
+                                        s.voice_silence_ticks = 0u64
                                         if !txt.is_empty() {
                                             let (clean_txt, is_q) = strip_voice_trailing_punct(txt)
                                             let norm_stop = condenser.index.normalize_words(clean_txt)
@@ -1143,6 +1160,7 @@ pub fn main() -> u8 {
                                                 s.toast = "Live call mode"
                                             } else if want_exit_call {
                                                 s.voice_continuous = false
+                                                s.voice_force_mode = 0u8
                                                 s.toast = ""
                                                 if is_daemon { visible = false; s.layout = .Minimal }
                                             } else {

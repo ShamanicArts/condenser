@@ -104,6 +104,7 @@ pub struct AppState {
     pub voice_continuous: bool = false
     pub voice_force_mode: u8 = 0u8     // 0=auto decision, 1=force copy, 2=force CUA
     pub voice_heard_speech: bool = false
+    pub voice_speech_ticks: u64 = 0u64
     pub voice_silence_ticks: u64 = 0u64
     pub voice_was_agent: bool = false
     pub last_voice_miss: str = ""
@@ -2368,7 +2369,15 @@ fn find_agent_control(ops: [condenser.contract.GenOp], target_ix: u64) -> Option
 fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
     let pill_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(16.0, 0.0) })
     let active_c = if s.voice_state == 1u8 {
-        if s.voice_continuous { p.emerald } else { p.red }
+        if s.voice_continuous {
+            p.emerald
+        } else if s.voice_force_mode == 2u8 {
+            p.primary
+        } else if s.voice_force_mode == 1u8 {
+            p.amber
+        } else {
+            p.red
+        }
     } else {
         p.primary
     }
@@ -2383,7 +2392,17 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
     let hint_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
     let toast_st = v.style(ui.Style { font: f_med(11.0), color: .Some(p.muted) })
     let state_lbl = if s.voice_state == 1u8 {
-        if s.voice_continuous { "Live" } else { "Listening" }
+        if s.voice_continuous {
+            if s.voice_force_mode == 2u8 { "Live · Sky" }
+            else if s.voice_force_mode == 1u8 { "Live · Copy" }
+            else { "Live" }
+        } else if s.voice_force_mode == 2u8 {
+            "Sky"
+        } else if s.voice_force_mode == 1u8 {
+            "Copy"
+        } else {
+            "Listening"
+        }
     } else {
         "Transcribing…"
     }
@@ -2419,7 +2438,16 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
             }
         }
         if s.voice_state == 1u8 {
-            v.text("ph", if s.voice_continuous { "Tab 1x · U cua · Esc" } else { "Tab live · U cua · C copy · ↵" }, hint_st)
+            let hint_txt = if s.voice_continuous {
+                "Speak · \"hang up\" or ^Super+M"
+            } else if s.voice_force_mode == 2u8 {
+                "Speak for Sky · Tab live · ↵"
+            } else if s.voice_force_mode == 1u8 {
+                "Speak to copy · ↵"
+            } else {
+                "U sky · C copy · Tab live · ↵"
+            }
+            v.text("ph", hint_txt, hint_st)
         }
     }
 }

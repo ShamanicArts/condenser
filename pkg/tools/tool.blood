@@ -157,7 +157,9 @@ pub fn contains_word_boundary(hay_lo: str, word_lo: str) -> bool {
     let m = word_lo.len()
     let i: u64 = 0u64
     while i + m <= n {
-        if hay_lo[i..(i + m)] == word_lo {
+        let j: u64 = 0u64
+        while j < m && hay_lo.byte(i + j) == word_lo.byte(j) { j += 1u64 }
+        if j == m {
             let left_ok = i == 0u64 || !is_alnum(hay_lo.byte(i - 1u64))
             let right_ok = (i + m) == n || !is_alnum(hay_lo.byte(i + m))
             if left_ok && right_ok { return true }

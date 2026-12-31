@@ -130,7 +130,56 @@ struct CuaTargetWin {
     has_wid: bool
 }
 
-fn resolve_cua_window(sock: str, goal: str, explicit_win: str) -> Option<CuaTargetWin> needs { std.sys.Process } {
+fn split_ascii_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        if is_alnum {
+            cur.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        } else if cur.len() > 0u64 {
+            let w = cur.to_str() ?? ""
+            if !w.is_empty() { out.push(move w) }
+            cur = std.bytes.Bytes.new()
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        let w = cur.to_str() ?? ""
+        if !w.is_empty() { out.push(move w) }
+    }
+    move out
+}
+
+fn load_cua_aliases(home: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if read_text_opt("$home/.cache/condenser/aliases.tsv") is .Some(raw) {
+        let lines = raw.split("\n")
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let cols = lines[i].split("\t")
+            if cols.len() >= 2u64 {
+                let sp = lower_ascii(cols[0].trim())
+                let tg = lower_ascii(cols[1].trim())
+                if !sp.is_empty() && !tg.is_empty() { out.push((move sp, move tg)) }
+            }
+            i += 1u64
+        }
+    }
+    move out
+}
+
+fn active_hypr_pid() -> i64 needs { std.sys.Process } {
+    let args: Vec<str> = ["activewindow", "-j"]
+    let (rc, out, _) = run_cmd("hyprctl", args.view_of(), 1200u64)
+    if rc != 0 || !out.trim().starts_with("{") { return 0i64 }
+    let cur = std.json.Cursor.new(std.bytes.of_str(out.trim()).view_of())
+    (try { cur.field("pid")?.as_i64()? } catch { _ => 0i64 })
+}
+
+fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Option<CuaTargetWin> needs { std.sys.Fs, std.sys.Process } {
     let raw = cua_call(sock, "list_windows", "{}")
     if !raw.starts_with("{") { return .None }
     let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
@@ -167,7 +216,28 @@ fn resolve_cua_window(sock: str, goal: str, explicit_win: str) -> Option<CuaTarg
         // FAIL CLOSED: never fall back to an unrelated window when an explicit target was requested!
         return .None
     }
+    // Pass 2: match app name, hyphen/dot app stem (e.g. "bb" -> "bb-desktop", "vivaldi" -> "vivaldi-snapshot"),
+    // or learned alias token mentioned in the goal!
     let gl = lower_ascii(goal)
+    let gwords = split_ascii_words(gl)
+    let aliases = load_cua_aliases(home)
+    let extra_words: Vec<str> = []
+    let gi: u64 = 0u64
+    while gi < gwords.len() {
+        let ai: u64 = 0u64
+        while ai < aliases.len() {
+            if aliases[ai].0 == gwords[gi] {
+                let tw = split_ascii_words(aliases[ai].1)
+                let ti: u64 = 0u64
+                while ti < tw.len() { extra_words.push(tw[ti].clone()); ti += 1u64 }
+            }
+            ai += 1u64
+        }
+        gi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < extra_words.len() { gwords.push(extra_words[ei].clone()); ei += 1u64 }
+
     let j2: u64 = 0u64
     while j2 < wins.len() {
         let al = lower_ascii(wins[j2].app_name)
@@ -177,7 +247,45 @@ fn resolve_cua_window(sock: str, goal: str, explicit_win: str) -> Option<CuaTarg
                 pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
             })
         }
+        let app_toks = split_ascii_words(al)
+        let wi: u64 = 0u64
+        while wi < gwords.len() {
+            let gw = gwords[wi]
+            // First segment of app_name (e.g. "bb" in "bb-desktop", "vivaldi" in "vivaldi-snapshot")
+            if !app_toks.is_empty() && gw.len() >= 2u64 && gw == app_toks[0] {
+                return .Some(CuaTargetWin {
+                    app_name: wins[j2].app_name.clone(), title: wins[j2].title.clone(),
+                    pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
+                })
+            }
+            // Any >=3-char segment of app_name (e.g. "firefox", "kitty", "rustcord")
+            let ti2: u64 = 1u64
+            while ti2 < app_toks.len() {
+                if app_toks[ti2].len() >= 3u64 && gw == app_toks[ti2] && app_toks[ti2] != "desktop" && app_toks[ti2] != "snapshot" && app_toks[ti2] != "app" {
+                    return .Some(CuaTargetWin {
+                        app_name: wins[j2].app_name.clone(), title: wins[j2].title.clone(),
+                        pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
+                    })
+                }
+                ti2 += 1u64
+            }
+            wi += 1u64
+        }
         j2 += 1u64
+    }
+    // Pass 3: no specific window was named in the goal -> target the currently active Hyprland window (still grant-gated!)
+    let apid = active_hypr_pid()
+    if apid > 0i64 {
+        let j3: u64 = 0u64
+        while j3 < wins.len() {
+            if wins[j3].pid == apid {
+                return .Some(CuaTargetWin {
+                    app_name: wins[j3].app_name.clone(), title: wins[j3].title.clone(),
+                    pid: wins[j3].pid, window_id: wins[j3].window_id, has_wid: wins[j3].has_wid,
+                })
+            }
+            j3 += 1u64
+        }
     }
     .None
 }
@@ -271,7 +379,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         return
     }
     let sock = std.sys.Env.var_non_empty("CUA_SOCKET") ?? "$home/.cache/cua-driver/cua-driver.sock"
-    let win = match resolve_cua_window(sock, goal, explicit_win) {
+    let win = match resolve_cua_window(home, sock, goal, explicit_win) {
         .Some(w) => move w
         .None => {
             let tgt = if explicit_win.is_empty() { goal.clone() } else { explicit_win.clone() }
@@ -322,6 +430,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         let b64 = (try { st_cur.field("screenshot_png_b64")?.as_str()? } catch { _ => "" })
         if b64.is_empty() { b64 = (try { st_cur.field("screenshot_base64")?.as_str()? } catch { _ => "" }) }
         let tree_raw = (try { st_cur.field("tree_markdown")?.as_str()? } catch { _ => "" })
+        let snap_id = (try { st_cur.field("snapshot_id")?.as_str()? } catch { _ => "" })
         let tree = if tree_raw.len() > 5500u64 { tree_raw[0u64..5500u64].clone() } else { move tree_raw }
         let sw = (try { st_cur.field("screenshot_width")?.as_u64()? } catch { _ => 1280u64 })
         let sh = (try { st_cur.field("screenshot_height")?.as_u64()? } catch { _ => 720u64 })
@@ -396,7 +505,12 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         }
         let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"background\"${wid_kv}"
         let ex = if akind == "click_token" {
-            let tok = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
+            let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
+            let tok = if !tok_raw.is_empty() && !tok_raw.contains(":") && !snap_id.is_empty() {
+                "${snap_id}:${tok_raw}"
+            } else {
+                move tok_raw
+            }
             cua_call(sock, "click", "{$base_kv,\"element_token\":\"${json_esc(tok)}\"}")
         } else if akind == "click" || akind == "double_click" || akind == "right_click" {
             let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
