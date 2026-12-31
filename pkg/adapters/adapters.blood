@@ -2705,17 +2705,42 @@ pub fn desktop_toast(title: str, body: str) needs { std.sys.Process } {
     let _ = run_detached("notify-send -t 2200 '$st' '$sb'")
 }
 
-/// Starts PipeWire mic recording via `scripts/condenser-dictate start`.
-pub fn start_voice_dictation(home: str) -> bool needs { std.sys.Process } {
-    let script = "$home/dev/condenser/scripts/condenser-dictate"
-    let state_dir = "$home/.cache/condenser/voice"
+fn resolve_dictate_script(home: str) -> str needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_link("/proc/self/exe")? }) is .Ok(exe) {
+        // Installed release layout: <release>/target/condenser -> <release>/scripts/condenser-dictate
+        let slash = exe.len()
+        let found_target: u64 = 0u64
+        let i = exe.len()
+        let seen: u64 = 0u64
+        while i > 0u64 {
+            if exe.byte(i - 1u64) == 47u8 {
+                seen += 1u64
+                if seen == 2u64 { found_target = i - 1u64; break }
+            }
+            i -= 1u64
+        }
+        let _ = slash
+        if found_target > 0u64 {
+            let cand = "${exe[0u64..found_target]}/scripts/condenser-dictate"
+            if std.sys.Fs.exists(cand) ?? false { return move cand }
+        }
+    }
+    let bin = "$home/.local/bin/condenser-dictate"
+    if std.sys.Fs.exists(bin) ?? false { return move bin }
+    "$home/dev/condenser/scripts/condenser-dictate"
+}
+
+/// Starts PipeWire mic recording via `condenser-dictate start`.
+pub fn start_voice_dictation(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = resolve_dictate_script(home).replace("'", "'\\''")
+    let state_dir = "$home/.cache/condenser/voice".replace("'", "'\\''")
     run_detached("'$script' start '$state_dir'")
 }
 
-/// Stops PipeWire mic recording and kicks off async `bb voice transcribe` (BB Codex voice).
-pub fn stop_voice_dictation(home: str) -> bool needs { std.sys.Process } {
-    let script = "$home/dev/condenser/scripts/condenser-dictate"
-    let state_dir = "$home/.cache/condenser/voice"
+/// Stops PipeWire mic recording and kicks off async transcription via `condenser-dictate stop`.
+pub fn stop_voice_dictation(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = resolve_dictate_script(home).replace("'", "'\\''")
+    let state_dir = "$home/.cache/condenser/voice".replace("'", "'\\''")
     run_detached("'$script' stop '$state_dir'")
 }
 

@@ -5,7 +5,7 @@ namespace condenser.tools
 // Replaces scripts/condenser-cua-bg with pure-Blood image/JSON/policy loop.
 // ---------------------------------------------------------------------------
 
-const CUA_SYSTEM_PROMPT: str = "You are Condenser's background-seat GUI action model. Given a user goal, previous step history, target window metadata, AT-SPI accessibility elements, and a window screenshot, output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. ALWAYS prefer action=\"click_token\" with an exact AT-SPI element_token when one matches. If destructive/irreversible, emit {\"action\":\"ask\",\"question\":\"...\"}. Valid actions: click_token, click, double_click, right_click, type, hotkey, scroll, done, ask."
+const CUA_SYSTEM_PROMPT: str = "You are Condenser's background-seat GUI action model. Given a user goal, previous step history, target window metadata, AT-SPI accessibility elements, and a window screenshot, output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. ALWAYS prefer {\"action\":\"click_token\",\"element_token\":\"...\",\"reason\":\"...\"} when an AT-SPI element_token matches. Other schemas: {\"action\":\"click\",\"x\":500,\"y\":500,\"reason\":\"...\"}, {\"action\":\"double_click\",\"x\":500,\"y\":500}, {\"action\":\"right_click\",\"x\":500,\"y\":500}, {\"action\":\"type\",\"text\":\"...\",\"enter\":false}, {\"action\":\"hotkey\",\"key\":\"Return\",\"modifiers\":[]}, {\"action\":\"scroll\",\"x\":500,\"y\":500,\"dx\":0,\"dy\":-3}, {\"action\":\"done\",\"reason\":\"concise report of what was seen or accomplished\"}, {\"action\":\"ask\",\"question\":\"...\"}. If destructive/irreversible, ALWAYS emit ask."
 
 fn cua_log(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
     let cdir = "$home/.cache/condenser"
@@ -237,9 +237,30 @@ fn prompt_grant_card(home: str, win: CuaTargetWin, goal: str, max_steps: u64, ex
     cua_log(home, "GRANT_REQUIRED app=${win.app_name} pid=${win.pid} job=$jid")
 }
 
-fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn strip_json_fences(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("```") {
+        let nl: u64 = 0u64
+        while nl < s.len() && s.byte(nl) != 10u8 { nl += 1u64 }
+        if nl + 1u64 < s.len() { s = s[(nl + 1u64)..s.len()].trim().clone() }
+        if s.ends_with("```") && s.len() >= 3u64 { s = s[0u64..(s.len() - 3u64)].trim().clone() }
+    }
+    move s
+}
+
+fn append_trajectory(home: str, line: str) needs { std.sys.Fs } {
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let tp = "$cdir/trajectories.jsonl"
+    let prev = read_text_opt(tp) ?? ""
+    let next = "${prev}${line}\n"
+    let _ = try { std.sys.Fs.write_atomic(tp, std.bytes.of_str(next).view_of())? }
+}
+
+fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     if is_dangerous_goal(goal) {
+        cua_log(home, "BLOCKED_DANGEROUS goal=$goal")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
         let ops: Vec<str> = [
             "{\"op\":\"header\",\"title\":\"Blocked destructive request\",\"subtitle\":\"\",\"badge\":\"Blocked\",\"tone\":\"danger\"}",
@@ -256,6 +277,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             let tgt = if explicit_win.is_empty() { goal.clone() } else { explicit_win.clone() }
             cua_log(home, "FAIL_CLOSED target not found: $tgt")
             cua_toast("Condenser", "Target window not found: $tgt", "3400")
+            if dry_run { println("{\"ok\":false,\"error\":\"Target window not found: ${json_esc(tgt)}\"}") }
             return
         }
     }
@@ -272,10 +294,13 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     if scope == "once" && !dry_run { consume_once_grant(home, win.app_name) }
     let api_key = load_openrouter_key(home)
     if api_key.is_empty() {
+        cua_log(home, "ERROR no OpenRouter API key")
         cua_toast("Condenser", "No OpenRouter API key configured", "3400")
+        if dry_run { println("{\"ok\":false,\"error\":\"No OpenRouter API key configured\"}") }
         return
     }
 
+    cua_log(home, "START app=${win.app_name} pid=${win.pid} scope=$scope dry_run=$dry_run model=$model goal=$goal")
     cua_toast("Condenser (${win.app_name})", goal, "2200")
     let session = "condenser-cua-${started_ns / 1_000_000i64}"
     let status_title = "Stopped before finishing (${win.app_name})"
@@ -284,12 +309,15 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     let step: u64 = 1u64
     while step <= max_steps {
         if is_cua_killed(home, started_ns) {
+            cua_log(home, "KILLED step=$step")
             cua_toast("Condenser", "Stopped at step $step", "2500")
             let _ = cua_call(sock, "end_session", "{\"session\":\"$session\"}")
             return
         }
         let wid_kv = if win.has_wid { ",\"window_id\":${win.window_id}" } else { "" }
+        let cap_t0 = std.sys.Clock.wall().ns
         let st_raw = cua_call(sock, "get_window_state", "{\"pid\":${win.pid}${wid_kv},\"session\":\"$session\",\"max_elements\":160,\"max_image_dimension\":1024}")
+        let cap_ms = (std.sys.Clock.wall().ns - cap_t0) / 1_000_000i64
         let st_cur = std.json.Cursor.new(std.bytes.of_str(st_raw).view_of())
         let b64 = (try { st_cur.field("screenshot_png_b64")?.as_str()? } catch { _ => "" })
         if b64.is_empty() { b64 = (try { st_cur.field("screenshot_base64")?.as_str()? } catch { _ => "" }) }
@@ -307,16 +335,31 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         let payload = "{\"model\":\"${json_esc(model)}\",\"temperature\":0.0,\"max_tokens\":180,\"response_format\":{\"type\":\"json_object\"},\"reasoning\":{\"effort\":\"none\"},\"messages\":[{\"role\":\"system\",\"content\":\"${json_esc(CUA_SYSTEM_PROMPT)}\"},{\"role\":\"user\",\"content\":$content_json}]}"
         let req_p = "$home/.cache/condenser/cua_req_${session}.json"
         let _ = try { std.sys.Fs.write_atomic(req_p, std.bytes.of_str(payload).view_of())? }
+        let vlm_t0 = std.sys.Clock.wall().ns
         let cargs: Vec<str> = ["-sSL", "--max-time", "30", "-H", "Authorization: Bearer $api_key", "-H", "Content-Type: application/json", "-d", "@$req_p", "https://openrouter.ai/api/v1/chat/completions"]
-        let (rc, resp, _) = run_cmd("curl", cargs.view_of(), 32_000u64)
+        let (rc, resp, se) = run_cmd("curl", cargs.view_of(), 32_000u64)
+        let vlm_ms = (std.sys.Clock.wall().ns - vlm_t0) / 1_000_000i64
         let _ = try { std.sys.Fs.remove(req_p)? }
         if rc != 0 || resp.trim().is_empty() {
+            cua_log(home, "ERROR vlm_curl rc=$rc err=${se.trim()}")
             cua_toast("Condenser", "CUA VLM request failed", "3000")
+            if dry_run { println("{\"ok\":false,\"error\":\"VLM request failed (rc=$rc)\"}") }
             break
         }
         let rcur = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
-        let act_raw = (try { rcur.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? } catch { _ => "" }).trim().clone()
-        if !act_raw.starts_with("{") { break }
+        let raw_content = (try { rcur.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? } catch { _ => "" })
+        let act_raw = strip_json_fences(raw_content)
+        if !act_raw.starts_with("{") {
+            let err_v = (try { rcur.field("error")?.field("message")?.as_str()? } catch { _ => resp[0u64..(if resp.len() > 220u64 { 220u64 } else { resp.len() })].clone() })
+            cua_log(home, "ERROR vlm_non_json=$err_v")
+            if dry_run { println("{\"ok\":false,\"error\":\"${json_esc(err_v)}\"}") }
+            break
+        }
+        cua_log(home, "STEP $step cap=${cap_ms}ms vlm=${vlm_ms}ms jpg_b64=${jpg_b64.len()} act=$act_raw")
+        if !dry_run {
+            let ts_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+            append_trajectory(home, "{\"ts\":$ts_s,\"source\":\"condenser-cua\",\"app\":\"${json_esc(win.app_name)}\",\"title\":\"${json_esc(win.title)}\",\"goal\":\"${json_esc(goal)}\",\"model\":\"${json_esc(model)}\",\"capture_ms\":$cap_ms,\"latency_ms\":$vlm_ms,\"action\":$act_raw}")
+        }
         let acur = std.json.Cursor.new(std.bytes.of_str(act_raw).view_of())
         let akind = (try { acur.field("action")?.as_str()? } catch { _ => "" })
         let reason = (try { acur.field("reason")?.as_str()? } catch { _ => "" })
@@ -329,6 +372,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if akind == "done" {
             status_title = "Done (${win.app_name})"
             final_msg = if reason.is_empty() { "Completed on ${win.app_name}" } else { reason.clone() }
+            if dry_run { println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}") }
             break
         }
         if akind == "ask" || is_dangerous_goal("$akind $txt_a $reason") {
@@ -340,12 +384,14 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
                 "{\"op\":\"done\",\"toast\":\"\"}",
             ]
             push_cua_widget(home, ops.view_of())
+            if dry_run { println("{\"ok\":true,\"dry_run\":true,\"ask\":\"${json_esc(msg)}\",\"action\":$act_raw}") }
             let _ = cua_call(sock, "end_session", "{\"session\":\"$session\"}")
             return
         }
         if dry_run {
             status_title = "Preview only (${win.app_name})"
             final_msg = "Step $step: $akind — $reason"
+            println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}")
             break
         }
         let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"background\"${wid_kv}"
@@ -367,6 +413,13 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
                 let _ = cua_call(sock, "press_key", "{$base_kv,\"key\":\"Return\"}")
             }
             move r1
+        } else if akind == "hotkey" {
+            let hk = (try { acur.field("key")?.as_str()? } catch { _ => "" })
+            if hk.is_empty() {
+                "{\"ok\":false,\"error\":\"hotkey missing key\"}"
+            } else {
+                cua_call(sock, "press_key", "{$base_kv,\"key\":\"${json_esc(hk)}\"}")
+            }
         } else if akind == "scroll" {
             let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
             let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
@@ -378,6 +431,25 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         } else {
             "{\"blocked_unsupported_action\":\"${json_esc(akind)}\"}"
         }
+        cua_log(home, "EXEC $step: $ex")
+        let ex_cur = std.json.Cursor.new(std.bytes.of_str(ex).view_of())
+        let ex_err = (try { ex_cur.field("error")?.as_str()? } catch { _ => "" })
+        if ex_err.is_empty() {
+            ex_err = (try { ex_cur.field("message")?.as_str()? } catch { _ => "" })
+        }
+        let ex_ok = (try { ex_cur.field("ok")?.as_bool()? } catch { _ => true })
+        if !ex_ok || !ex_err.is_empty() {
+            let emsg = if !ex_err.is_empty() { move ex_err } else { ex.clone() }
+            status_title = "Background input unavailable (${win.app_name})"
+            final_msg = emsg.clone()
+            let ops: Vec<str> = [
+                "{\"op\":\"header\",\"title\":\"Background input failed (${json_esc(win.app_name)})\",\"subtitle\":\"\",\"badge\":\"Error\",\"tone\":\"warn\"}",
+                "{\"op\":\"text\",\"body\":\"${json_esc(emsg)}\"}",
+                "{\"op\":\"done\",\"toast\":\"\"}",
+            ]
+            push_cua_widget(home, ops.view_of())
+            break
+        }
         hist = "${hist}step $step: $act_raw -> $ex\n"
         let sargs: Vec<str> = ["0.28"]
         let _ = run_cmd("sleep", sargs.view_of(), 500u64)
@@ -387,7 +459,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     cua_toast(status_title, final_msg, "3400")
 }
 
-pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let goal = ""
     let explicit_win = ""
     let max_steps: u64 = 4u64

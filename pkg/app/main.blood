@@ -4,6 +4,9 @@ namespace condenser.app
 // Condenser — Native Vulkan / Wayland Layer-Shell Host & Resident Daemon (0.0.x)
 // ---------------------------------------------------------------------------
 
+const WIN_MAIN: u8 = 0u8
+const WIN_LIVE_PILL: u8 = 1u8
+
 @repr(C, nopad) @derive(Copy)
 struct WaylandLayerRequest {
     layer: u32
@@ -77,10 +80,10 @@ fn layer_request_for_state(s: condenser.views.AppState) -> WaylandLayerRequest {
         }
         let kb: u32 = if s.snap.pill.keyboard == "none" {
             0u32
-        } else if s.snap.pill.keyboard == "exclusive" {
-            1u32
-        } else {
+        } else if s.voice_continuous {
             2u32
+        } else {
+            1u32
         }
         return WaylandLayerRequest {
             layer: 3u32,
@@ -143,7 +146,7 @@ fn layout_size(s: condenser.views.AppState) -> ui.Size {
                 ui.Size { w: 680.0, h: 290.0 }
             }
         }
-        .VoicePill => ui.Size { w: 480.0, h: 68.0 }
+        .VoicePill => ui.Size { w: 540.0, h: 64.0 }
         _ => ui.Size { w: 740.0, h: 468.0 }
     }
 }
@@ -603,7 +606,7 @@ pub fn main() -> u8 {
         let is_windowed = mode == "window"
 
         provide { ui.WindowHost, CondenserWaylandLayer } {
-            let r = ui.app.Runner.open<ui.app.Main, condenser.views.Msg>()
+            let r = ui.app.Runner.open<u8, condenser.views.Msg>()
             defer {
                 r.close()
                 if move ctrl_listener is .Some(lfd) {
@@ -617,6 +620,8 @@ pub fn main() -> u8 {
             let visible = start_visible
             let opened = false
             let fonts_bound = false
+            let live_pill_open = false
+            let live_pill_fonts = false
             let need_focus = start_visible
             let pending_focus_win: str = ""
             let pending_paste_emoji: str = ""
@@ -653,9 +658,11 @@ pub fn main() -> u8 {
                 let win_theme = if is_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
                 let sz = layout_size(s)
                 let close_pol = if is_daemon { ui.app.ClosePolicy.Hide } else { ui.app.ClosePolicy.Close }
+                let use_live_pill = !is_windowed && visible && s.layout == .VoicePill && s.voice_continuous
+                let main_vis = visible && !use_live_pill
                 let spec = if is_windowed {
                     ui.app.WindowSpec {
-                        kind: .Standard { initial_size: sz, close: close_pol, visible },
+                        kind: .Standard { initial_size: sz, close: close_pol, visible: main_vis },
                         theme: win_theme,
                     }
                 } else {
@@ -664,18 +671,37 @@ pub fn main() -> u8 {
                             size: sz,
                             focus: ui.PanelFocus.Activating,
                             close: close_pol,
-                            visible,
+                            visible: main_vis,
                         },
                         theme: win_theme,
                     }
                 }
-                r.sh.window_with(ui.app.MAIN, "Condenser", spec)
-                if !opened && !is_windowed {
+                r.sh.window_with(WIN_MAIN, "Condenser", spec)
+                if use_live_pill {
+                    let live_spec = ui.app.WindowSpec {
+                        kind: .FloatingPanel {
+                            size: sz,
+                            focus: ui.PanelFocus.NonActivating,
+                            close: close_pol,
+                            visible: true,
+                        },
+                        theme: win_theme,
+                    }
+                    r.sh.window_with(WIN_LIVE_PILL, "Condenser Live", live_spec)
+                }
+                if (!opened && !is_windowed) || (use_live_pill && !live_pill_open) {
                     CondenserWaylandLayer.stage([layer_request_for_state(s)])
                     defer CondenserWaylandLayer.stage([])
                     r.reconcile_windows()
                 } else {
                     r.reconcile_windows()
+                }
+                live_pill_open = r.is_open(WIN_LIVE_PILL)
+                if live_pill_open && !live_pill_fonts {
+                    let _ = r.with_window(WIN_LIVE_PILL, |mut sh| { register_fonts(mut sh) })
+                    live_pill_fonts = true
+                } else if !live_pill_open {
+                    live_pill_fonts = false
                 }
 
                 // Dispatch queued FocusWindow / PasteEmoji AFTER layer-shell panel unmaps so the target app has focus!
@@ -701,16 +727,16 @@ pub fn main() -> u8 {
                 }
 
                 if !opened {
-                    if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+                    if !r.is_open(WIN_MAIN) { clean = true; return 2u8 }
                     opened = true
                 }
                 if !fonts_bound {
-                    let _ = r.with_window(ui.app.MAIN, |mut sh| { register_fonts(mut sh) })
+                    let _ = r.with_window(WIN_MAIN, |mut sh| { register_fonts(mut sh) })
                     fonts_bound = true
                 }
                 if need_focus && visible && s.layout != .AgentCanvas {
                     need_focus = false
-                    let _ = r.send(mut s, ui.app.MAIN, condenser.views.Msg.FocusSearch, |mut st, move m, mut sink| {
+                    let _ = r.send(mut s, WIN_MAIN, condenser.views.Msg.FocusSearch, |mut st, move m, mut sink| {
                         let _ = st; let _ = m
                         sink.focus(condenser.views.search_field_id())
                     })
@@ -758,7 +784,7 @@ pub fn main() -> u8 {
                         let _ = s.gif_thumbs_tried.insert(gp.clone())
                         if condenser.adapters.read_cached_gif_thumb_rgba(gp) is .Some(rgba) {
                             let gid = ui.ImageId.none()
-                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                            let _ = r.with_window(WIN_MAIN, |mut sh| {
                                 gid = sh.upload_image(rgba.view_of(), condenser.adapters.GIF_TILE_W, condenser.adapters.GIF_TILE_H)
                             })
                             if !gid.is_none() {
@@ -823,7 +849,7 @@ pub fn main() -> u8 {
                         }
                         if move rgba_opt is .Some(rgba) {
                             let uploaded = ui.ImageId.none()
-                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                            let _ = r.with_window(WIN_MAIN, |mut sh| {
                                 uploaded = sh.upload_image(rgba.view_of(), 44u64, 44u64)
                             })
                             if !uploaded.is_none() {
@@ -845,7 +871,7 @@ pub fn main() -> u8 {
                         if condenser.adapters.read_cached_media_preview_rgba(vp, home) is .Some(rgba) {
                             let prev = s.thumb_id
                             let new_id = ui.ImageId.none()
-                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                            let _ = r.with_window(WIN_MAIN, |mut sh| {
                                 new_id = sh.replace_image(prev, rgba.view_of(), 448u64, 270u64)
                             })
                             s.thumb_id = new_id
@@ -871,7 +897,7 @@ pub fn main() -> u8 {
                     }
                 }
                 if uploaded_any {
-                    r.invalidate(ui.app.MAIN)
+                    r.invalidate(WIN_MAIN)
                 }
 
                 let pump = r.begin_pre_shell()
@@ -968,6 +994,7 @@ pub fn main() -> u8 {
                                             s.toast = ""
                                             s.voice_was_agent = false
                                             s.voice_continuous = want_live
+                                            s.voice_force_mode = 0u8
                                             s.voice_heard_speech = false
                                             s.voice_silence_ticks = 0u64
                                             let _ = condenser.adapters.start_voice_dictation(s.home)
@@ -1035,6 +1062,7 @@ pub fn main() -> u8 {
                             } else if msg is .ToggleVoice {
                                 if s.voice_state == 0u8 {
                                     s.voice_was_agent = (s.layout == .AgentCanvas) || s.query.trim().starts_with("?")
+                                    s.voice_force_mode = 0u8
                                     let _ = condenser.adapters.start_voice_dictation(s.home)
                                     s.voice_state = 1u8
                                     let init_bars: Vec<u64> = []
@@ -1047,6 +1075,26 @@ pub fn main() -> u8 {
                                     s.voice_state = 2u8
                                     s.toast = ""
                                 }
+                            } else if msg is .ToggleVoiceContinuous {
+                                s.voice_continuous = !s.voice_continuous
+                                s.voice_heard_speech = false
+                                s.voice_silence_ticks = 0u64
+                                s.toast = if s.voice_continuous { "Live call mode" } else { "" }
+                                if s.voice_state == 0u8 && s.layout == .VoicePill {
+                                    let _ = condenser.adapters.start_voice_dictation(s.home)
+                                    s.voice_state = 1u8
+                                }
+                                if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
+                            } else if msg is .VoiceCommitMode(fm) {
+                                s.voice_force_mode = fm
+                                s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Sky CUA…" } else { "" }
+                                if s.voice_state == 1u8 {
+                                    s.voice_heard_speech = false
+                                    s.voice_silence_ticks = 0u64
+                                    let _ = condenser.adapters.stop_voice_dictation(s.home)
+                                    s.voice_state = 2u8
+                                }
+                                if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .TickVoiceWave {
                                 if s.voice_state == 1u8 {
                                     let lvl = condenser.adapters.sample_voice_level(s.home)
@@ -1064,6 +1112,7 @@ pub fn main() -> u8 {
                                         if lvl >= 18u64 {
                                             s.voice_heard_speech = true
                                             s.voice_silence_ticks = 0u64
+                                            if !s.toast.is_empty() { s.toast = "" }
                                         } else if s.voice_heard_speech {
                                             s.voice_silence_ticks += 1u64
                                             if (s.voice_silence_ticks * 55u64) >= s.snap.voice.silence_ms {
@@ -1074,18 +1123,27 @@ pub fn main() -> u8 {
                                             }
                                         }
                                     }
+                                    if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                                 }
                             } else if msg is .PollVoice {
                                 if s.voice_state == 2u8 {
                                     let (done, txt, err) = condenser.adapters.poll_voice_dictation(s.home)
                                     if done {
                                         let from_pill = s.layout == .VoicePill
+                                        let force_mode = s.voice_force_mode
+                                        s.voice_force_mode = 0u8
                                         s.voice_state = 0u8
                                         if !txt.is_empty() {
                                             let (clean_txt, is_q) = strip_voice_trailing_punct(txt)
                                             let norm_stop = condenser.index.normalize_words(clean_txt)
-                                            if s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close") {
+                                            let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode" || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
+                                            let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up" || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close")
+                                            if want_enter_call {
+                                                s.voice_continuous = true
+                                                s.toast = "Live call mode"
+                                            } else if want_exit_call {
                                                 s.voice_continuous = false
+                                                s.toast = ""
                                                 if is_daemon { visible = false; s.layout = .Minimal }
                                             } else {
                                             let dec = condenser.decision.decide(
@@ -1102,15 +1160,23 @@ pub fn main() -> u8 {
                                                 s.brain_global,
                                                 s.brain_query,
                                             )
+                                            let eff_verdict = if force_mode == 1u8 {
+                                                condenser.decision.Verdict.CopyTranscript
+                                            } else if force_mode == 2u8 && dec.verdict != .BlockIrreversible {
+                                                condenser.decision.Verdict.RunBackgroundCua
+                                            } else {
+                                                dec.verdict
+                                            }
+                                            let keep_live = s.voice_continuous && from_pill
                                             condenser.adapters.log_interaction(
                                                 s.home,
                                                 if from_pill { "voice_pill" } else { "voice_bar" },
                                                 txt,
-                                                "${dec.verdict}",
+                                                "${eff_verdict}",
                                                 dec.reason,
                                                 dec.target_text,
                                             )
-                                            if dec.verdict == .LearnAlias {
+                                            if eff_verdict == .LearnAlias {
                                                 let parts = dec.target_text.split("|")
                                                 if parts.len() >= 2u64 {
                                                     let sp = parts[0].trim().clone()
@@ -1120,25 +1186,25 @@ pub fn main() -> u8 {
                                                     condenser.adapters.desktop_toast("Condenser", "Learned: $sp → $tg")
                                                     s.toast = "Learned: $sp → $tg"
                                                 }
-                                                if from_pill && is_daemon {
+                                                if from_pill && is_daemon && !keep_live {
                                                     visible = false
                                                     s.layout = .Minimal
                                                 }
-                                            } else if dec.verdict == .CopyTranscript {
-                                                let body = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                            } else if eff_verdict == .CopyTranscript {
+                                                let body = if force_mode == 1u8 || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.toast = condenser.adapters.copy_transcript_to_clipboard(body)
-                                                if from_pill && is_daemon {
+                                                if from_pill && is_daemon && !keep_live {
                                                     visible = false
                                                     s.layout = .Minimal
                                                 }
-                                            } else if dec.verdict == .SaveVoiceNote {
+                                            } else if eff_verdict == .SaveVoiceNote {
                                                 let note_body = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.toast = condenser.adapters.save_voice_note(s.home, note_body)
-                                                if from_pill && is_daemon {
+                                                if from_pill && is_daemon && !keep_live {
                                                     visible = false
                                                     s.layout = .Minimal
                                                 }
-                                            } else if dec.verdict == .AutoExecute && (dec.matched_action is .Some(mact)) {
+                                            } else if eff_verdict == .AutoExecute && (dec.matched_action is .Some(mact)) {
                                                 // High-confidence ReadOnly/Reversible action -> execute in <5ms, ZERO LLM!
                                                 if dec.matched_item_ix is .Some(bix) {
                                                     if bix < s.snap.items.len() {
@@ -1146,9 +1212,11 @@ pub fn main() -> u8 {
                                                     }
                                                 }
                                                 if mact.kind == .BrowseDir {
+                                                    s.voice_continuous = false
                                                     open_folder_into_state(mut s, mact.target)
                                                     s.toast = ""
                                                 } else if mact.kind == .OpenSlots {
+                                                    s.voice_continuous = false
                                                     s.slot_bar = condenser.views.make_slot_bar(mact.target, s.snap)
                                                     s.layout = .InlineSlots
                                                     s.split_tab = 0u8
@@ -1159,6 +1227,7 @@ pub fn main() -> u8 {
                                                 } else if mact.kind == .RunConfigured {
                                                     if find_configured_action(s.snap, mact.target) is .Some(ca) {
                                                         if ca.mode == "widget" || ca.mode == "agent" {
+                                                            s.voice_continuous = false
                                                             s.agent_prompt = ca.title.clone()
                                                             s.agent_route = ""
                                                             s.widget_sel_ix = 0u64
@@ -1174,10 +1243,12 @@ pub fn main() -> u8 {
                                                             s.query = ""
                                                             s.toast = ""
                                                         } else {
-                                                            let delay_f = ca.id.starts_with("focus-")
+                                                            let delay_f = !keep_live && ca.id.starts_with("focus-")
                                                             let empty_slots: Vec<condenser.contract.Slot> = []
                                                             let _ = condenser.adapters.run_configured_action_detached(s.home, ca.id, empty_slots.view_of(), "", false, delay_f)
-                                                            if is_daemon {
+                                                            if keep_live {
+                                                                s.toast = ca.title.clone()
+                                                            } else if is_daemon {
                                                                 visible = false
                                                                 s.split_tab = 0u8
                                                                 s.query = ""
@@ -1190,7 +1261,10 @@ pub fn main() -> u8 {
                                                         }
                                                     }
                                                 } else if mact.kind == .FocusWindow {
-                                                    if is_daemon {
+                                                    if keep_live {
+                                                        let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
+                                                        s.toast = "Focused"
+                                                    } else if is_daemon {
                                                         pending_focus_win = mact.target.clone()
                                                         visible = false
                                                         s.split_tab = 0u8
@@ -1204,7 +1278,9 @@ pub fn main() -> u8 {
                                                     }
                                                 } else {
                                                     let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
-                                                    if is_daemon {
+                                                    if keep_live {
+                                                        s.toast = if mact.label.is_empty() { "Done" } else { mact.label.clone() }
+                                                    } else if is_daemon {
                                                         visible = false
                                                         s.split_tab = 0u8
                                                         s.query = ""
@@ -1215,22 +1291,24 @@ pub fn main() -> u8 {
                                                         sink.quit()
                                                     }
                                                 }
-                                            } else if dec.verdict == .RunBackgroundCua {
-                                                // Background Computer Use: immediately hide Condenser and run detached
+                                            } else if eff_verdict == .RunBackgroundCua {
+                                                // Background Computer Use: detached runner; keep live pill if in Call Mode
                                                 let cands = collect_top_candidates(s, clean_txt)
                                                 let _ = condenser.adapters.write_handoff_packet(
                                                     s.home,
                                                     if from_pill { "voice_pill" } else { "voice_bar" },
                                                     clean_txt,
-                                                    "${dec.verdict}",
+                                                    "${eff_verdict}",
                                                     "${dec.blast}",
                                                     dec.confidence,
                                                     dec.reason,
                                                     cands.view_of(),
                                                 )
-                                                let body_cua = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                let body_cua = if force_mode == 2u8 || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 condenser.adapters.start_background_cua(s.home, body_cua)
-                                                if is_daemon {
+                                                if keep_live {
+                                                    s.toast = "Sky CUA running"
+                                                } else if is_daemon {
                                                     visible = false
                                                     s.split_tab = 0u8
                                                     s.query = ""
@@ -1240,7 +1318,8 @@ pub fn main() -> u8 {
                                                 } else {
                                                     sink.quit()
                                                 }
-                                            } else if dec.verdict == .OpenBbSlots {
+                                            } else if eff_verdict == .OpenBbSlots {
+                                                s.voice_continuous = false
                                                 s.slot_bar = condenser.views.make_slot_bar("bb", s.snap)
                                                 s.layout = .InlineSlots
                                                 s.split_tab = 0u8
@@ -1248,7 +1327,8 @@ pub fn main() -> u8 {
                                                 s.slot_choice_ix = 0u64
                                                 s.toast = ""
                                                 need_focus = true
-                                            } else if dec.verdict == .ShowMatches && !s.voice_was_agent {
+                                            } else if eff_verdict == .ShowMatches && !s.voice_was_agent {
+                                                s.voice_continuous = false
                                                 let search_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.last_voice_miss = search_q.clone()
                                                 s.layout = .Minimal
@@ -1259,13 +1339,14 @@ pub fn main() -> u8 {
                                                 need_focus = true
                                             } else {
                                                 // OpenWidget / BlockIrreversible / EscalateAgent -> request-scoped handoff!
+                                                s.voice_continuous = false
                                                 let prompt_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 let cands = collect_top_candidates(s, clean_txt)
                                                 let hp = condenser.adapters.write_handoff_packet(
                                                     s.home,
                                                     if from_pill { "voice_pill" } else { "voice_bar" },
                                                     clean_txt,
-                                                    "${dec.verdict}",
+                                                    "${eff_verdict}",
                                                     "${dec.blast}",
                                                     dec.confidence,
                                                     dec.reason,
@@ -1280,11 +1361,12 @@ pub fn main() -> u8 {
                                                 ]
                                                 s.agent_stream_path = condenser.adapters.start_agent_stream(prompt_q, s.home, hp)
                                                 s.agent_streaming = true
-                                                s.agent_auto_fired = dec.verdict == .BlockIrreversible
+                                                s.agent_auto_fired = eff_verdict == .BlockIrreversible
                                                 s.layout = .AgentCanvas
                                                 s.split_tab = 0u8
                                                 s.query = ""
-                                                s.toast = if dec.verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                                s.toast = if eff_verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
                                             }
                                             // Keep persistent continuous pill listening if we didn't switch into a full interactive view!
                                             if s.voice_continuous && s.layout == .VoicePill && visible {
@@ -1293,7 +1375,7 @@ pub fn main() -> u8 {
                                                 let _ = condenser.adapters.start_voice_dictation(s.home)
                                                 s.voice_state = 1u8
                                             }
-                                            }
+                                            if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                                         } else {
                                             s.toast = if err.is_empty() { "No speech detected" } else { "Voice error: $err" }
                                             if s.voice_continuous && s.layout == .VoicePill && visible && err.is_empty() {
@@ -1306,6 +1388,7 @@ pub fn main() -> u8 {
                                                 visible = false
                                                 s.layout = .Minimal
                                             }
+                                            if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                                         }
                                     }
                                 }
@@ -1320,7 +1403,7 @@ pub fn main() -> u8 {
                                     let v_start = s.scroll_row * cols
                                     let v_end_raw = v_start + (cols * 2u64)
                                     let v_end = if v_end_raw < s.gif_items.len() { v_end_raw } else { s.gif_items.len() }
-                                    let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                    let _ = r.with_window(WIN_MAIN, |mut sh| {
                                         let gi = if v_start < s.gif_items.len() { v_start } else { 0u64 }
                                         while gi < v_end {
                                             let gp = s.gif_items[gi].path
@@ -1352,7 +1435,7 @@ pub fn main() -> u8 {
                                         }
                                     })
                                     if swapped {
-                                        r.invalidate(ui.app.MAIN)
+                                        r.invalidate(WIN_MAIN)
                                     }
                                 }
                             } else if msg is .PollGif {
@@ -1364,7 +1447,7 @@ pub fn main() -> u8 {
                                         s.gif_loading = false
                                         s.gif_loading_ticks = 0u64
                                         condenser.views.refresh_visible(mut s)
-                                        r.invalidate(ui.app.MAIN)
+                                        r.invalidate(WIN_MAIN)
                                     } else if s.gif_loading_ticks > 80u64 {
                                         s.gif_loading = false
                                         s.gif_loading_ticks = 0u64
@@ -1382,7 +1465,7 @@ pub fn main() -> u8 {
                                     } else if condenser.adapters.read_cached_media_preview_rgba(cur_vp, s.home) is .Some(rgba) {
                                         let prev = s.thumb_id
                                         let new_id = ui.ImageId.none()
-                                        let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                        let _ = r.with_window(WIN_MAIN, |mut sh| {
                                             new_id = sh.replace_image(prev, rgba.view_of(), 448u64, 270u64)
                                         })
                                         s.thumb_id = new_id
@@ -1391,7 +1474,7 @@ pub fn main() -> u8 {
                                         s.thumb_loading_path = ""
                                         s.thumb_loading_file = ""
                                         s.thumb_loading_ticks = 0u64
-                                        r.invalidate(ui.app.MAIN)
+                                        r.invalidate(WIN_MAIN)
                                     } else if s.thumb_loading_ticks > 140u64 {
                                         s.thumb_loading_path = ""
                                         s.thumb_loading_file = ""
@@ -1473,6 +1556,7 @@ pub fn main() -> u8 {
                                 }
                                 s.voice_state = 0u8
                                 s.voice_continuous = false
+                                s.voice_force_mode = 0u8
                                 if is_daemon {
                                     visible = false
                                     s.split_tab = 0u8
@@ -1778,7 +1862,7 @@ pub fn main() -> u8 {
                                         if condenser.adapters.read_cached_media_preview_rgba(vp2, s.home) is .Some(rgba2) {
                                             let prev2 = s.thumb_id
                                             let new_id2 = ui.ImageId.none()
-                                            let _ = r.with_window(ui.app.MAIN, |mut sh| {
+                                            let _ = r.with_window(WIN_MAIN, |mut sh| {
                                                 new_id2 = sh.replace_image(prev2, rgba2.view_of(), 448u64, 270u64)
                                             })
                                             s.thumb_id = new_id2

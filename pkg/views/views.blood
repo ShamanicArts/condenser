@@ -38,6 +38,8 @@ pub enum Msg {
     PollGif
     TickGifAnim
     ToggleVoice
+    ToggleVoiceContinuous
+    VoiceCommitMode(u8)     // 1=copy transcript, 2=send to background CUA
     PollVoice
     TickVoiceWave
     WidgetControlStep(i64)
@@ -100,6 +102,7 @@ pub struct AppState {
     pub theme_ix: u64 = 0u64
     pub voice_state: u8 = 0u8          // 0=idle, 1=recording mic, 2=transcribing
     pub voice_continuous: bool = false
+    pub voice_force_mode: u8 = 0u8     // 0=auto decision, 1=force copy, 2=force CUA
     pub voice_heard_speech: bool = false
     pub voice_silence_ticks: u64 = 0u64
     pub voice_was_agent: bool = false
@@ -2378,40 +2381,45 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
         color: .Some(active_c),
     })
     let hint_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
+    let toast_st = v.style(ui.Style { font: f_med(11.0), color: .Some(p.muted) })
     let state_lbl = if s.voice_state == 1u8 {
         if s.voice_continuous { "Live" } else { "Listening" }
     } else {
         "Transcribing…"
     }
 
-    v.row("vpill", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0, style: pill_st }) { mut v =>
-        v.row("pl", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+    v.row("vpill", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: pill_st }) { mut v =>
+        v.row("pl", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.rect("pd", ui.Box { w: ui.Sizing.fixed(9.0), h: ui.Sizing.fixed(9.0), style: dot_st })
             v.text("pt", state_lbl, lbl_st)
         }
-        v.row("pwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
-            let n = if s.voice_bars.is_empty() { 28u64 } else { s.voice_bars.len() }
-            let bi: u64 = 0u64
-            while bi < n {
-                let lvl = if bi < s.voice_bars.len() { s.voice_bars[bi] } else { 10u64 }
-                let bh_raw = (lvl.to_f32() / 100.0) * 28.0
-                let bh = if bh_raw < 4.0 { 4.0 } else { bh_raw }
-                let bar_c = if s.voice_state == 2u8 {
-                    p.primary
-                } else if lvl >= 72u64 {
-                    active_c
-                } else if lvl >= 32u64 {
-                    p.primary
-                } else {
-                    p.muted
+        if s.voice_continuous && !s.toast.is_empty() && s.voice_state == 1u8 && !s.voice_heard_speech {
+            v.text("ptoast", s.toast, toast_st)
+        } else {
+            v.row("pwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+                let n = if s.voice_bars.is_empty() { 24u64 } else if s.voice_bars.len() > 24u64 { 24u64 } else { s.voice_bars.len() }
+                let bi: u64 = 0u64
+                while bi < n {
+                    let lvl = if bi < s.voice_bars.len() { s.voice_bars[bi] } else { 10u64 }
+                    let bh_raw = (lvl.to_f32() / 100.0) * 28.0
+                    let bh = if bh_raw < 4.0 { 4.0 } else { bh_raw }
+                    let bar_c = if s.voice_state == 2u8 {
+                        p.primary
+                    } else if lvl >= 72u64 {
+                        active_c
+                    } else if lvl >= 32u64 {
+                        p.primary
+                    } else {
+                        p.muted
+                    }
+                    let bst = v.style(ui.Style { bg: .Some(bar_c), radius: 2.0 })
+                    v.rect("pwb_$bi", ui.Box { w: ui.Sizing.fixed(4.0), h: ui.Sizing.fixed(bh), style: bst })
+                    bi += 1u64
                 }
-                let bst = v.style(ui.Style { bg: .Some(bar_c), radius: 2.0 })
-                v.rect("pwb_$bi", ui.Box { w: ui.Sizing.fixed(5.0), h: ui.Sizing.fixed(bh), style: bst })
-                bi += 1u64
             }
         }
         if s.voice_state == 1u8 {
-            v.text("ph", if s.voice_continuous { "Esc stop" } else { "↵ Finish" }, hint_st)
+            v.text("ph", if s.voice_continuous { "Tab 1x · U cua · Esc" } else { "Tab live · U cua · C copy · ↵" }, hint_st)
         }
     }
 }
@@ -2982,7 +2990,15 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, .PromoteToBb) // Ctrl+B promote handoff to configured external thread runner
         v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, .PromoteToBb)
     }
-    v.key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+    if s.layout == .VoicePill {
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .ToggleVoiceContinuous)
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods {}, .ToggleVoiceContinuous) // l
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, .VoiceCommitMode(1u8))   // c -> copy transcript
+        v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods {}, .VoiceCommitMode(2u8))  // u -> background CUA (Sky)
+        v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods { ctrl: true }, .VoiceCommitMode(2u8))
+    } else {
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+    }
     v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .CycleTheme)
     v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .CycleTheme)
     v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .CycleSplitTab)
@@ -3318,7 +3334,7 @@ fn sync_auto_preview(mut s: AppState) {
 
 pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Action> {
     match move msg {
-        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .PollVoice | .TickVoiceWave | .PromoteToBb | .CloseApp => .None
+        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .ToggleVoiceContinuous | .VoiceCommitMode(_) | .PollVoice | .TickVoiceWave | .PromoteToBb | .CloseApp => .None
         .QueryChanged(q) => {
             if s.layout == .InlineSlots && q.ends_with("/") {
                 s.query = q[0u64..(q.len() - 1u64)].clone()

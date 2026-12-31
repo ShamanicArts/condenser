@@ -144,6 +144,7 @@ fn is_destructive_phrase(lo: str) -> bool {
 
 fn is_background_cua_phrase(lo: str) -> bool {
     lo.starts_with("computer use ") || lo.starts_with("computer ") || lo.starts_with("cua ")
+        || lo.starts_with("sky ") || lo.starts_with("skydive ")
         || lo.starts_with("gui ") || lo.starts_with("click ") || lo.starts_with("type ")
         || lo.starts_with("press ") || lo.starts_with("scroll ")
 }
@@ -525,6 +526,10 @@ pub fn decide(
             strip_prefix_raw(raw, 13u64)
         } else if has_prefix(lo, "computer ") {
             strip_prefix_raw(raw, 9u64)
+        } else if has_prefix(lo, "skydive ") {
+            strip_prefix_raw(raw, 8u64)
+        } else if has_prefix(lo, "sky ") {
+            strip_prefix_raw(raw, 4u64)
         } else if has_prefix(lo, "cua ") {
             strip_prefix_raw(raw, 4u64)
         } else if has_prefix(lo, "gui ") {

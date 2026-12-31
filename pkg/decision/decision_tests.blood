@@ -192,6 +192,10 @@ test "definitional questions and CUA commands are not hijacked by wizards" {
 
     let cua = run_decide("click volume control", items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert cua.verdict == .RunBackgroundCua
+
+    let sky = run_decide("sky click the refresh button", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert sky.verdict == .RunBackgroundCua
+    assert sky.target_text == "click the refresh button"
 }
 
 test "no fabricated auto-execution on missing apps or non-video files" {
