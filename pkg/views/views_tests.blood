@@ -380,4 +380,24 @@ test "Elephant prefix modes (:emoji, :gen, ;gif, >cmd, @web, $clip, .files, /mod
     let (_, _) = step_headless_frame(mut s, 880.0, 520.0, [ui.Input.Tick { now_ns: 1_000_000u64 }])
     let _ = apply_msg(mut s, .CloseActionSheet)
     assert !s.action_sheet_open
+
+    // Clipboard mode (`/cb` / `cb` / `$`) locks Split Preview open without collapsing & supports ordered chain-select!
+    let scb = sample_app_state(false)
+    scb.snap.items.push(condenser.contract.Item {
+        id: "clip:txt:2",
+        kind: .Clipboard,
+        title: "second clip entry",
+        subtitle: "17 chars",
+        default_action: condenser.contract.Action { key_hint: "RET", label: "Copy", kind: .CopyText, target: "second clip entry", primary: true },
+    })
+    let _ = apply_msg(mut scb, .QueryChanged("/cb"))
+    assert is_clipboard_query(scb.query)
+    assert scb.split_tab == 1u8
+    let _ = apply_msg(mut scb, .ToggleClipQueueAdvance)
+    assert scb.clip_queue.len() == 1u64
+    assert scb.split_tab == 1u8
+    let _ = apply_msg(mut scb, .ToggleClipQueue)
+    assert scb.clip_queue.len() == 2u64
+    let _ = apply_msg(mut scb, .ClearClipQueue)
+    assert scb.clip_queue.is_empty()
 }

@@ -736,6 +736,8 @@ pub fn load_all(home: str, repo_root: str, resolve_choices: bool) -> MergedConfi
         if doc.get_table("voice") is .Some(vc) {
             if vc.get_str("mode") is .Some(s) { cfg.voice.mode = s.clone() }
             if vc.get_int("silence_ms") is .Some(n) { if n >= 250 && n <= 5000 { cfg.voice.silence_ms = n.to_u64() } }
+            if toml_str_list(vc, "confirm_words") is .Some(v) { cfg.voice.confirm_words = move v }
+            if vc.get_bool("speak_confirm") is .Some(b) { cfg.voice.speak_confirm = b }
             if vc.get_str("record_cmd") is .Some(s) { cfg.voice_record_cmd = s.clone() }
             if vc.get_str("transcribe_cmd") is .Some(s) { cfg.voice_transcribe_cmd = s.clone() }
         }

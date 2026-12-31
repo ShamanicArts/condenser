@@ -231,6 +231,8 @@ pub struct PillConfig {
 pub struct VoiceConfig {
     pub mode: str = "toggle"
     pub silence_ms: u64 = 800u64
+    pub confirm_words: Vec<str> = []
+    pub speak_confirm: bool = true
 }
 
 pub struct UiConfig {

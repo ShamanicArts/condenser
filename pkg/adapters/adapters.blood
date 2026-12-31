@@ -961,10 +961,56 @@ fn read_png_dims_str(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+fn safe_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
 fn clean_one_line(raw: str, max_len: u64) -> str {
     let s = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     let tr = s.trim()
-    if tr.len() > max_len { tr[0u64..max_len].clone() } else { tr.clone() }
+    safe_utf8_prefix(tr, max_len)
+}
+
+fn wrap_preview_text(raw: str, max_cols: u64, max_lines: u64) -> str {
+    let trimmed = safe_utf8_prefix(raw, 1_800u64)
+    let out_lines: Vec<str> = []
+    let src_lines = trimmed.split("\n")
+    let si: u64 = 0u64
+    while si < src_lines.len() && out_lines.len() < max_lines {
+        let ln = src_lines[si].replace("\r", "").replace("\t", "  ")
+        if ln.len() <= max_cols {
+            out_lines.push(move ln)
+        } else {
+            let pos: u64 = 0u64
+            while pos < ln.len() && out_lines.len() < max_lines {
+                let end_raw = if pos + max_cols < ln.len() { pos + max_cols } else { ln.len() }
+                let end = ln.floor_char_boundary(end_raw)
+                let cut = if end <= pos {
+                    let nxt = pos + 1u64
+                    while nxt < ln.len() && !ln.is_char_boundary(nxt) { nxt += 1u64 }
+                    nxt
+                } else {
+                    end
+                }
+                out_lines.push(ln[pos..cut].clone())
+                pos = cut
+            }
+        }
+        si += 1u64
+    }
+    let joined = ""
+    let oi: u64 = 0u64
+    while oi < out_lines.len() {
+        if oi > 0u64 { joined = "${joined}\n" }
+        joined = "${joined}${out_lines[oi]}"
+        oi += 1u64
+    }
+    if raw.len() > 1_800u64 || out_lines.len() >= max_lines {
+        joined = "${joined}\n…"
+    }
+    move joined
 }
 
 fn push_clip_text(
@@ -975,26 +1021,28 @@ fn push_clip_text(
     age: str,
 ) {
     let tr = raw_txt.trim()
-    if tr.is_empty() || tr.len() > 12_000u64 { return }
-    let key = if tr.len() > 180u64 { tr[0u64..180u64].clone() } else { tr.clone() }
+    if tr.is_empty() || tr.len() > 65_536u64 { return }
+    let key = safe_utf8_prefix(tr, 180u64)
     if seen_txt.contains(key) { return }
     let _ = seen_txt.insert(move key)
     let preview = clean_one_line(tr, 90u64)
-    let full = if tr.len() > 1200u64 { tr[0u64..1200u64].clone() } else { tr.clone() }
+    let wrapped = wrap_preview_text(tr, 54u64, 18u64)
+    let n_lines = tr.split("\n").len()
     let idx = out.len()
     let copy_txt = condenser.contract.Action {
         key_hint: "RET",
         label: "Copy Text",
         kind: .CopyText,
-        target: full.clone(),
+        target: tr.clone(),
         primary: true,
     }
+    let search_snip = safe_utf8_prefix(tr, 600u64)
     out.push(condenser.contract.Item {
         id: "clip:txt:$idx",
         kind: .Clipboard,
         title: preview.clone(),
-        subtitle: "",
-        search_text: "clipboard clip copy paste $preview $full",
+        subtitle: if n_lines > 1u64 { "${n_lines} lines · ${tr.len()} chars" } else { "${tr.len()} chars" },
+        search_text: "clipboard clip copy paste $preview $search_snip",
         icon_name: "",
         path: "",
         thread_id: "",
@@ -1004,13 +1052,13 @@ fn push_clip_text(
         lens: [
             condenser.contract.GenOp.Header {
                 title: "Clipboard Entry",
-                subtitle: "$age · ${full.len()} bytes",
+                subtitle: "$age · ${n_lines} lines · ${tr.len()} bytes",
                 badge: "Text",
                 tone: .Neutral,
             },
             condenser.contract.GenOp.Code {
                 lang: "text",
-                text: full.clone(),
+                text: move wrapped,
             },
             condenser.contract.GenOp.Actions {
                 items: [
@@ -1018,7 +1066,7 @@ fn push_clip_text(
                         key_hint: "RET",
                         label: "Copy to Clipboard",
                         kind: .CopyText,
-                        target: full.clone(),
+                        target: tr.clone(),
                         primary: true,
                     },
                 ]
@@ -1127,12 +1175,12 @@ pub fn read_clipboard_history(home: str) -> Vec<condenser.contract.Item> needs {
         push_clip_text(mut out, mut seen_txt, cur, now, "Now")
     }
 
-    // 2) Structured Wayland clipboard history JSON (parsed natively in <0.5ms via std.json.Cursor!)
+    // 2) Structured Wayland clipboard history JSON (parsed natively in <3ms via std.json.Cursor — full history!)
     let hist_path = "$home/.local/state/omarchy/clipboard-history.json"
-    if (try { std.sys.Fs.read_regular_bounded(hist_path, 2_000_000u64)? }) is .Ok(raw_b) {
+    if (try { std.sys.Fs.read_regular_bounded(hist_path, 8_000_000u64)? }) is .Ok(raw_b) {
         let cur = std.json.Cursor.new(raw_b.view_of())
         let scanned: u64 = 0u64
-        while out.len() < 36u64 && scanned < 80u64 {
+        while out.len() < 500u64 && scanned < 2_000u64 {
             let el_res = try { cur.next_elem()? }
             let .Ok(.Some(el)) = move el_res else { break }
             let tp = (try { el.str_or("type", "")? } catch { _ => "" })
@@ -1153,7 +1201,7 @@ pub fn read_clipboard_history(home: str) -> Vec<condenser.contract.Item> needs {
         let ch = run_capture("cliphist", ["list"], 350u64)
         let clines = ch.lines()
         let ci: u64 = 0u64
-        while ci < clines.len() && out.len() < 36u64 && ci < 30u64 {
+        while ci < clines.len() && out.len() < 500u64 && ci < 500u64 {
             let parts = clines[ci].split("\t")
             if parts.len() >= 2u64 && !parts[1u64].starts_with("[[ binary data") {
                 push_clip_text(mut out, mut seen_txt, parts[1u64], now - 60 - ci.to_i64(), "Text")
@@ -2638,6 +2686,84 @@ pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs,
     let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
     let su = utterance.replace("'", "'\\''")
     let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
+}
+
+/// Arms a sequential 1-by-1 Wayland clipboard paste queue (`wl-copy --paste-once`) across text & image items!
+pub fn start_clipboard_paste_queue(home: str, items: [condenser.contract.Item]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if items.is_empty() { return "" }
+    let ns = std.sys.Clock.wall().ns
+    let qdir = "$home/.cache/condenser/paste-queue-$ns"
+    let _ = run_capture("mkdir", ["-p", qdir.clone()], 1_500u64)
+    let manifest = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        let it = items[i]
+        let lbl = clean_one_line(it.title, 48u64).replace("\t", " ")
+        if !it.path.is_empty() {
+            manifest = "${manifest}img\t${it.path}\t${lbl}\n"
+        } else {
+            let p = "$qdir/item_${i}.txt"
+            let body = if !it.default_action.target.is_empty() { it.default_action.target.clone() } else { it.title.clone() }
+            let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(body).view_of())? }
+            manifest = "${manifest}txt\t${p}\t${lbl}\n"
+        }
+        i += 1u64
+    }
+    let _ = try { std.sys.Fs.write_atomic("$qdir/manifest.tsv", std.bytes.of_str(manifest).view_of())? }
+    let pfx = self_sub_cmd(home, "tool", "condenser-tool")
+    let sq = qdir.replace("'", "'\\''")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx paste-queue '$sq'")
+    desktop_toast("Condenser Paste Queue", "${items.len()} items armed — press Ctrl+V one by one")
+    "Paste queue armed (${items.len()})"
+}
+
+/// Loads user-learned voice confirm action words from `~/.cache/condenser/confirm-words.txt`.
+pub fn load_learned_confirm_words(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let p = "$home/.cache/condenser/confirm-words.txt"
+    if (try { std.sys.Fs.read_regular_bounded(p, 32_768u64)? }) is .Ok(raw_b) {
+        let raw = raw_b.to_str() ?? ""
+        if !raw.is_empty() {
+            let lines = raw.lines()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let w = to_lower_ascii(lines[i].trim())
+                if !w.is_empty() { out.push(move w) }
+                i += 1u64
+            }
+        }
+    }
+    move out
+}
+
+/// Appends a new voice confirm word/phrase to `~/.cache/condenser/confirm-words.txt`.
+pub fn learn_confirm_word(home: str, phrase: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let w = to_lower_ascii(phrase.trim())
+    if w.is_empty() { return "" }
+    let cdir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cdir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cdir.clone()], 1_500u64)
+    }
+    let p = "$cdir/confirm-words.txt"
+    let prev = match (try { std.sys.Fs.read_regular_bounded(p, 32_768u64)? }) {
+        .Ok(b) => b.to_str() ?? ""
+        .Err(_) => ""
+    }
+    let lines = prev.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if to_lower_ascii(lines[i].trim()) == w { return move w }
+        i += 1u64
+    }
+    let next = if prev.is_empty() || prev.ends_with("\n") { "${prev}${w}\n" } else { "${prev}\n${w}\n" }
+    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(next).view_of())? }
+    move w
+}
+
+/// Quiet non-blocking spoken confirmation prompt via local Kokoro TTS if running (silent no-op otherwise).
+pub fn speak_confirm_prompt(phrase: str) needs { std.sys.Process } {
+    let safe = phrase.replace("\"", "").replace("'", "")
+    let _ = run_detached("curl -sS --max-time 3 -X POST http://localhost:8880/v1/audio/speech -H 'Content-Type: application/json' -d '{\"model\":\"kokoro\",\"input\":\"${safe}\",\"voice\":\"af_heart\",\"response_format\":\"wav\",\"speed\":1.15}' 2>/dev/null | pw-play --volume 0.45 - 2>/dev/null")
 }
 
 /// Starts a non-blocking request-scoped Condenser agent/wizard NDJSON stream in the background.

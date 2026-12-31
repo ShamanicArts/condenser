@@ -76,6 +76,10 @@ pub enum Msg {
     CloseActionSheet
     ActionSheetPick(u64)
     CopySelected
+    ToggleClipQueue
+    ToggleClipQueueAdvance
+    ClearClipQueue
+    PasteClipQueueJoined
     BrowseParent
     CloseApp
 }
@@ -131,6 +135,7 @@ pub struct AppState {
     pub gif_thumbs_tried: Set<str> = Set.new()
     pub gif_anims: Vec<GifAnim> = []
     pub gif_anim_tick: u64 = 0u64
+    pub clip_queue: Vec<str> = []
     pub selected_ix: u64 = 0u64
     pub scroll_row: u64 = 0u64
     pub home_expanded: bool = false
@@ -290,10 +295,40 @@ fn active_items(s: AppState) -> [condenser.contract.Item] {
     }
 }
 
+pub fn is_clipboard_query(raw: str) -> bool {
+    let q = raw.trim()
+    if q.starts_with("$") { return true }
+    let lo = to_lower_ascii(q)
+    lo == "/cb" || lo.starts_with("/cb ")
+        || lo == "/clip" || lo.starts_with("/clip ")
+        || lo == "/clipboard" || lo.starts_with("/clipboard ")
+        || lo == "cb" || lo.starts_with("cb ")
+}
+
+fn clipboard_query_filter(raw: str) -> str {
+    let q = raw.trim()
+    if q.starts_with("$") { return to_lower_ascii(q[1u64..q.len()].trim()) }
+    let lo = to_lower_ascii(q)
+    if lo.starts_with("/clipboard") { return lo[10u64..lo.len()].trim().clone() }
+    if lo.starts_with("/clip") { return lo[5u64..lo.len()].trim().clone() }
+    if lo.starts_with("/cb") { return lo[3u64..lo.len()].trim().clone() }
+    if lo.starts_with("cb") { return lo[2u64..lo.len()].trim().clone() }
+    ""
+}
+
+pub fn clip_queue_pos(s: AppState, item_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.clip_queue.len() {
+        if s.clip_queue[i] == item_id { return .Some(i + 1u64) }
+        i += 1u64
+    }
+    .None
+}
+
 fn is_prefix_mode_query(raw: str) -> bool {
     let q = raw.trim()
-    q.starts_with(":") || q.starts_with(";") || q.starts_with(">")
-        || q.starts_with("@") || q.starts_with("$") || q.starts_with(".") || q.starts_with("/")
+    is_clipboard_query(q) || q.starts_with(":") || q.starts_with(";") || q.starts_with(">")
+        || q.starts_with("@") || q.starts_with(".") || q.starts_with("/")
 }
 
 fn make_mode_row(pfx: str, title: str, sub: str) -> condenser.contract.Item {
@@ -499,14 +534,18 @@ fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
         return move out
     }
 
-    // 5. `$` — Clipboard History
-    if q.starts_with("$") {
-        let term = to_lower_ascii(q[1u64..q.len()].trim())
+    // 5. `$` / `/cb` / `cb` — Full Clipboard History (scrolls through full history + chain select!)
+    if is_clipboard_query(q) {
+        let term = clipboard_query_filter(q)
         let i: u64 = 0u64
-        while i < s.snap.items.len() && out.len() < 48u64 {
+        while i < s.snap.items.len() && out.len() < 500u64 {
             let it = s.snap.items[i]
             if it.kind == .Clipboard {
-                if term.is_empty() || to_lower_ascii(it.title).contains(term) || to_lower_ascii(it.subtitle).contains(term) {
+                if term.is_empty()
+                    || to_lower_ascii(it.title).contains(term)
+                    || to_lower_ascii(it.subtitle).contains(term)
+                    || to_lower_ascii(it.search_text).contains(term)
+                {
                     out.push(it.clone())
                 }
             }
@@ -538,7 +577,7 @@ fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
             make_mode_row(":", "Emojis, Kaomoji & Custom Emotes", "Search 4,400+ emojis, kaomoji & image emotes · Enter pastes"),
             make_mode_row(":gen ", "GenEmoji", "Generate a custom transparent PNG emote & save to your : picker"),
             make_mode_row(";", "Animated GIFs", "Search Giphy animated GIFs · Enter pastes GIF"),
-            make_mode_row("$", "Clipboard History", "Browse & paste recent clipboard entries"),
+            make_mode_row("$", "Clipboard History (/cb)", "Full clipboard history · Tab chain-select · Enter paste"),
             make_mode_row(".", "Files & Folders", "Search local files, screenshots, videos & folders"),
             make_mode_row(">", "Run Command", "Execute any CLI or TUI shell command directly"),
             make_mode_row("=", "Calculator", "Evaluate math expressions & copy result"),
@@ -1006,12 +1045,19 @@ fn bind_field_keys(mut v: ui.View<Msg>, s: AppState) {
     } else {
         v.on_key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection(1))
         v.on_key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection(-1))
-        v.on_key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+        if is_clipboard_query(q_t) {
+            v.on_key(ui.KeyIn.Tab, ui.Mods {}, .ToggleClipQueue)
+            v.on_key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods { ctrl: true }, .ToggleClipQueue) // Ctrl+Space
+            v.on_key(ui.KeyIn.Down, ui.Mods { shift: true }, .ToggleClipQueueAdvance)      // Shift+Down mark & step
+            v.on_key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .PasteClipQueueJoined) // Ctrl+J join all
+        } else {
+            v.on_key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
+        }
     }
     v.on_key(ui.KeyIn.PageDown, ui.Mods {}, .MoveSelection(if in_vgrid { visual_grid_cols(s).to_i64() * 3 } else { 6 }))
     v.on_key(ui.KeyIn.PageUp, ui.Mods {}, .MoveSelection(if in_vgrid { 0 - (visual_grid_cols(s).to_i64() * 3) } else { -6 }))
     v.on_key(ui.KeyIn.Enter, ui.Mods {}, if q_t.starts_with("?") { .SubmitAgent } else { .ActivateSelected })
-    v.on_key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if s.layout == .Minimal && s.split_tab == 0u8 { .CloseApp } else { .BackToMinimal })
+    v.on_key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if !s.clip_queue.is_empty() { .ClearClipQueue } else if s.layout == .Minimal && (s.split_tab == 0u8 || is_clipboard_query(q_t)) { .CloseApp } else { .BackToMinimal })
     v.on_key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, .CycleTheme) // Ctrl+T
     v.on_key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .CycleTheme)
     v.on_key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, .CycleSplitTab) // Ctrl+L (works EVERYWHERE!)
@@ -1094,6 +1140,14 @@ fn draw_footer(
                         v.text("f_grid_info", clip_text(info_s, 54u64), info_st)
                     }
                 }
+            } else if is_clipboard_query(s.query) {
+                let info_st = v.style(ui.Style { font: f_med(11.0), color: .Some(if !s.clip_queue.is_empty() { p.primary } else { p.subtle }) })
+                let c_info = if !s.clip_queue.is_empty() {
+                    "${s.clip_queue.len()} chained · Tab mark · ^J join · Esc clear"
+                } else {
+                    "${total_vis} clips · Tab chain-select · ^L details"
+                }
+                v.text("f_clip_info", c_info, info_st)
             } else if s.layout == .AgentCanvas && (s.agent_streaming || s.cmd_async_running) {
                 v.text("f_bg", "Esc to hide", stat_lbl)
             }
@@ -1178,6 +1232,7 @@ fn draw_list_row(
         ui.ImageId.none()
     }
 
+    let q_pos = clip_queue_pos(s, it.id)
     v.row_ix(ix, ui.Box {
         w: .Fill,
         h: ui.Sizing.fixed(36.0),
@@ -1187,7 +1242,18 @@ fn draw_list_row(
         style: row_st,
     }) { mut v =>
         v.row("l", ui.Box { w: .Hug, align: .Center, gap: 9.0 }) { mut v =>
-            if !real_icon.is_none() {
+            if q_pos is .Some(num) {
+                let qbadge = v.style(ui.Style {
+                    bg: .Some(p.primary),
+                    radius: 5.0,
+                    squircle: true,
+                    pad: ui.Insets.xy(5.0, 2.0),
+                })
+                let qnum = v.style(ui.Style { font: f_semi(10.5), color: .Some(p.canvas) })
+                v.row("qb", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, style: qbadge }) { mut v =>
+                    v.text("qn", "$num", qnum)
+                }
+            } else if !real_icon.is_none() {
                 let ic_wrap = v.style(ui.Style { radius: 5.0, squircle: true, clip_children: true })
                 let img_st = v.style(ui.Style {})
                 v.row("ic_w", ui.Box { w: ui.Sizing.fixed(22.0), h: ui.Sizing.fixed(22.0), align: .Center, justify: .Center, style: ic_wrap }) { mut v =>
@@ -1466,12 +1532,22 @@ fn draw_split_detail(mut v: ui.View<Msg>, s: AppState, cur: condenser.contract.I
             }
         }
 
-        // Standard hairline Information rows & Code (omitted when rich visual preview owns the stage; full stat lives on Details ⇥)
+        // Standard hairline Information rows & Code (always render something useful; fall back to properties for obscure formats!)
+        let rendered_body = has_visual || has_loading || (!s.text_preview.is_empty() && cur.path == s.preview_path)
+        if cur.kind == .Clipboard && cur.path.is_empty() {
+            let sw_rgb: Option<u32> = condenser.theme.parse_hex_rgb(cur.title.trim())
+            if sw_rgb is .Some(rgb) {
+                let sw_c = ui.Color.from_rgb(rgb, 1.0)
+                let sw_box = v.style(ui.Style { bg: .Some(sw_c), border: .Some(p.outer_rim), border_w: 1.0, radius: 8.0, squircle: true })
+                v.rect("clip_swatch", ui.Box { w: .Fill, h: ui.Sizing.fixed(44.0), style: sw_box })
+            }
+        }
         let i: u64 = 0u64
         while i < cur.lens.len() {
             match cur.lens[i] {
                 .Kv { rows } => {
-                    if !has_visual && !has_loading && (s.text_preview.is_empty() || cur.path != s.preview_path) {
+                    if !rendered_body {
+                        rendered_body = true
                         v.col_ix(i, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                             let ri: u64 = 0u64
                             while ri < rows.len() {
@@ -1488,11 +1564,13 @@ fn draw_split_detail(mut v: ui.View<Msg>, s: AppState, cur: condenser.contract.I
                 }
                 .Code { lang, text } => {
                     let _ = lang
+                    rendered_body = true
                     v.col_ix(i, ui.Box { w: .Fill, style: code_st }) { mut v =>
                         v.text("c", text, code_txt)
                     }
                 }
                 .Text { body } => {
+                    rendered_body = true
                     let body_st = v.style(ui.Style {
                         font: ui.Font { size_pt: 12.5, face: FACE_SANS_REG, explicit_face: true, line_height: 19.0 },
                         color: .Some(p.muted),
@@ -1502,6 +1580,31 @@ fn draw_split_detail(mut v: ui.View<Msg>, s: AppState, cur: condenser.contract.I
                 _ => {}
             }
             i += 1u64
+        }
+        // Obscure data / binary files or items without a visual/text preview: show clean properties instead of a blank pane!
+        if !rendered_body && !s.detail_rows.is_empty() && cur.path == s.preview_path {
+            v.col("fallback_props", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                let ri: u64 = 0u64
+                while ri < s.detail_rows.len() {
+                    if ri > 0u64 { draw_hline(mut v, "fp_$ri", p.hairline) }
+                    let r_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+                    v.row_ix(ri, ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0, style: r_st }) { mut v =>
+                        v.text("k", s.detail_rows[ri].key, kv_k)
+                        v.text("v", clip_text(s.detail_rows[ri].val, 46u64), kv_v)
+                    }
+                    ri += 1u64
+                }
+            }
+        } else if !rendered_body {
+            v.col("fallback_meta", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                if !cur.path.is_empty() {
+                    v.text("fm_p", clip_filename(cur.path, 54u64), kv_v)
+                } else if !cur.default_action.target.is_empty() {
+                    v.col("fm_box", ui.Box { w: .Fill, style: code_st }) { mut v =>
+                        v.text("fm_t", clip_text(cur.default_action.target, 320u64), code_txt)
+                    }
+                }
+            }
         }
     }
 
@@ -2153,6 +2256,8 @@ fn draw_minimal(s: AppState, vis: [u64], sel: u64, p: condenser.theme.Palette, m
     }
     let pri_lbl = if in_bento {
         if bento_selected_action(s, vis) is .Some(ba) { ba.label.clone() } else { "Open" }
+    } else if is_clipboard_query(q_t) && !s.clip_queue.is_empty() {
+        "Paste 1-by-1 (${s.clip_queue.len()})"
     } else if q_t.starts_with("?") {
         "Ask"
     } else if has_calc {
@@ -2967,7 +3072,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
     let vis = visible_indices(s)
     let sel = if vis.is_empty() { 0u64 } else if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
 
-    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if (s.layout == .Minimal && s.split_tab == 0u8) || s.layout == .VoicePill { .CloseApp } else { .BackToMinimal })
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if s.action_sheet_open { .CloseActionSheet } else if !s.clip_queue.is_empty() { .ClearClipQueue } else if (s.layout == .Minimal && (s.split_tab == 0u8 || is_clipboard_query(s.query))) || s.layout == .VoicePill { .CloseApp } else { .BackToMinimal })
     let in_vgrid_top = !s.action_sheet_open && (emoji_grid_is_active(s) || gif_grid_is_active(s))
     if in_vgrid_top {
         let cols = visual_grid_cols(s).to_i64()
@@ -3033,6 +3138,11 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, .VoiceCommitMode(1u8))   // c -> copy transcript
         v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods {}, .VoiceCommitMode(2u8))  // u -> background CUA (Sky)
         v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods { ctrl: true }, .VoiceCommitMode(2u8))
+    } else if is_clipboard_query(s.query) {
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .ToggleClipQueue)
+        v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods { ctrl: true }, .ToggleClipQueue)
+        v.key(ui.KeyIn.Down, ui.Mods { shift: true }, .ToggleClipQueueAdvance)
+        v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .PasteClipQueueJoined)
     } else {
         v.key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
     }
@@ -3345,33 +3455,72 @@ fn sync_auto_preview(mut s: AppState) {
         return
     }
     if s.split_user_closed { return }
-    let vis = visible_indices(s)
-    if vis.is_empty() {
-        if s.split_auto {
-            s.split_tab = 0u8
+    // Clipboard Mode ALWAYS keeps Split Preview rock-solid open (text, scrawl, hex, images, files — NEVER collapses/jumps!)
+    if is_clipboard_query(q) {
+        if s.split_tab == 0u8 {
+            s.split_tab = 1u8
             s.split_auto = false
         }
         return
     }
+    let vis = visible_indices(s)
+    if vis.is_empty() { return }
     let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
     let items = active_items(s)
     if vis[ix] >= items.len() { return }
     let it = items[vis[ix]]
-    let wants_preview = !it.path.is_empty() && (it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder || it.kind == .Clipboard)
-    if wants_preview {
-        if s.split_tab == 0u8 {
-            s.split_tab = 1u8
-            s.split_auto = true
-        }
-    } else if s.split_auto {
-        s.split_tab = 0u8
-        s.split_auto = false
+    let wants_preview = it.kind == .Clipboard
+        || (!it.path.is_empty() && (it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder))
+    // Once opened, keep the Split Preview pane steady across text/media/data rows (zero jarring collapse/expand!)
+    if wants_preview && s.split_tab == 0u8 {
+        s.split_tab = 1u8
+        s.split_auto = true
     }
+}
+
+fn toggle_selected_clip_queue(mut s: AppState) {
+    let vis = visible_indices(s)
+    if vis.is_empty() { return }
+    let ix = if s.selected_ix < vis.len() { s.selected_ix } else { 0u64 }
+    let items = active_items(s)
+    if vis[ix] >= items.len() { return }
+    let id = items[vis[ix]].id.clone()
+    let next: Vec<str> = []
+    let removed = false
+    let i: u64 = 0u64
+    while i < s.clip_queue.len() {
+        if s.clip_queue[i] == id {
+            removed = true
+        } else {
+            next.push(s.clip_queue[i].clone())
+        }
+        i += 1u64
+    }
+    if !removed { next.push(move id) }
+    s.clip_queue = move next
 }
 
 pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Action> {
     match move msg {
-        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .ToggleVoiceContinuous | .VoiceCommitMode(_) | .PollVoice | .TickVoiceWave | .PromoteToBb | .CloseApp => .None
+        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .ToggleVoiceContinuous | .VoiceCommitMode(_) | .PollVoice | .TickVoiceWave | .PromoteToBb | .PasteClipQueueJoined | .CloseApp => .None
+        .ToggleClipQueue => {
+            toggle_selected_clip_queue(mut s)
+            .None
+        }
+        .ToggleClipQueueAdvance => {
+            toggle_selected_clip_queue(mut s)
+            let vis = visible_indices(s)
+            if !vis.is_empty() && s.selected_ix + 1u64 < vis.len() {
+                s.selected_ix += 1u64
+                keep_selection_in_view(mut s, vis.len())
+                sync_auto_preview(mut s)
+            }
+            .None
+        }
+        .ClearClipQueue => {
+            s.clip_queue = []
+            .None
+        }
         .QueryChanged(q) => {
             if s.layout == .InlineSlots && q.ends_with("/") {
                 s.query = q[0u64..(q.len() - 1u64)].clone()

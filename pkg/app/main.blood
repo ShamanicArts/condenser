@@ -169,9 +169,58 @@ fn sync_split_text_and_details(mut s: condenser.views.AppState) needs { std.sys.
         s.text_preview = condenser.adapters.read_text_preview(vp)
         s.detail_rows = []
     }
-    if s.split_tab == 2u8 && !vp.is_empty() && s.detail_rows.is_empty() {
+    if !vp.is_empty() && s.detail_rows.is_empty() {
         s.detail_rows = condenser.adapters.read_file_details(vp)
     }
+}
+
+fn collect_queued_clip_items(s: condenser.views.AppState) -> Vec<condenser.contract.Item> {
+    let out: Vec<condenser.contract.Item> = []
+    let qi: u64 = 0u64
+    while qi < s.clip_queue.len() {
+        let qid = s.clip_queue[qi]
+        let ii: u64 = 0u64
+        while ii < s.snap.items.len() {
+            if s.snap.items[ii].id == qid {
+                out.push(s.snap.items[ii].clone())
+                break
+            }
+            ii += 1u64
+        }
+        qi += 1u64
+    }
+    move out
+}
+
+fn match_confirm_reply(norm: str, cfg_words: [str], learned_words: [str]) -> (bool, str) {
+    let builtins: Vec<str> = [
+        "yes", "yeah", "yep", "yes please", "confirm", "i confirm",
+        "yes confirm", "yes i confirm", "do it", "go ahead", "proceed",
+        "run it", "engage", "make it so", "send it", "execute", "approved", "fire", "go",
+    ]
+    let i: u64 = 0u64
+    while i < builtins.len() {
+        if norm == builtins[i] { return (true, "") }
+        i += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < cfg_words.len() {
+        if norm == condenser.index.normalize_words(cfg_words[ci]) { return (true, "") }
+        ci += 1u64
+    }
+    let li: u64 = 0u64
+    while li < learned_words.len() {
+        if norm == learned_words[li] { return (true, "") }
+        li += 1u64
+    }
+    // Saying "confirm <word>" confirms AND teaches <word> as a new personal confirm word!
+    if norm.starts_with("confirm ") && norm.len() > 8u64 {
+        let tail = norm[8u64..norm.len()].trim().clone()
+        if !tail.is_empty() && tail != "no" && tail != "cancel" {
+            return (true, move tail)
+        }
+    }
+    (false, "")
 }
 
 fn strip_voice_trailing_punct(raw: str) -> (str, bool) {
@@ -958,7 +1007,10 @@ pub fn main() -> u8 {
                                         refresh_windows_fast(mut s)
                                         visible = true
                                         s.layout = .Minimal
-                                        s.split_tab = 0u8
+                                        s.split_tab = if cmd == "clipboard" { 1u8 } else { 0u8 }
+                                        s.split_auto = false
+                                        s.split_user_closed = false
+                                        s.clip_queue = []
                                         s.action_sheet_open = false
                                         s.action_sheet_ix = 0u64
                                         s.query = if cmd == "emojis" { ":" } else if cmd == "gifs" { ";" } else { "$" }
@@ -1162,9 +1214,11 @@ pub fn main() -> u8 {
                                                 let pending_cua = s.voice_pending_is_cua
                                                 s.voice_pending_confirm = ""
                                                 s.voice_pending_is_cua = false
-                                                let yes_reply = norm_stop == "yes" || norm_stop == "yeah" || norm_stop == "yep"
-                                                    || norm_stop == "confirm" || norm_stop == "yes confirm" || norm_stop == "yes i confirm"
-                                                    || norm_stop == "do it" || norm_stop == "go ahead" || norm_stop == "proceed" || norm_stop == "run it"
+                                                let learned_cw = condenser.adapters.load_learned_confirm_words(s.home)
+                                                let (yes_reply, new_cw) = match_confirm_reply(norm_stop, s.snap.voice.confirm_words.view_of(), learned_cw.view_of())
+                                                if yes_reply && !new_cw.is_empty() {
+                                                    let _ = condenser.adapters.learn_confirm_word(s.home, new_cw)
+                                                }
                                                 if yes_reply {
                                                     if pending_cua {
                                                         condenser.adapters.start_background_cua_force(s.home, pending_cmd)
@@ -1196,6 +1250,22 @@ pub fn main() -> u8 {
                                                         visible = false
                                                         s.layout = .Minimal
                                                     }
+                                                }
+                                            } else {
+                                            let teach_cw_prefix = if norm_stop.starts_with("add confirm word ") {
+                                                norm_stop[17u64..norm_stop.len()].trim().clone()
+                                            } else if norm_stop.starts_with("learn confirm word ") {
+                                                norm_stop[19u64..norm_stop.len()].trim().clone()
+                                            } else {
+                                                ""
+                                            }
+                                            if !teach_cw_prefix.is_empty() {
+                                                let saved_w = condenser.adapters.learn_confirm_word(s.home, teach_cw_prefix)
+                                                condenser.adapters.desktop_toast("Condenser", "Learned confirm word: $saved_w")
+                                                s.toast = "Learned confirm: $saved_w"
+                                                if from_pill && is_daemon && !s.voice_continuous {
+                                                    visible = false
+                                                    s.layout = .Minimal
                                                 }
                                             } else {
                                             let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode" || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
@@ -1410,6 +1480,9 @@ pub fn main() -> u8 {
                                                 s.voice_pending_confirm = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.voice_pending_is_cua = looks_cua
                                                 s.toast = clean_txt.clone()
+                                                if s.snap.voice.speak_confirm {
+                                                    condenser.adapters.speak_confirm_prompt("Please confirm")
+                                                }
                                                 s.voice_heard_speech = false
                                                 s.voice_speech_ticks = 0u64
                                                 s.voice_silence_ticks = 0u64
@@ -1444,6 +1517,7 @@ pub fn main() -> u8 {
                                                 s.split_tab = 0u8
                                                 s.query = ""
                                                 s.toast = if eff_verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
                                             }
                                             }
                                             }
@@ -1621,6 +1695,48 @@ pub fn main() -> u8 {
                                 if !s.agent_prompt.is_empty() {
                                     s.toast = condenser.adapters.promote_handoff_to_bb(s.home, s.agent_prompt)
                                 }
+                            } else if msg is .PasteClipQueueJoined {
+                                if !s.clip_queue.is_empty() {
+                                    let q_items = collect_queued_clip_items(s)
+                                    let joined = ""
+                                    let ji: u64 = 0u64
+                                    while ji < q_items.len() {
+                                        let part = if !q_items[ji].default_action.target.is_empty() {
+                                            q_items[ji].default_action.target.clone()
+                                        } else {
+                                            q_items[ji].title.clone()
+                                        }
+                                        if ji > 0u64 { joined = "${joined}\n" }
+                                        joined = "${joined}${part}"
+                                        ji += 1u64
+                                    }
+                                    s.toast = condenser.adapters.copy_transcript_to_clipboard(joined)
+                                    s.clip_queue = []
+                                    if is_daemon {
+                                        visible = false
+                                        s.split_tab = 0u8
+                                        s.query = ""
+                                        s.selected_ix = 0u64
+                                        s.scroll_row = 0u64
+                                        s.layout = .Minimal
+                                    } else {
+                                        sink.quit()
+                                    }
+                                }
+                            } else if (msg is .ActivateSelected) && condenser.views.is_clipboard_query(s.query) && !s.clip_queue.is_empty() {
+                                let q_items = collect_queued_clip_items(s)
+                                s.toast = condenser.adapters.start_clipboard_paste_queue(s.home, q_items.view_of())
+                                s.clip_queue = []
+                                if is_daemon {
+                                    visible = false
+                                    s.split_tab = 0u8
+                                    s.query = ""
+                                    s.selected_ix = 0u64
+                                    s.scroll_row = 0u64
+                                    s.layout = .Minimal
+                                } else {
+                                    sink.quit()
+                                }
                             } else if msg is .CloseApp {
                                 // Emergency kill-switch: double-pressing Escape within 1.0s severs any running background CUA!
                                 let esc_now = std.sys.Clock.wall().ns
@@ -1638,6 +1754,7 @@ pub fn main() -> u8 {
                                 s.voice_force_mode = 0u8
                                 s.voice_pending_confirm = ""
                                 s.voice_pending_is_cua = false
+                                s.clip_queue = []
                                 if is_daemon {
                                     visible = false
                                     s.split_tab = 0u8

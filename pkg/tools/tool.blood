@@ -912,5 +912,66 @@ pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
         println("{\"ok\":true}")
         return 0u8
     }
+    if sub == "paste-queue" {
+        if args.len() < 2u64 { return 2u8 }
+        let qdir = args[1u64]
+        let man_raw = match read_text_opt("$qdir/manifest.tsv") {
+            .Some(m) => move m
+            .None => return 1u8
+        }
+        let pid_file = "$home/.cache/condenser/paste-queue.pid"
+        if read_text_opt(pid_file) is .Some(old_pid_s) {
+            let op = old_pid_s.trim()
+            if !op.is_empty() {
+                let _ = run_sh("kill -TERM ${shell_quote(op)} 2>/dev/null || true", 1000u64)
+            }
+        }
+        let (_, my_pid, _) = run_sh("echo $$", 1000u64)
+        // Store our actual parent/self PID via /proc/self
+        let self_pid_s = match (try { std.sys.Fs.read_link("/proc/self")? }) {
+            .Ok(sp) => sp.trim().clone()
+            .Err(_) => my_pid.trim().clone()
+        }
+        let _ = try { std.sys.Fs.write_atomic(pid_file, std.bytes.of_str(self_pid_s).view_of())? }
+
+        let lines = man_raw.split("\n")
+        let kinds: Vec<str> = []
+        let paths: Vec<str> = []
+        let labels: Vec<str> = []
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let ln = lines[li].trim()
+            if !ln.is_empty() {
+                let cols = ln.split("\t")
+                if cols.len() >= 2u64 {
+                    kinds.push(cols[0u64].clone())
+                    paths.push(cols[1u64].clone())
+                    labels.push(if cols.len() >= 3u64 { cols[2u64].clone() } else { "item" })
+                }
+            }
+            li += 1u64
+        }
+        let total = paths.len()
+        let idx: u64 = 0u64
+        while idx < total {
+            let k = kinds[idx]
+            let p = paths[idx]
+            let is_last = (idx + 1u64) >= total
+            let mime_flag = if k == "img" { "-t image/png " } else { "" }
+            if is_last {
+                let _ = run_sh("wl-copy ${mime_flag}< ${shell_quote(p)}", 3_000u64)
+            } else {
+                // Blocks cleanly until the user pastes ONCE (Ctrl+V / Super+V), then immediately loads the next queued item!
+                let (rc, _, _) = run_sh("wl-copy --paste-once --foreground ${mime_flag}< ${shell_quote(p)}", 600_000u64)
+                if rc != 0 { break }
+                let next_lbl = labels[idx + 1u64]
+                let n2: Vec<str> = ["-a", "Condenser", "-t", "1800", "Next paste (${idx + 2u64}/$total)", next_lbl.clone()]
+                let _ = run_cmd("notify-send", n2.view_of(), 1500u64)
+            }
+            idx += 1u64
+        }
+        let _ = run_sh("rm -rf ${shell_quote(qdir)}", 2_000u64)
+        return 0u8
+    }
     2u8
 }
