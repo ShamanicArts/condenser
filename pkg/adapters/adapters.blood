@@ -2634,6 +2634,12 @@ pub fn start_background_cua(home: str, utterance: str) needs { std.sys.Fs, std.s
     let _ = run_detached("CONDENSER_IN_HOST=1 $pfx '$su'")
 }
 
+pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
+    let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
+    let su = utterance.replace("'", "'\\''")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
+}
+
 /// Starts a non-blocking request-scoped Condenser agent/wizard NDJSON stream in the background.
 pub fn start_agent_stream(query: str, home: str, handoff_path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cache_dir = "$home/.cache/condenser"

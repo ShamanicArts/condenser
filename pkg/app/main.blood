@@ -995,6 +995,8 @@ pub fn main() -> u8 {
                                             s.voice_was_agent = false
                                             s.voice_continuous = want_live
                                             s.voice_force_mode = 0u8
+                                            s.voice_pending_confirm = ""
+                                            s.voice_pending_is_cua = false
                                             s.voice_heard_speech = false
                                             s.voice_speech_ticks = 0u64
                                             s.voice_silence_ticks = 0u64
@@ -1121,13 +1123,14 @@ pub fn main() -> u8 {
                                     while next_bars.len() < 27u64 { next_bars.push(8u64) }
                                     next_bars.push(lvl)
                                     s.voice_bars = move next_bars
-                                    // Track speech energy in BOTH one-shot and continuous modes; auto-commit on silence in continuous mode!
+                                    // Track speech energy in BOTH one-shot and continuous modes; auto-commit on silence in continuous OR voice-confirm mode!
+                                    let vad_active = s.voice_continuous || !s.voice_pending_confirm.is_empty()
                                     if lvl >= 18u64 {
                                         s.voice_heard_speech = true
                                         s.voice_speech_ticks += 1u64
                                         s.voice_silence_ticks = 0u64
                                         if s.voice_continuous && !s.toast.is_empty() { s.toast = "" }
-                                    } else if s.voice_continuous && s.voice_heard_speech {
+                                    } else if vad_active && s.voice_heard_speech {
                                         s.voice_silence_ticks += 1u64
                                         if (s.voice_silence_ticks * 55u64) >= s.snap.voice.silence_ms {
                                             s.voice_heard_speech = false
@@ -1153,6 +1156,48 @@ pub fn main() -> u8 {
                                         if !txt.is_empty() {
                                             let (clean_txt, is_q) = strip_voice_trailing_punct(txt)
                                             let norm_stop = condenser.index.normalize_words(clean_txt)
+                                            // Spoken confirmation reply for a previously held destructive voice command (zero clicking!)
+                                            if !s.voice_pending_confirm.is_empty() {
+                                                let pending_cmd = s.voice_pending_confirm.clone()
+                                                let pending_cua = s.voice_pending_is_cua
+                                                s.voice_pending_confirm = ""
+                                                s.voice_pending_is_cua = false
+                                                let yes_reply = norm_stop == "yes" || norm_stop == "yeah" || norm_stop == "yep"
+                                                    || norm_stop == "confirm" || norm_stop == "yes confirm" || norm_stop == "yes i confirm"
+                                                    || norm_stop == "do it" || norm_stop == "go ahead" || norm_stop == "proceed" || norm_stop == "run it"
+                                                if yes_reply {
+                                                    if pending_cua {
+                                                        condenser.adapters.start_background_cua_force(s.home, pending_cmd)
+                                                        if s.voice_continuous && from_pill {
+                                                            s.toast = "Confirmed · Sky CUA"
+                                                        } else if is_daemon {
+                                                            visible = false
+                                                            s.layout = .Minimal
+                                                        }
+                                                    } else {
+                                                        let cands_c = collect_top_candidates(s, pending_cmd)
+                                                        let hp_c = condenser.adapters.write_handoff_packet(s.home, "voice_confirmed", pending_cmd, "Confirmed", "irreversible", 100u64, "user_voice_confirmed", cands_c.view_of())
+                                                        s.agent_prompt = pending_cmd.clone()
+                                                        s.agent_route = pending_cmd.clone()
+                                                        s.widget_sel_ix = 0u64
+                                                        s.agent_ops = [condenser.contract.GenOp.Text { body: pending_cmd.clone() }]
+                                                        s.agent_stream_path = condenser.adapters.start_agent_stream(pending_cmd, s.home, hp_c)
+                                                        s.agent_streaming = true
+                                                        s.agent_auto_fired = false
+                                                        s.voice_continuous = false
+                                                        s.layout = .AgentCanvas
+                                                        s.split_tab = 0u8
+                                                        s.query = ""
+                                                        s.toast = ""
+                                                    }
+                                                } else {
+                                                    s.toast = "Cancelled"
+                                                    if from_pill && is_daemon && !s.voice_continuous {
+                                                        visible = false
+                                                        s.layout = .Minimal
+                                                    }
+                                                }
+                                            } else {
                                             let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode" || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
                                             let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up" || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close")
                                             if want_enter_call {
@@ -1355,8 +1400,23 @@ pub fn main() -> u8 {
                                                 s.scroll_row = 0u64
                                                 s.toast = ""
                                                 need_focus = true
+                                            } else if from_pill && eff_verdict == .BlockIrreversible {
+                                                // Pure voice confirmation: stay in Voice Pill, ask verbally/visually, never force a mouse click!
+                                                let looks_cua = force_mode == 2u8
+                                                    || norm_stop.starts_with("sky ") || norm_stop.starts_with("skydive ")
+                                                    || norm_stop.starts_with("computer use ") || norm_stop.starts_with("computer ")
+                                                    || norm_stop.starts_with("cua ") || norm_stop.starts_with("click ")
+                                                    || norm_stop.starts_with("type ") || norm_stop.starts_with("press ")
+                                                s.voice_pending_confirm = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                s.voice_pending_is_cua = looks_cua
+                                                s.toast = clean_txt.clone()
+                                                s.voice_heard_speech = false
+                                                s.voice_speech_ticks = 0u64
+                                                s.voice_silence_ticks = 0u64
+                                                let _ = condenser.adapters.start_voice_dictation(s.home)
+                                                s.voice_state = 1u8
                                             } else {
-                                                // OpenWidget / BlockIrreversible / EscalateAgent -> request-scoped handoff!
+                                                // OpenWidget / EscalateAgent -> request-scoped handoff!
                                                 s.voice_continuous = false
                                                 let prompt_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 let cands = collect_top_candidates(s, clean_txt)
@@ -1386,8 +1446,9 @@ pub fn main() -> u8 {
                                                 s.toast = if eff_verdict == .BlockIrreversible { "Confirmation required" } else { "" }
                                             }
                                             }
+                                            }
                                             // Keep persistent continuous pill listening if we didn't switch into a full interactive view!
-                                            if s.voice_continuous && s.layout == .VoicePill && visible {
+                                            if s.voice_continuous && s.layout == .VoicePill && visible && s.voice_state == 0u8 {
                                                 s.voice_heard_speech = false
                                                 s.voice_silence_ticks = 0u64
                                                 let _ = condenser.adapters.start_voice_dictation(s.home)
@@ -1575,6 +1636,8 @@ pub fn main() -> u8 {
                                 s.voice_state = 0u8
                                 s.voice_continuous = false
                                 s.voice_force_mode = 0u8
+                                s.voice_pending_confirm = ""
+                                s.voice_pending_is_cua = false
                                 if is_daemon {
                                     visible = false
                                     s.split_tab = 0u8

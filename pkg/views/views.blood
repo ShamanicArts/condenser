@@ -107,6 +107,8 @@ pub struct AppState {
     pub voice_speech_ticks: u64 = 0u64
     pub voice_silence_ticks: u64 = 0u64
     pub voice_was_agent: bool = false
+    pub voice_pending_confirm: str = ""
+    pub voice_pending_is_cua: bool = false
     pub last_voice_miss: str = ""
     pub voice_bars: Vec<u64> = []
     pub widget_sel_ix: u64 = 0u64
@@ -2368,8 +2370,11 @@ fn find_agent_control(ops: [condenser.contract.GenOp], target_ix: u64) -> Option
 
 fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>) {
     let pill_st = v.style(ui.Style { bg: .Some(p.canvas), pad: ui.Insets.xy(16.0, 0.0) })
+    let has_confirm = !s.voice_pending_confirm.is_empty()
     let active_c = if s.voice_state == 1u8 {
-        if s.voice_continuous {
+        if has_confirm {
+            p.amber
+        } else if s.voice_continuous {
             p.emerald
         } else if s.voice_force_mode == 2u8 {
             p.primary
@@ -2392,7 +2397,9 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
     let hint_st = v.style(ui.Style { font: f_mono(10.0), color: .Some(p.subtle) })
     let toast_st = v.style(ui.Style { font: f_med(11.0), color: .Some(p.muted) })
     let state_lbl = if s.voice_state == 1u8 {
-        if s.voice_continuous {
+        if has_confirm {
+            "Confirm?"
+        } else if s.voice_continuous {
             if s.voice_force_mode == 2u8 { "Live · Sky" }
             else if s.voice_force_mode == 1u8 { "Live · Copy" }
             else { "Live" }
@@ -2412,8 +2419,8 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
             v.rect("pd", ui.Box { w: ui.Sizing.fixed(9.0), h: ui.Sizing.fixed(9.0), style: dot_st })
             v.text("pt", state_lbl, lbl_st)
         }
-        if s.voice_continuous && !s.toast.is_empty() && s.voice_state == 1u8 && !s.voice_heard_speech {
-            v.text("ptoast", s.toast, toast_st)
+        if (has_confirm || s.voice_continuous) && !s.toast.is_empty() && s.voice_state == 1u8 && !s.voice_heard_speech {
+            v.text("ptoast", clip_text(s.toast, 34u64), toast_st)
         } else {
             v.row("pwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
                 let n = if s.voice_bars.is_empty() { 24u64 } else if s.voice_bars.len() > 24u64 { 24u64 } else { s.voice_bars.len() }
@@ -2438,7 +2445,9 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
             }
         }
         if s.voice_state == 1u8 {
-            let hint_txt = if s.voice_continuous {
+            let hint_txt = if has_confirm {
+                "Say \"yes\" · \"no\""
+            } else if s.voice_continuous {
                 "Speak · \"hang up\" or ^Super+M"
             } else if s.voice_force_mode == 2u8 {
                 "Speak for Sky · Tab live · ↵"

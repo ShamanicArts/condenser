@@ -374,19 +374,24 @@ fn append_trajectory(home: str, line: str) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.write_atomic(tp, std.bytes.of_str(next).view_of())? }
 }
 
-fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn cua_requires_per_app_grant(home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("CONDENSER_CUA_REQUIRE_GRANT") is .Some(v) {
+        if v == "1" || v == "true" { return true }
+    }
+    if read_text_opt("$home/.config/condenser/config.toml") is .Some(cfg) {
+        if cfg.contains("require_per_app_grant = true") { return true }
+    }
+    false
+}
+
+fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64, force_danger: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     let (wild_ok, wild_scope) = check_app_grant(home, "*")
-    let is_unrestricted = wild_ok && wild_scope == "unrestricted"
+    let is_unrestricted = force_danger || (wild_ok && wild_scope == "unrestricted")
     if !is_unrestricted && is_dangerous_goal(goal) {
         cua_log(home, "BLOCKED_DANGEROUS goal=$goal")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
-        let ops: Vec<str> = [
-            "{\"op\":\"header\",\"title\":\"Blocked destructive request\",\"subtitle\":\"\",\"badge\":\"Blocked\",\"tone\":\"danger\"}",
-            "{\"op\":\"text\",\"body\":\"${json_esc(goal)}\"}",
-            "{\"op\":\"done\",\"toast\":\"\"}",
-        ]
-        push_cua_widget(home, ops.view_of())
+        if dry_run { println("{\"ok\":false,\"blocked\":\"destructive\",\"goal\":\"${json_esc(goal)}\"}") }
         return
     }
     let sock = std.sys.Env.var_non_empty("CUA_SOCKET") ?? "$home/.cache/cua-driver/cua-driver.sock"
@@ -405,12 +410,16 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         cua_toast("Condenser", "Target window changed; aborted safely", "3400")
         return
     }
-    let (allowed, scope) = check_app_grant(home, win.app_name)
-    if !allowed && !dry_run {
-        prompt_grant_card(home, win, goal, max_steps, explicit_win)
-        return
+    let scope = "direct"
+    if cua_requires_per_app_grant(home) {
+        let (allowed, gscope) = check_app_grant(home, win.app_name)
+        scope = move gscope
+        if !allowed && !dry_run {
+            prompt_grant_card(home, win, goal, max_steps, explicit_win)
+            return
+        }
+        if scope == "once" && !dry_run { consume_once_grant(home, win.app_name) }
     }
-    if scope == "once" && !dry_run { consume_once_grant(home, win.app_name) }
     let api_key = load_openrouter_key(home)
     if api_key.is_empty() {
         cua_log(home, "ERROR no OpenRouter API key")
@@ -590,6 +599,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let max_steps: u64 = 4u64
     let model = std.sys.Env.var_non_empty("CONDENSER_CUA_MODEL") ?? "google/gemini-2.5-flash-lite"
     let dry_run = false
+    let force_danger = false
     let kill_flag = false
     let grant_app = ""
     let grant_scope = ""
@@ -599,6 +609,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         let a = args[i]
         if a == "--kill" { kill_flag = true; i += 1u64 }
         else if a == "--dry-run" { dry_run = true; i += 1u64 }
+        else if a == "--force" { force_danger = true; i += 1u64 }
         else if a == "--window" && i + 1u64 < args.len() { explicit_win = args[i + 1u64].clone(); i += 2u64 }
         else if a == "--max-steps" && i + 1u64 < args.len() { max_steps = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 4u64 }); i += 2u64 }
         else if a == "--model" && i + 1u64 < args.len() { model = args[i + 1u64].clone(); i += 2u64 }
@@ -629,13 +640,13 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
                 let jsteps = (try { jcur.field("max_steps")?.as_u64()? } catch { _ => 4u64 })
                 let jpid = (try { jcur.field("pid")?.as_i64()? } catch { _ => 0i64 })
                 if !jgoal.is_empty() {
-                    run_cua_job(home, jgoal, jwin, jsteps, model, false, jpid)
+                    run_cua_job(home, jgoal, jwin, jsteps, model, false, jpid, force_danger)
                 }
             }
         }
         return 0u8
     }
     if goal.trim().is_empty() { return 0u8 }
-    run_cua_job(home, goal.trim(), explicit_win, max_steps, model, dry_run, 0i64)
+    run_cua_job(home, goal.trim(), explicit_win, max_steps, model, dry_run, 0i64, force_danger)
     0u8
 }
