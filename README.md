@@ -57,14 +57,14 @@ Create `~/.config/condenser/plugins/<name>/plugin.toml` (see [plugins/editor-exa
 
 ## Build, Install & Verify
 
-Prerequisites: Blood `0.0.26` toolchain, `wgpu-native v29`, Python 3.11+ (`Pillow`), Wayland (`wl-clipboard`).
+Prerequisites: Blood `0.0.28` toolchain, `wgpu-native v29`, Wayland (`wl-clipboard`).
 
 ```bash
 # 1. Sync Blood UI workspace packages into gitignored vendor/
 ./scripts/sync-ui.sh
 
 # 2. Build native binary and run tests + hygiene suite
-export BLOOD="$HOME/.blood/toolchains/v0.0.26/blood" WGPU_HOME="$HOME/.local/opt/wgpu-29"
+export BLOOD="$HOME/.blood/toolchains/v0.0.28/blood" WGPU_HOME="$HOME/.local/opt/wgpu-29"
 export BLOOD_TOOLCHAIN=local BLOOD_CC="$PWD/scripts/wgpu-clang"
 export LIBRARY_PATH="$WGPU_HOME/lib" LD_LIBRARY_PATH="$WGPU_HOME/lib:${LD_LIBRARY_PATH:-}"
 "$BLOOD" build condenser.app.main -o "$PWD/target/condenser"

@@ -2,6 +2,10 @@ Package {
     name: "condenser.adapters"
     deps: [
         Dep { name: "condenser.contract" }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "condenser.config", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
     ]
 }

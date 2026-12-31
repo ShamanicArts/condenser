@@ -1,0 +1,764 @@
+namespace condenser.tools
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood Instant Wizards & Provider-Agnostic Agent Runner (Zero Python)
+// Replaces scripts/condenser-agent.
+// ---------------------------------------------------------------------------
+
+fn atomic_write_lines(out_path: str, lines: [str]) needs { std.sys.Fs } {
+    ensure_dir(parent_dir(out_path))
+    let buf = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        buf = "${buf}${lines[i]}\n"
+        i += 1u64
+    }
+    let _ = try { std.sys.Fs.write_atomic(out_path, std.bytes.of_str(buf).view_of())? }
+}
+
+fn tone_for_pct(pct: u64) -> str {
+    if pct >= 85u64 { "danger" } else if pct >= 65u64 { "warn" } else { "ok" }
+}
+
+fn fmt_gb_u64(bytes: u64) -> str {
+    let tenths = (bytes * 10u64) / 1_073_741_824u64
+    "${tenths / 10u64}.${tenths % 10u64} GB"
+}
+
+fn read_mem_info() -> (u64, u64, u64) needs { std.sys.Fs } {
+    let tot: u64 = 1u64
+    let avail: u64 = 0u64
+    let free: u64 = 0u64
+    if read_text_opt("/proc/meminfo") is .Some(txt) {
+        let lns = txt.lines()
+        let i: u64 = 0u64
+        while i < lns.len() {
+            let ln = lns[i]
+            let is_tot = ln.starts_with("MemTotal:")
+            let is_av = ln.starts_with("MemAvailable:")
+            let is_fr = ln.starts_with("MemFree:")
+            if is_tot || is_av || is_fr {
+                let ci: u64 = 0u64
+                while ci < ln.len() && ln.byte(ci) != 58u8 { ci += 1u64 }
+                if ci + 1u64 < ln.len() {
+                    let rest = ln[(ci + 1u64)..ln.len()].trim()
+                    let sp: u64 = 0u64
+                    while sp < rest.len() && rest.byte(sp) >= 48u8 && rest.byte(sp) <= 57u8 { sp += 1u64 }
+                    let kb = (try { std.num.parse_u64(rest[0u64..sp])? } catch { _ => 0u64 })
+                    let b = kb * 1024u64
+                    if is_tot { tot = if b > 0u64 { b } else { 1u64 } }
+                    else if is_av { avail = b }
+                    else if is_fr { free = b }
+                }
+            }
+            i += 1u64
+        }
+    }
+    let eff_avail = if avail > 0u64 { avail } else { free }
+    let used = if tot > eff_avail { tot - eff_avail } else { 0u64 }
+    let pct = (used * 100u64) / tot
+    (used, tot, if pct > 100u64 { 100u64 } else { pct })
+}
+
+fn snap_cpu_stat() -> (u64, u64) needs { std.sys.Fs } {
+    if read_text_opt("/proc/stat") is .Some(txt) {
+        let lns = txt.lines()
+        if !lns.is_empty() && lns[0u64].starts_with("cpu ") {
+            let parts = lns[0u64].split(" ")
+            let nums: Vec<u64> = []
+            let i: u64 = 1u64
+            while i < parts.len() && nums.len() < 8u64 {
+                let t = parts[i].trim()
+                if !t.is_empty() {
+                    let vo: Option<u64> = try { std.num.parse_u64(t)? }
+                    if vo is .Some(v) { nums.push(v) }
+                }
+                i += 1u64
+            }
+            let sum: u64 = 0u64
+            let j: u64 = 0u64
+            while j < nums.len() { sum += nums[j]; j += 1u64 }
+            let idle = (if nums.len() > 3u64 { nums[3u64] } else { 0u64 }) + (if nums.len() > 4u64 { nums[4u64] } else { 0u64 })
+            return (idle, if sum > 0u64 { sum } else { 1u64 })
+        }
+    }
+    (0u64, 1u64)
+}
+
+fn read_cpu_pct() -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let (ia, ta) = snap_cpu_stat()
+    let sargs: Vec<str> = ["0.10"]
+    let _ = run_cmd("sleep", sargs.view_of(), 500u64)
+    let (ib, tb) = snap_cpu_stat()
+    let dt = if tb > ta { tb - ta } else { 1u64 }
+    let di = if ib > ia { ib - ia } else { 0u64 }
+    let busy = if dt > di { dt - di } else { 0u64 }
+    let pct = (busy * 100u64) / dt
+    if pct > 100u64 { 100u64 } else { pct }
+}
+
+struct DiskEntry {
+    label: str
+    path: str
+    free_gb: u64
+    pct: u64
+}
+
+fn read_disks() -> Vec<DiskEntry> needs { std.sys.Process } {
+    let args: Vec<str> = ["-B1", "-T", "--output=source,fstype,size,used,avail,pcent,target"]
+    let (rc, so, _) = run_cmd("df", args.view_of(), 2000u64)
+    let out: Vec<DiskEntry> = []
+    if rc != 0 { return move out }
+    let seen_dev: Vec<str> = []
+    let lns = so.lines()
+    let i: u64 = 1u64
+    while i < lns.len() && out.len() < 6u64 {
+        let cols: Vec<str> = []
+        let raw_p = lns[i].split(" ")
+        let pi: u64 = 0u64
+        while pi < raw_p.len() {
+            let t = raw_p[pi].trim()
+            if !t.is_empty() { cols.push(t.clone()) }
+            pi += 1u64
+        }
+        if cols.len() >= 7u64 {
+            let dev = cols[0u64]
+            let fst = cols[1u64]
+            let sz = (try { std.num.parse_u64(cols[2u64])? } catch { _ => 0u64 })
+            let avail = (try { std.num.parse_u64(cols[4u64])? } catch { _ => 0u64 })
+            let pct_s = cols[5u64].replace("%", "")
+            let pct = (try { std.num.parse_u64(pct_s)? } catch { _ => 0u64 })
+            let mp = cols[6u64]
+            let real_fs = fst == "ext4" || fst == "btrfs" || fst == "xfs" || fst == "zfs" || fst == "ntfs" || fst == "ntfs3" || fst == "fuseblk" || fst == "vfat" || fst == "exfat" || fst == "f2fs"
+            let skip_mp = mp.starts_with("/boot") || mp.starts_with("/efi") || mp.starts_with("/snap") || mp.starts_with("/run") || mp.starts_with("/var/lib/docker")
+            let dup = false
+            let di: u64 = 0u64
+            while di < seen_dev.len() { if seen_dev[di] == dev { dup = true; break }; di += 1u64 }
+            if real_fs && !skip_mp && !dup && sz >= 2_147_483_648u64 {
+                seen_dev.push(dev.clone())
+                let lbl = if mp == "/" { "Root" } else { basename(mp) }
+                out.push(DiskEntry { label: move lbl, path: mp.clone(), free_gb: avail / 1_073_741_824u64, pct })
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+struct GpuInfo {
+    name: str
+    temp: u64
+    util: u64
+    vram_pct: u64
+}
+
+fn read_gpus() -> Vec<GpuInfo> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<GpuInfo> = []
+    if which_exists("nvidia-smi") {
+        let args: Vec<str> = ["--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"]
+        let (rc, so, _) = run_cmd("nvidia-smi", args.view_of(), 1500u64)
+        if rc == 0 {
+            let lns = so.lines()
+            let i: u64 = 0u64
+            while i < lns.len() {
+                let cs = lns[i].split(",")
+                if cs.len() >= 5u64 {
+                    let nm = cs[0u64].trim().replace("NVIDIA GeForce ", "")
+                    let temp = (try { std.num.parse_u64(cs[1u64].trim())? } catch { _ => 0u64 })
+                    let util = (try { std.num.parse_u64(cs[2u64].trim())? } catch { _ => 0u64 })
+                    let mu = (try { std.num.parse_u64(cs[3u64].trim())? } catch { _ => 0u64 })
+                    let mt = (try { std.num.parse_u64(cs[4u64].trim())? } catch { _ => 1u64 })
+                    let vp = if mt > 0u64 { (mu * 100u64) / mt } else { 0u64 }
+                    out.push(GpuInfo { name: move nm, temp, util, vram_pct: if vp > 100u64 { 100u64 } else { vp } })
+                }
+                i += 1u64
+            }
+        }
+    }
+    if (try { std.sys.Fs.list("/sys/class/drm")? }) is .Ok(es) {
+        let i: u64 = 0u64
+        while i < es.len() {
+            let nm = es[i].name
+            if nm.starts_with("card") && !nm.contains("-") {
+                let dev = "/sys/class/drm/$nm/device"
+                let vend = (read_text_opt("$dev/vendor") ?? "").trim().clone()
+                if vend == "0x1002" {
+                    let busy = (try { std.num.parse_u64((read_text_opt("$dev/gpu_busy_percent") ?? "0").trim())? } catch { _ => 0u64 })
+                    let vu = (try { std.num.parse_u64((read_text_opt("$dev/mem_info_vram_used") ?? "0").trim())? } catch { _ => 0u64 })
+                    let vt = (try { std.num.parse_u64((read_text_opt("$dev/mem_info_vram_total") ?? "1").trim())? } catch { _ => 1u64 })
+                    let temp: u64 = 0u64
+                    if (try { std.sys.Fs.list("$dev/hwmon")? }) is .Ok(hs) {
+                        if !hs.is_empty() {
+                            let tr = (try { std.num.parse_u64((read_text_opt("$dev/hwmon/${hs[0u64].name}/temp1_input") ?? "0").trim())? } catch { _ => 0u64 })
+                            temp = tr / 1000u64
+                        }
+                    }
+                    let vp = if vt > 0u64 { (vu * 100u64) / vt } else { 0u64 }
+                    out.push(GpuInfo { name: "AMD Radeon", temp, util: busy, vram_pct: if vp > 100u64 { 100u64 } else { vp } })
+                }
+            }
+            i += 1u64
+        }
+    }
+    move out
+}
+
+pub fn bb_fleet_json(home: str, limit: u64, include_quotas: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let db_p = "$home/.bb/bb.db"
+    let threads_s = "[]"
+    let counts_s = "{}"
+    if std.sys.Fs.exists(db_p) ?? false {
+        let q = "SELECT json_group_array(json_object('id', id, 'title', title, 'project', proj, 'status', status, 'provider', prov, 'pending', pend)) FROM (SELECT t.id AS id, COALESCE(NULLIF(t.title,''), COALESCE(t.title_fallback, t.id)) AS title, COALESCE(p.name, t.project_id) AS proj, t.status AS status, COALESCE(t.provider_id, '') AS prov, COALESCE((SELECT COUNT(*) FROM pending_interactions pi WHERE pi.thread_id = t.id AND pi.status = 'pending'), 0) AS pend FROM threads t LEFT JOIN projects p ON p.id = t.project_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND COALESCE(t.visibility, 'visible') != 'hidden' ORDER BY (pend > 0) DESC, (t.status = 'running') DESC, t.updated_at DESC LIMIT $limit);"
+        let sargs: Vec<str> = ["-readonly", db_p.clone(), move q]
+        let (rc, so, _) = run_cmd("sqlite3", sargs.view_of(), 2000u64)
+        if rc == 0 && so.trim().starts_with("[") { threads_s = so.trim().clone() }
+        let cq = "SELECT json_object('active', COALESCE(COUNT(*),0), 'running', COALESCE(SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),0), 'pending_approvals', COALESCE((SELECT COUNT(*) FROM pending_interactions WHERE status='pending'),0)) FROM threads WHERE deleted_at IS NULL AND archived_at IS NULL AND COALESCE(visibility,'visible')!='hidden';"
+        let cargs: Vec<str> = ["-readonly", db_p.clone(), move cq]
+        let (rc2, so2, _) = run_cmd("sqlite3", cargs.view_of(), 2000u64)
+        if rc2 == 0 && so2.trim().starts_with("{") { counts_s = so2.trim().clone() }
+    }
+    if include_quotas {
+        let qraw = fetch_bb_quotas_raw(home)
+        if !qraw.is_empty() {
+            return "{\"threads\":$threads_s,\"counts\":$counts_s,\"quotas\":$qraw}"
+        }
+    }
+    "{\"threads\":$threads_s,\"counts\":$counts_s}"
+}
+
+fn fetch_bb_quotas_raw(home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let url = "http://127.0.0.1:38886"
+    if read_text_opt("$home/.bb/bb-app-runtime.json") is .Some(rt) {
+        let cur = std.json.Cursor.new(std.bytes.of_str(rt).view_of())
+        let su = (try { cur.field("serverUrl")?.as_str()? } catch { _ => "" }).trim().clone()
+        if !su.is_empty() {
+            url = if su.ends_with("/") { su[0u64..(su.len() - 1u64)].clone() } else { move su }
+        }
+    }
+    let tok = (read_text_opt("$home/.bb/auth-secret") ?? "").trim().clone()
+    let cargs: Vec<str> = ["-sSL", "--max-time", "4"]
+    if !tok.is_empty() { cargs.push("-H"); cargs.push("Authorization: Bearer $tok") }
+    cargs.push("$url/api/v1/system/usage-limits")
+    let (rc, so, _) = run_cmd("curl", cargs.view_of(), 5000u64)
+    if rc == 0 && so.trim().starts_with("{") { return so.trim().clone() }
+    ""
+}
+
+fn wizard_audio() -> Option<Vec<str>> needs { std.sys.Process } {
+    let wargs: Vec<str> = ["status"]
+    let (rc, txt, _) = run_cmd("wpctl", wargs.view_of(), 2000u64)
+    if rc != 0 || txt.trim().is_empty() { return .None }
+    let lines: Vec<str> = ["{\"op\":\"header\",\"title\":\"Audio\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"accent\"}"]
+    let section = ""
+    let in_audio = false
+    let lns = txt.lines()
+    let i: u64 = 0u64
+    while i < lns.len() {
+        let ln = lns[i]
+        if ln.starts_with("Audio") { in_audio = true; i += 1u64; continue }
+        if in_audio && !ln.is_empty() && ln.byte(0u64) >= 65u8 && ln.byte(0u64) <= 90u8 { break }
+        if !in_audio { i += 1u64; continue }
+        if ln.contains("Sinks:") { section = "sinks"; i += 1u64; continue }
+        if ln.contains("Sources:") { section = "sources"; i += 1u64; continue }
+        if ln.contains("Streams:") || ln.contains("Devices:") || ln.contains("Filters:") { section = ""; i += 1u64; continue }
+        if (section == "sinks" || section == "sources") && ln.contains("[vol:") {
+            let is_def = ln.contains("*")
+            let is_muted = ln.contains("MUTED")
+            // Find "<digits>."
+            let k: u64 = 0u64
+            let id_s = ""
+            let name_start: u64 = 0u64
+            while k < ln.len() {
+                if ln.byte(k) >= 48u8 && ln.byte(k) <= 57u8 {
+                    let st = k
+                    while k < ln.len() && ln.byte(k) >= 48u8 && ln.byte(k) <= 57u8 { k += 1u64 }
+                    if k < ln.len() && ln.byte(k) == 46u8 {
+                        id_s = ln[st..k].clone()
+                        name_start = k + 1u64
+                        break
+                    }
+                } else {
+                    k += 1u64
+                }
+            }
+            if !id_s.is_empty() {
+                let vol_pos: u64 = name_start
+                while vol_pos + 5u64 < ln.len() && ln[vol_pos..(vol_pos + 5u64)] != "[vol:" { vol_pos += 1u64 }
+                let nm_raw = if vol_pos > name_start { ln[name_start..vol_pos].trim().clone() } else { id_s.clone() }
+                let nm = if nm_raw.len() > 38u64 { nm_raw[0u64..38u64].clone() } else { move nm_raw }
+                let vs = vol_pos + 5u64
+                while vs < ln.len() && ln.byte(vs) == 32u8 { vs += 1u64 }
+                let ve = vs
+                while ve < ln.len() && ((ln.byte(ve) >= 48u8 && ln.byte(ve) <= 57u8) || ln.byte(ve) == 46u8) { ve += 1u64 }
+                let vf = (try { std.num.parse_f64(ln[vs..ve])? } catch { _ => 0.0f64 })
+                let vol_pct = (vf * 100.0f64 + 0.5f64).to_u64()
+                let pct_c = if vol_pct > 100u64 { 100u64 } else { vol_pct }
+                let pfx = if section == "sinks" { "Out" } else { "In" }
+                let val_s = if is_muted { "Muted" } else { "${vol_pct}%" }
+                let tone = if is_muted { "warn" } else if is_def { if section == "sinks" { "accent" } else { "ok" } } else { "neutral" }
+                let act_s = if is_def { "1" } else { "0" }
+                let mut_s = if is_muted { "1" } else { "0" }
+                lines.push("{\"op\":\"control\",\"label\":\"$pfx · ${json_esc(nm)}\",\"value\":\"$val_s\",\"pct\":\"$pct_c\",\"active\":\"$act_s\",\"muted\":\"$mut_s\",\"tone\":\"$tone\",\"select\":\"wpctl set-default $id_s\",\"dec\":\"wpctl set-volume $id_s 5%-\",\"inc\":\"wpctl set-volume -l 1.0 $id_s 5%+\",\"toggle\":\"wpctl set-mute $id_s toggle\"}")
+            }
+        }
+        i += 1u64
+    }
+    if which_exists("qpwgraph") {
+        lines.push("{\"op\":\"action\",\"key\":\"2\",\"label\":\"Patchbay\",\"kind\":\"launch\",\"cmd\":\"uwsm-app -- qpwgraph\"}")
+    }
+    lines.push("{\"op\":\"done\",\"toast\":\"\"}")
+    .Some(move lines)
+}
+
+fn build_wizard(home: str, wid: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if wid == "audio" { return wizard_audio() }
+    if wid == "stats" {
+        let cpu = read_cpu_pct()
+        let (mu, mt, mp) = read_mem_info()
+        let gpus = read_gpus()
+        let disks = read_disks()
+        let lines: Vec<str> = [
+            "{\"op\":\"header\",\"title\":\"System\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"accent\"}",
+            "{\"op\":\"meter\",\"label\":\"CPU\",\"value\":\"\",\"pct\":\"$cpu\",\"tone\":\"${tone_for_pct(cpu)}\"}",
+            "{\"op\":\"meter\",\"label\":\"RAM\",\"value\":\"${fmt_gb_u64(mu)} / ${fmt_gb_u64(mt)}\",\"pct\":\"$mp\",\"tone\":\"${tone_for_pct(mp)}\"}",
+        ]
+        let gi: u64 = 0u64
+        while gi < gpus.len() && gi < 2u64 {
+            let g = gpus[gi]
+            lines.push("{\"op\":\"meter\",\"label\":\"${json_esc(g.name)}\",\"value\":\"${g.temp}°C · ${g.util}%\",\"pct\":\"${g.vram_pct}\",\"tone\":\"${tone_for_pct(g.vram_pct)}\"}")
+            gi += 1u64
+        }
+        let di: u64 = 0u64
+        while di < disks.len() && di < 2u64 {
+            let d = disks[di]
+            lines.push("{\"op\":\"meter\",\"label\":\"${json_esc(d.label)}\",\"value\":\"${d.free_gb} GB free\",\"pct\":\"${d.pct}\",\"tone\":\"${tone_for_pct(d.pct)}\"}")
+            di += 1u64
+        }
+        lines.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Open btop\",\"kind\":\"terminal\",\"cmd\":\"btop\"}")
+        lines.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move lines)
+    }
+    if wid == "disks" {
+        let disks = read_disks()
+        let lines: Vec<str> = ["{\"op\":\"header\",\"title\":\"Storage\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"accent\"}"]
+        let summ = ""
+        let i: u64 = 0u64
+        while i < disks.len() {
+            let d = disks[i]
+            lines.push("{\"op\":\"meter\",\"label\":\"${json_esc(d.label)} (${json_esc(d.path)})\",\"value\":\"${d.free_gb} GB free\",\"pct\":\"${d.pct}\",\"tone\":\"${tone_for_pct(d.pct)}\"}")
+            if !summ.is_empty() { summ = "$summ\n" }
+            summ = "${summ}${d.path}: ${d.free_gb} GB free (${d.pct}% used)"
+            i += 1u64
+        }
+        lines.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Inspect disk usage\",\"kind\":\"terminal\",\"cmd\":\"ncdu ~\"}")
+        lines.push("{\"op\":\"action\",\"key\":\"C\",\"label\":\"Copy summary\",\"kind\":\"copy\",\"text\":\"${json_esc(summ)}\"}")
+        lines.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move lines)
+    }
+    if wid == "ram" {
+        let (mu, mt, mp) = read_mem_info()
+        let lines: Vec<str> = [
+            "{\"op\":\"header\",\"title\":\"Memory\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"accent\"}",
+            "{\"op\":\"meter\",\"label\":\"RAM\",\"value\":\"${fmt_gb_u64(mu)} / ${fmt_gb_u64(mt)}\",\"pct\":\"$mp\",\"tone\":\"${tone_for_pct(mp)}\"}",
+            "{\"op\":\"row\",\"head\":\"1\",\"cols\":\"PROCESS|PID|CPU|RAM\"}",
+        ]
+        let pargs: Vec<str> = ["-eo", "pid,comm,%cpu,rss", "--sort=-rss"]
+        let (rc, so, _) = run_cmd("ps", pargs.view_of(), 1500u64)
+        if rc == 0 {
+            let lns = so.lines()
+            let i: u64 = 1u64
+            while i < lns.len() && i <= 7u64 {
+                let cols: Vec<str> = []
+                let ps = lns[i].split(" ")
+                let pi: u64 = 0u64
+                while pi < ps.len() { let t = ps[pi].trim(); if !t.is_empty() { cols.push(t.clone()) }; pi += 1u64 }
+                if cols.len() >= 4u64 {
+                    let rss_kb = (try { std.num.parse_u64(cols[3u64])? } catch { _ => 0u64 })
+                    let mb = rss_kb / 1024u64
+                    let mem_s = if mb >= 1024u64 { "${mb / 1024u64}.${((mb % 1024u64) * 10u64) / 1024u64} GB" } else { "$mb MB" }
+                    let nm = if cols[1u64].len() > 22u64 { cols[1u64][0u64..22u64].clone() } else { cols[1u64].clone() }
+                    lines.push("{\"op\":\"row\",\"cols\":\"${json_esc(nm)}|${json_esc(cols[0u64])}|${json_esc(cols[2u64])}%|${mem_s}\"}")
+                }
+                i += 1u64
+            }
+        }
+        lines.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Open btop\",\"kind\":\"terminal\",\"cmd\":\"btop\"}")
+        lines.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move lines)
+    }
+    if wid == "ports" {
+        let sargs: Vec<str> = ["-tlnpH"]
+        let (_, so, _) = run_cmd("ss", sargs.view_of(), 1500u64)
+        let lns = so.lines()
+        let rows: Vec<str> = []
+        let seen: Vec<str> = []
+        let i: u64 = 0u64
+        while i < lns.len() {
+            let cols: Vec<str> = []
+            let ps = lns[i].split(" ")
+            let pi: u64 = 0u64
+            while pi < ps.len() { let t = ps[pi].trim(); if !t.is_empty() { cols.push(t.clone()) }; pi += 1u64 }
+            if cols.len() >= 4u64 {
+                let loc = cols[3u64]
+                let colon = loc.len()
+                while colon > 0u64 && loc.byte(colon - 1u64) != 58u8 { colon -= 1u64 }
+                let port = if colon > 0u64 { loc[colon..loc.len()].clone() } else { loc.clone() }
+                let dup = false
+                let si: u64 = 0u64
+                while si < seen.len() { if seen[si] == port { dup = true; break }; si += 1u64 }
+                if !dup && !port.is_empty() {
+                    seen.push(port.clone())
+                    let proc_nm = "system"
+                    let q1: u64 = 0u64
+                    while q1 < lns[i].len() && lns[i].byte(q1) != 34u8 { q1 += 1u64 }
+                    if q1 + 1u64 < lns[i].len() {
+                        let q2 = q1 + 1u64
+                        while q2 < lns[i].len() && lns[i].byte(q2) != 34u8 { q2 += 1u64 }
+                        if q2 > q1 + 1u64 { proc_nm = lns[i][(q1 + 1u64)..q2].clone() }
+                    }
+                    let loc_s = if loc.len() > 22u64 { loc[0u64..22u64].clone() } else { loc.clone() }
+                    rows.push(":$port|$loc_s|$proc_nm")
+                }
+            }
+            i += 1u64
+        }
+        let lim = if rows.len() < 8u64 { rows.len() } else { 8u64 }
+        let sub = if rows.len() > lim { "Showing $lim of ${rows.len()}" } else { "${rows.len()} listening" }
+        let lines: Vec<str> = [
+            "{\"op\":\"header\",\"title\":\"Listening ports\",\"subtitle\":\"$sub\",\"badge\":\"\",\"tone\":\"accent\"}",
+            "{\"op\":\"row\",\"head\":\"1\",\"cols\":\"PORT|ADDRESS|PROCESS\"}",
+        ]
+        let ri: u64 = 0u64
+        while ri < lim {
+            lines.push("{\"op\":\"row\",\"cols\":\"${json_esc(rows[ri])}\"}")
+            ri += 1u64
+        }
+        lines.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Show all listeners\",\"kind\":\"exec\",\"cmd\":\"ss -tlnp\"}")
+        lines.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move lines)
+    }
+    if wid == "repos" {
+        let dev_dir = "$home/dev"
+        let lines: Vec<str> = []
+        let dirty_n: u64 = 0u64
+        let checked: u64 = 0u64
+        let summ = ""
+        if (try { std.sys.Fs.list(dev_dir)? }) is .Ok(es) {
+            let i: u64 = 0u64
+            while i < es.len() && checked < 20u64 {
+                let nm = es[i].name
+                let p = "$dev_dir/$nm"
+                if (std.sys.Fs.exists("$p/.git") ?? false) || (std.sys.Fs.exists("$p/.jj") ?? false) {
+                    checked += 1u64
+                    let gargs: Vec<str> = ["-C", p.clone(), "status", "--porcelain"]
+                    let (rc, so, _) = run_cmd("git", gargs.view_of(), 800u64)
+                    if rc == 0 {
+                        let cnt: u64 = 0u64
+                        let gls = so.lines()
+                        let gi: u64 = 0u64
+                        while gi < gls.len() { if !gls[gi].trim().is_empty() { cnt += 1u64 }; gi += 1u64 }
+                        if cnt > 0u64 && dirty_n < 8u64 {
+                            let bargs: Vec<str> = ["-C", p.clone(), "rev-parse", "--abbrev-ref", "HEAD"]
+                            let (_, br_raw, _) = run_cmd("git", bargs.view_of(), 500u64)
+                            let br = br_raw.trim()
+                            let br_lbl = if !br.is_empty() && br != "HEAD" { "$br · " } else { "" }
+                            let f_lbl = if cnt == 1u64 { "1 file" } else { "$cnt files" }
+                            let act_s = if dirty_n == 0u64 { "1" } else { "0" }
+                            let tone = if dirty_n == 0u64 { "accent" } else { "neutral" }
+                            lines.push("{\"op\":\"control\",\"label\":\"${json_esc(nm)}\",\"value\":\"${json_esc(br_lbl)}$f_lbl\",\"pct\":\"0\",\"active\":\"$act_s\",\"muted\":\"0\",\"tone\":\"$tone\",\"select\":\"condenser-tool open '${json_esc(p)}'\",\"toggle\":\"condenser-tool reveal '${json_esc(p)}'\"}")
+                            if !summ.is_empty() { summ = "$summ\n" }
+                            summ = "${summ}$nm: $cnt files ($p)"
+                            dirty_n += 1u64
+                        }
+                    }
+                }
+                i += 1u64
+            }
+        }
+        let out: Vec<str> = ["{\"op\":\"header\",\"title\":\"Uncommitted changes\",\"subtitle\":\"$dirty_n with changes ($checked checked)\",\"badge\":\"\",\"tone\":\"accent\"}"]
+        if dirty_n == 0u64 {
+            out.push("{\"op\":\"text\",\"body\":\"No changes found in checked repositories.\"}")
+        } else {
+            let k: u64 = 0u64
+            while k < lines.len() { out.push(lines[k].clone()); k += 1u64 }
+            out.push("{\"op\":\"action\",\"key\":\"C\",\"label\":\"Copy summary\",\"kind\":\"copy\",\"text\":\"${json_esc(summ)}\"}")
+        }
+        out.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move out)
+    }
+    if wid == "fleet" {
+        let fl_json = bb_fleet_json(home, 8u64, false)
+        let cur = std.json.Cursor.new(std.bytes.of_str(fl_json).view_of())
+        let active = (try { cur.field("counts")?.field("active")?.as_u64()? } catch { _ => 0u64 })
+        let running = (try { cur.field("counts")?.field("running")?.as_u64()? } catch { _ => 0u64 })
+        let pend = (try { cur.field("counts")?.field("pending_approvals")?.as_u64()? } catch { _ => 0u64 })
+        let sub = if pend > 0u64 { "$active active · $running running · $pend waiting" } else { "$active active · $running running" }
+        let out: Vec<str> = [
+            "{\"op\":\"header\",\"title\":\"BB threads\",\"subtitle\":\"$sub\",\"badge\":\"\",\"tone\":\"accent\"}",
+            "{\"op\":\"row\",\"head\":\"1\",\"cols\":\"THREAD|PROJECT|STATE\"}",
+        ]
+        if (try { cur.field("threads")? }) is .Ok(tarr) {
+            let ti: u64 = 0u64
+            while ti < 8u64 {
+                if (try { tarr.index(ti)? }) is .Ok(tr) {
+                    let ttl_r = (try { tr.field("title")?.as_str()? } catch { _ => "" })
+                    let ttl = if ttl_r.len() > 34u64 { ttl_r[0u64..34u64].clone() } else { ttl_r.clone() }
+                    let prj_r = (try { tr.field("project")?.as_str()? } catch { _ => "" })
+                    let prj = if prj_r.len() > 16u64 { prj_r[0u64..16u64].clone() } else { prj_r.clone() }
+                    let st = (try { tr.field("status")?.as_str()? } catch { _ => "" })
+                    let pn = (try { tr.field("pending")?.as_u64()? } catch { _ => 0u64 })
+                    let st_s = if pn > 0u64 { "waiting" } else { st.clone() }
+                    out.push("{\"op\":\"row\",\"cols\":\"${json_esc(ttl)}|${json_esc(prj)}|${json_esc(st_s)}\"}")
+                    ti += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        out.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Focus BB\",\"kind\":\"launch\",\"cmd\":\"condenser-tool focus bb-desktop\"}")
+        out.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move out)
+    }
+    if wid == "quota" {
+        let raw = fetch_bb_quotas_raw(home)
+        if raw.is_empty() { return .None }
+        let out: Vec<str> = ["{\"op\":\"header\",\"title\":\"Usage limits\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"accent\"}"]
+        // Extract provider windows via jq if available for clean arbitrary-key traversal
+        let jq_q = r#"to_entries[] | .key as $k | (.value.windows // [])[] | [$k, (.label // "Window"), ((.usedPercent // 0) | round | tostring), (.resetsAt // "")] | @tsv"#
+        let (_, so, _) = run_sh("printf '%s' ${shell_quote(raw)} | jq -r ${shell_quote(jq_q)}", 2000u64)
+        let summ = ""
+        let lns = so.lines()
+        let i: u64 = 0u64
+        while i < lns.len() {
+            let cs = lns[i].split("\t")
+            if cs.len() >= 3u64 {
+                let pname = match cs[0u64] {
+                    "acp-antigravity" | "acp-agy" => "Antigravity"
+                    "claude-code" => "Claude"
+                    "codex" => "Codex"
+                    "acp-opencode" => "OpenCode"
+                    "acp-grok" => "Grok"
+                    _ => cs[0u64].clone()
+                }
+                let wlbl = cs[1u64].replace(" Models: ", " · ").replace("Five Hour", "5h").replace(" Limit", "").trim().clone()
+                let pct = (try { std.num.parse_u64(cs[2u64])? } catch { _ => 0u64 })
+                let pct_c = if pct > 100u64 { 100u64 } else { pct }
+                let full_lbl = "$pname · $wlbl"
+                let lbl = if full_lbl.len() > 38u64 { full_lbl[0u64..38u64].clone() } else { move full_lbl }
+                out.push("{\"op\":\"meter\",\"label\":\"${json_esc(lbl)}\",\"value\":\"${pct}%\",\"pct\":\"$pct_c\",\"tone\":\"${tone_for_pct(pct_c)}\"}")
+                if !summ.is_empty() { summ = "$summ\n" }
+                summ = "${summ}$pname $wlbl: ${pct}% used"
+            }
+            i += 1u64
+        }
+        if summ.is_empty() {
+            out.push("{\"op\":\"text\",\"body\":\"No active quota windows reported.\"}")
+        } else {
+            out.push("{\"op\":\"action\",\"key\":\"C\",\"label\":\"Copy summary\",\"kind\":\"copy\",\"text\":\"${json_esc(summ)}\"}")
+        }
+        out.push("{\"op\":\"done\",\"toast\":\"\"}")
+        return .Some(move out)
+    }
+    .None
+}
+
+fn map_wizard_slug(raw: str) -> str {
+    match lower_ascii(raw.trim()) {
+        "audio" | "audio-routing" => "audio"
+        "stats" | "sys" | "system" | "system-stats" => "stats"
+        "quota" | "quotas" | "usage" | "limits" | "ai-quota" => "quota"
+        "fleet" | "threads" | "agents" | "bb-fleet" => "fleet"
+        "disks" | "storage" | "disk-usage" => "disks"
+        "ram" | "memory" | "top-memory" => "ram"
+        "ports" | "listening-ports" => "ports"
+        "repos" | "git-repos" => "repos"
+        _ => ""
+    }
+}
+
+fn parse_ndjson_lines(raw: str) -> Vec<str> {
+    let ops: Vec<str> = []
+    let last_hdr: i64 = -1i64
+    let lns = raw.lines()
+    let i: u64 = 0u64
+    while i < lns.len() {
+        let s = lns[i].trim()
+        if !s.is_empty() && !s.starts_with("```") {
+            if s.starts_with("{") && s.ends_with("}") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+                if (try { cur.field("op")?.as_str()? }) is .Ok(op_v) {
+                    if op_v == "header" { last_hdr = ops.len().to_i64() }
+                    ops.push(s.clone())
+                    i += 1u64
+                    continue
+                }
+            }
+            ops.push("{\"op\":\"text\",\"body\":\"${json_esc(s)}\"}")
+        }
+        i += 1u64
+    }
+    if last_hdr > 0i64 {
+        let trimmed: Vec<str> = []
+        let k = last_hdr.to_u64()
+        while k < ops.len() { trimmed.push(ops[k].clone()); k += 1u64 }
+        return move trimmed
+    }
+    move ops
+}
+
+pub fn agent_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if args.len() < 2u64 { return 1u8 }
+    let raw_arg = args[0u64].trim().clone()
+    let out_path = args[1u64].clone()
+    let handoff_arg = if args.len() >= 3u64 { args[2u64].trim().clone() } else { "" }
+    if raw_arg.is_empty() || out_path.is_empty() { return 1u8 }
+
+    // 1. Check explicit zero-LLM native wizards first
+    let wid = ""
+    let query = raw_arg.clone()
+    if raw_arg.starts_with("WIZARD:") {
+        let rest = raw_arg[7u64..raw_arg.len()]
+        let bar: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < rest.len() { if rest.byte(k) == 124u8 { bar = .Some(k); break }; k += 1u64 }
+        let (wraw, warg) = match bar {
+            .Some(p) => (rest[0u64..p].clone(), rest[(p + 1u64)..rest.len()].clone())
+            .None => (rest.clone(), "")
+        }
+        wid = map_wizard_slug(wraw)
+        if !warg.is_empty() { query = move warg }
+    } else {
+        wid = map_wizard_slug(raw_arg)
+    }
+
+    if !wid.is_empty() {
+        if build_wizard(home, wid) is .Some(wlines) {
+            atomic_write_lines(out_path, wlines.view_of())
+            return 0u8
+        }
+    }
+
+    // 2. Pre-baked read-only discovery for file/media queries
+    let ql = lower_ascii(query)
+    let disc_ctx = ""
+    if ql.contains("find") || ql.contains("search") || ql.contains("video") || ql.contains("clip") || ql.contains("mp4") || ql.contains("recording") || ql.contains("screenshot") || ql.contains("image") || ql.contains("file") || ql.contains("folder") || ql.contains("locate") || ql.contains("watch") || ql.contains("play") || ql.contains("open") {
+        let prog: Vec<str> = [
+            "{\"op\":\"text\",\"body\":\"${json_esc(query)}\"}",
+            "{\"op\":\"kv\",\"key\":\"● Searching local index…\",\"val\":\"\"}",
+        ]
+        atomic_write_lines(out_path, prog.view_of())
+        let (src, sjson) = search_json(home, query, "any", 10u64)
+        if src == 0u8 && !sjson.is_empty() {
+            disc_ctx = "\nSEARCH RESULTS:\n$sjson\n"
+        }
+    }
+
+    let handoff_ctx = ""
+    if !handoff_arg.is_empty() {
+        if read_text_opt(handoff_arg) is .Some(htxt) {
+            let cur = std.json.Cursor.new(std.bytes.of_str(htxt).view_of())
+            let hp = (try { cur.field("prompt")?.as_str()? } catch { _ => "" }).trim().clone()
+            if hp == query {
+                handoff_ctx = "\nHANDOFF:\n$htxt\n"
+            }
+        }
+    }
+
+    let repo_root = condenser.config.resolve_repo_root(home)
+    let cfg = condenser.config.load_all(home, repo_root, false)
+    let prov = lower_ascii(cfg.agent.provider)
+    let model_opt = cfg.agent.model.trim().clone()
+    if prov.is_empty() || prov == "auto" {
+        let cands: Vec<str> = ["agy", "claude", "codex", "opencode", "pi"]
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            if which_exists(cands[ci]) { prov = cands[ci].clone(); break }
+            ci += 1u64
+        }
+    }
+
+    let thinking: Vec<str> = [
+        "{\"op\":\"text\",\"body\":\"${json_esc(query)}\"}",
+        "{\"op\":\"kv\",\"key\":\"● Thinking…\",\"val\":\"\"}",
+    ]
+    atomic_write_lines(out_path, thinking.view_of())
+
+    let sys_prompt = "You are Condenser on Linux / Wayland.\nYou have MCP tools under server `condenser` (`condenser_resolve`, `condenser_search`, `condenser_context`, `condenser_windows`, `condenser_audio`, `condenser_play`, `condenser_open`, `condenser_reveal`, `condenser_focus`, `condenser_copy`, `condenser_toast`, `condenser_render_ui`, `condenser_cua_start`, `condenser_cua_kill`, `condenser_actions_list`, `condenser_action_run`).\nPrefer `condenser_resolve` with `learn_alias`/`learn_route` when resolving fuzzy targets. Never output bash find/ls/grep to search files.\nOUTPUT: strict flat NDJSON (one JSON object per line, no markdown fences): header, control, text, kv, row, action.\n"
+    let prompt_body = "${sys_prompt}${handoff_ctx}${disc_ctx}\nUSER: $query"
+
+    let raw_out = ""
+    let err_msg = ""
+
+    if prov == "custom" && !cfg.agent.cmd.is_empty() {
+        let rendered = cfg.agent.cmd.replace("{{prompt}}", shell_quote(prompt_body)).replace("{{model}}", shell_quote(model_opt))
+        let (rc, so, se) = run_sh(rendered, 120_000u64)
+        raw_out = so.trim().clone()
+        if rc != 0 { err_msg = se.trim().clone() }
+    } else if prov == "agy" {
+        let settings = r#"{"permissions":{"allow":["mcp(condenser/*)","read_file(*)","view_file(*)","list_dir(*)","grep_search(*)","find_by_name(*)","search_web(*)","read_url_content(*)"]}}"#
+        let aargs: Vec<str> = ["--settings", settings, "--disable-slash-commands", "--output-format", "stream-json", "--print-timeout", "0s"]
+        if !model_opt.is_empty() { aargs.push("--model"); aargs.push(model_opt.clone()) }
+        aargs.push("-p")
+        aargs.push(prompt_body.clone())
+        let (_, so, se) = run_cmd("agy", aargs.view_of(), 180_000u64)
+        let lns = so.lines()
+        let li: u64 = 0u64
+        while li < lns.len() {
+            let s = lns[li].trim()
+            if s.starts_with("{") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
+                let ev = (try { cur.field("event")?.as_str()? } catch { _ => "" })
+                if ev == "result" {
+                    let resp = (try { cur.field("result")?.field("response")?.as_str()? } catch { _ => "" }).trim().clone()
+                    if !resp.is_empty() { raw_out = move resp }
+                    let er = (try { cur.field("result")?.field("error")?.as_str()? } catch { _ => "" }).trim().clone()
+                    if !er.is_empty() { err_msg = move er }
+                }
+            }
+            li += 1u64
+        }
+        if raw_out.is_empty() && err_msg.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "claude" {
+        let cargs: Vec<str> = ["--output-format", "json", "-p", prompt_body.clone()]
+        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
+        let (_, so, se) = run_cmd("claude", cargs.view_of(), 180_000u64)
+        let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+        let res = (try { cur.field("result")?.as_str()? } catch { _ => "" }).trim().clone()
+        raw_out = if !res.is_empty() { move res } else { so.trim().clone() }
+        if raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "codex" {
+        let cargs: Vec<str> = ["exec"]
+        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
+        cargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("codex", cargs.view_of(), 180_000u64)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "opencode" {
+        let oargs: Vec<str> = ["run"]
+        if !model_opt.is_empty() { oargs.push("--model"); oargs.push(model_opt.clone()) }
+        oargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("opencode", oargs.view_of(), 180_000u64)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "pi" {
+        let pargs: Vec<str> = []
+        if !model_opt.is_empty() { pargs.push("--model"); pargs.push(model_opt.clone()) }
+        pargs.push("-p")
+        pargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("pi", pargs.view_of(), 180_000u64)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else {
+        err_msg = "No supported agent CLI found on PATH. Configure [agent] in ~/.config/condenser/actions.toml."
+    }
+
+    let ops = parse_ndjson_lines(raw_out)
+    if ops.is_empty() {
+        let msg = if err_msg.is_empty() { "No response returned." } else { err_msg.clone() }
+        ops.push("{\"op\":\"header\",\"title\":\"Could not complete request\",\"subtitle\":\"\",\"badge\":\"Error\",\"tone\":\"warn\"}")
+        ops.push("{\"op\":\"text\",\"body\":\"${json_esc(msg)}\"}")
+    }
+    ops.push("{\"op\":\"done\",\"toast\":\"\"}")
+    atomic_write_lines(out_path, ops.view_of())
+    0u8
+}

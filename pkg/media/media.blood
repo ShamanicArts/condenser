@@ -1,0 +1,1596 @@
+namespace condenser.media
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood Media Engine (Zero Python)
+// Replaces condenser-preview, condenser-gif, and condenser-emoji.
+// ---------------------------------------------------------------------------
+
+fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? }
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 { b.push_byte(92u8); b.push_byte(34u8) }
+        else if c == 92u8 { b.push_byte(92u8); b.push_byte(92u8) }
+        else if c == 10u8 { b.push_byte(92u8); b.push_byte(110u8) }
+        else if c == 13u8 { b.push_byte(92u8); b.push_byte(114u8) }
+        else if c == 9u8 { b.push_byte(92u8); b.push_byte(116u8) }
+        else if c >= 32u8 { b.push_byte(c) }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn clean_tsv(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let esc = s.replace("'", "'\\''")
+    "'$esc'"
+}
+
+fn run_cmd(bin: str, args: [str], timeout_ms: u64) -> (i32, str, str) needs { std.sys.Process } {
+    let argv: Vec<str> = ["CONDENSER_IN_HOST=1", bin.clone()]
+    let i: u64 = 0u64
+    while i < args.len() {
+        argv.push(args[i].clone())
+        i += 1u64
+    }
+    let c = std.sys.Command {
+        program: "env",
+        args: move argv,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+fn run_sh(cmd: str, timeout_ms: u64) -> (i32, str, str) needs { std.sys.Process } {
+    let wrapped = "export CONDENSER_IN_HOST=1; $cmd"
+    let args: Vec<str> = ["-lc", move wrapped]
+    let c = std.sys.Command {
+        program: "bash",
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+fn which_exists(bin: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [bin.clone()]
+    let (rc, _, _) = run_cmd("which", args.view_of(), 2000u64)
+    rc == 0
+}
+
+fn ensure_dir(path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let args: Vec<str> = ["-p", path.clone()]
+        let _ = run_cmd("mkdir", args.view_of(), 3000u64)
+    }
+}
+
+fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return path[0u64..(i - 1u64)].clone()
+        }
+        i -= 1u64
+    }
+    "."
+}
+
+fn file_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return path[i..path.len()].clone()
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+fn file_stem(path: str) -> str {
+    let bn = file_basename(path)
+    let i = bn.len()
+    while i > 0u64 {
+        if bn.byte(i - 1u64) == 46u8 {
+            return bn[0u64..(i - 1u64)].clone()
+        }
+        i -= 1u64
+    }
+    move bn
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    move opt
+}
+
+fn read_bytes_opt(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_regular_bounded(path, max_bytes)? }) is .Ok(b) {
+        return .Some(b.view_of().to_vec())
+    }
+    .None
+}
+
+fn trim_byte(s: str, ch: u8) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && s.byte(lo) == ch { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) == ch { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+fn file_ext_lower(path: str) -> str {
+    let bn = file_basename(path)
+    let i = bn.len()
+    while i > 0u64 {
+        if bn.byte(i - 1u64) == 46u8 {
+            let sub = bn[(i - 1u64)..bn.len()].clone()
+            return lower_ascii(sub)
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+fn human_size(sz: u64) -> str {
+    if sz >= 1_048_576u64 {
+        let tenths = (sz * 10u64) / 1_048_576u64
+        return "${tenths / 10u64}.${tenths % 10u64} MB"
+    }
+    if sz >= 1024u64 {
+        return "${sz / 1024u64} KB"
+    }
+    "$sz B"
+}
+
+fn hash_fnv64_hex(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let sh: u64 = 60u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let nib = ((h >> sh) & 15u64)
+        out.push_byte(digits.byte(nib))
+        if sh >= 4u64 { sh -= 4u64 }
+        k += 1u64
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+fn url_encode_plus(s: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 {
+            out.push_byte(c)
+        } else if c == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(digits.byte((c >> 4u8).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn is_img_ext(ext: str) -> bool {
+    ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".bmp"
+}
+
+fn is_vid_ext(ext: str) -> bool {
+    ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".mov"
+}
+
+fn is_audio_ext(ext: str) -> bool {
+    ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".ogg" || ext == ".m4a" || ext == ".opus"
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood RGBA Image Compositing Helpers (Zero PIL)
+// ---------------------------------------------------------------------------
+
+fn contain_centered_rgba(src: view image.Image, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw = src.w
+    let sh = src.h
+    let canvas = Vec.filled((dst_w.to_u64() * dst_h.to_u64() * 4u64), 0u8)
+    if sw == 0u32 || sh == 0u32 { return move canvas }
+    let scale_w = dst_w.to_f64() / sw.to_f64()
+    let scale_h = dst_h.to_f64() / sh.to_f64()
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let tw = (sw.to_f64() * scale).to_u32()
+    let th = (sh.to_f64() * scale).to_u32()
+    let fit_w = if tw < 1u32 { 1u32 } else if tw > dst_w { dst_w } else { tw }
+    let fit_h = if th < 1u32 { 1u32 } else if th > dst_h { dst_h } else { th }
+    let resized = match (try { image.resize(src, fit_w, fit_h)? }) {
+        .Ok(im) => move im
+        .Err(_) => return move canvas
+    }
+    let ox = (dst_w - fit_w) / 2u32
+    let oy = (dst_h - fit_h) / 2u32
+    let y: u32 = 0u32
+    while y < fit_h {
+        let x: u32 = 0u32
+        while x < fit_w {
+            let si = ((y.to_u64() * fit_w.to_u64()) + x.to_u64()) * 4u64
+            let di = (((oy + y).to_u64() * dst_w.to_u64()) + (ox + x).to_u64()) * 4u64
+            if si + 3u64 < resized.pixels.len() && di + 3u64 < canvas.len() {
+                canvas[di] = resized.pixels[si]
+                canvas[di + 1u64] = resized.pixels[si + 1u64]
+                canvas[di + 2u64] = resized.pixels[si + 2u64]
+                canvas[di + 3u64] = resized.pixels[si + 3u64]
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    move canvas
+}
+
+fn cover_crop_rgba(src: view image.Image, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw = src.w
+    let sh = src.h
+    let out = Vec.filled((dst_w.to_u64() * dst_h.to_u64() * 4u64), 0u8)
+    if sw == 0u32 || sh == 0u32 { return move out }
+    let scale_w = dst_w.to_f64() / sw.to_f64()
+    let scale_h = dst_h.to_f64() / sh.to_f64()
+    let scale = if scale_w > scale_h { scale_w } else { scale_h }
+    let rw_f = sw.to_f64() * scale
+    let rh_f = sh.to_f64() * scale
+    let rw = if rw_f.to_u32() < dst_w { dst_w } else { rw_f.to_u32() }
+    let rh = if rh_f.to_u32() < dst_h { dst_h } else { rh_f.to_u32() }
+    let resized = match (try { image.resize(src, rw, rh)? }) {
+        .Ok(im) => move im
+        .Err(_) => return move out
+    }
+    let cx = (rw - dst_w) / 2u32
+    let cy = (rh - dst_h) / 2u32
+    let y: u32 = 0u32
+    while y < dst_h {
+        let x: u32 = 0u32
+        while x < dst_w {
+            let si = (((cy + y).to_u64() * rw.to_u64()) + (cx + x).to_u64()) * 4u64
+            let di = ((y.to_u64() * dst_w.to_u64()) + x.to_u64()) * 4u64
+            if si + 3u64 < resized.pixels.len() && di + 3u64 < out.len() {
+                out[di] = resized.pixels[si]
+                out[di + 1u64] = resized.pixels[si + 1u64]
+                out[di + 2u64] = resized.pixels[si + 2u64]
+                out[di + 3u64] = resized.pixels[si + 3u64]
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    move out
+}
+
+fn blit_rounded(mut canvas: Vec<u8>, cw: u32, ch: u32, tile: [u8], tw: u32, th: u32, ox: u32, oy: u32, radius: i64) {
+    let r2 = radius * radius
+    let y: u32 = 0u32
+    while y < th {
+        let x: u32 = 0u32
+        while x < tw {
+            let inside = true
+            let xi = x.to_i64()
+            let yi = y.to_i64()
+            let twi = tw.to_i64()
+            let thi = th.to_i64()
+            if xi < radius && yi < radius {
+                let dx = radius - xi
+                let dy = radius - yi
+                if dx * dx + dy * dy > r2 { inside = false }
+            } else if xi >= twi - radius && yi < radius {
+                let dx = xi - (twi - 1 - radius)
+                let dy = radius - yi
+                if dx * dx + dy * dy > r2 { inside = false }
+            } else if xi < radius && yi >= thi - radius {
+                let dx = radius - xi
+                let dy = yi - (thi - 1 - radius)
+                if dx * dx + dy * dy > r2 { inside = false }
+            } else if xi >= twi - radius && yi >= thi - radius {
+                let dx = xi - (twi - 1 - radius)
+                let dy = yi - (thi - 1 - radius)
+                if dx * dx + dy * dy > r2 { inside = false }
+            }
+            if inside && (ox + x) < cw && (oy + y) < ch {
+                let si = ((y.to_u64() * tw.to_u64()) + x.to_u64()) * 4u64
+                let di = (((oy + y).to_u64() * cw.to_u64()) + (ox + x).to_u64()) * 4u64
+                if si + 3u64 < tile.len() && di + 3u64 < canvas.len() {
+                    canvas[di] = tile[si]
+                    canvas[di + 1u64] = tile[si + 1u64]
+                    canvas[di + 2u64] = tile[si + 2u64]
+                    canvas[di + 3u64] = tile[si + 3u64]
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+fn crop_alpha_bbox(src: view image.Image) -> image.Image {
+    let w = src.w
+    let h = src.h
+    let min_x = w
+    let min_y = h
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+    let found = false
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let idx = ((y.to_u64() * w.to_u64()) + x.to_u64()) * 4u64 + 3u64
+            if idx < src.pixels.len() && src.pixels[idx] > 8u8 {
+                found = true
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    if !found {
+        return image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() }
+    }
+    let rw = (max_x - min_x) + 1u32
+    let rh = (max_y - min_y) + 1u32
+    match (try { image.crop(src, image.Rect { x: min_x, y: min_y, w: rw, h: rh })? }) {
+        .Ok(cropped) => move cropped
+        .Err(_) => image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() }
+    }
+}
+
+fn strip_flat_background(src: view image.Image) -> image.Image {
+    let w = src.w
+    let h = src.h
+    let px = src.pixels.clone()
+    if w < 4u32 || h < 4u32 || px.len() < (w.to_u64() * h.to_u64() * 4u64) {
+        return image.Image { w, h, pixels: move px }
+    }
+    let c0 = 0u64
+    let c1 = ((w - 1u32).to_u64()) * 4u64
+    let c2 = ((h - 1u32).to_u64() * w.to_u64()) * 4u64
+    let c3 = (((h - 1u32).to_u64() * w.to_u64()) + (w - 1u32).to_u64()) * 4u64
+    if px[c0 + 3u64] < 200u8 || px[c1 + 3u64] < 200u8 || px[c2 + 3u64] < 200u8 || px[c3 + 3u64] < 200u8 {
+        return crop_alpha_bbox(image.Image { w, h, pixels: move px })
+    }
+    let bg_r = px[c0].to_i64()
+    let bg_g = px[c0 + 1u64].to_i64()
+    let bg_b = px[c0 + 2u64].to_i64()
+    let corners: Vec<u64> = [c1, c2, c3]
+    let ci: u64 = 0u64
+    while ci < corners.len() {
+        let off = corners[ci]
+        let dr = (px[off].to_i64() - bg_r).abs()
+        let dg = (px[off + 1u64].to_i64() - bg_g).abs()
+        let db = (px[off + 2u64].to_i64() - bg_b).abs()
+        if dr + dg + db > 45 {
+            return image.Image { w, h, pixels: move px }
+        }
+        ci += 1u64
+    }
+    let total = w.to_u64() * h.to_u64()
+    let visited = Vec.filled(total, 0u8)
+    let qx: Vec<u32> = []
+    let qy: Vec<u32> = []
+    let x: u32 = 0u32
+    while x < w {
+        qx.push(x); qy.push(0u32)
+        qx.push(x); qy.push(h - 1u32)
+        x += 1u32
+    }
+    let y: u32 = 0u32
+    while y < h {
+        qx.push(0u32); qy.push(y)
+        qx.push(w - 1u32); qy.push(y)
+        y += 1u32
+    }
+    let head: u64 = 0u64
+    while head < qx.len() {
+        let cx = qx[head]
+        let cy = qy[head]
+        head += 1u64
+        let idx = (cy.to_u64() * w.to_u64()) + cx.to_u64()
+        if visited[idx] != 0u8 { continue }
+        visited[idx] = 1u8
+        let off = idx * 4u64
+        let dist = (px[off].to_i64() - bg_r).abs() + (px[off + 1u64].to_i64() - bg_g).abs() + (px[off + 2u64].to_i64() - bg_b).abs()
+        if dist <= 52 {
+            px[off + 3u64] = 0u8
+            if cx > 0u32 { qx.push(cx - 1u32); qy.push(cy) }
+            if cx + 1u32 < w { qx.push(cx + 1u32); qy.push(cy) }
+            if cy > 0u32 { qx.push(cx); qy.push(cy - 1u32) }
+            if cy + 1u32 < h { qx.push(cx); qy.push(cy + 1u32) }
+        } else if dist <= 90 {
+            let a_old = px[off + 3u64].to_i64()
+            let na = (a_old * (dist - 52)) / 38
+            px[off + 3u64] = if na < 0 { 0u8 } else if na > 255 { 255u8 } else { na.to_u8() }
+        }
+    }
+    crop_alpha_bbox(image.Image { w, h, pixels: move px })
+}
+
+// ---------------------------------------------------------------------------
+// 1. PREVIEW CLI (`condenser preview [--batch] src dst meta`)
+// ---------------------------------------------------------------------------
+
+struct MediaPick {
+    mtime: i64
+    path: str
+    is_vid: bool
+}
+
+fn render_folder_grid(folder: str, dst: str, meta: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w: u32 = 448u32
+    let h: u32 = 270u32
+    let expected: u64 = 448u64 * 270u64 * 4u64
+    if (try { std.sys.Fs.stat(dst)? }) is .Ok(dst_st) {
+        if (try { std.sys.Fs.stat(folder)? }) is .Ok(fld_st) {
+            if dst_st.len == expected && dst_st.modified.ns >= fld_st.modified.ns {
+                return 0u8
+            }
+        }
+    }
+    let entries = match (try { std.sys.Fs.list(folder)? }) {
+        .Ok(es) => move es
+        .Err(_) => return 1u8
+    }
+    let picks: Vec<MediaPick> = []
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if !nm.starts_with(".") {
+            total += 1u64
+            let ext = file_ext_lower(nm)
+            if is_img_ext(ext) || is_vid_ext(ext) {
+                let fp = "$folder/$nm"
+                let mt = match (try { std.sys.Fs.stat(fp)? }) {
+                    .Ok(st) => st.modified.ns
+                    .Err(_) => 0i64
+                }
+                picks.push(MediaPick { mtime: mt, path: move fp, is_vid: is_vid_ext(ext) })
+            }
+        }
+        i += 1u64
+    }
+    if picks.is_empty() { return 1u8 }
+    // Insertion sort descending by mtime (top 4)
+    let a: u64 = 1u64
+    while a < picks.len() {
+        let b = a
+        while b > 0u64 && picks[b].mtime > picks[b - 1u64].mtime {
+            let tmp = MediaPick { mtime: picks[b].mtime, path: picks[b].path.clone(), is_vid: picks[b].is_vid }
+            picks[b] = MediaPick { mtime: picks[b - 1u64].mtime, path: picks[b - 1u64].path.clone(), is_vid: picks[b - 1u64].is_vid }
+            picks[b - 1u64] = move tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    ensure_dir(parent_dir(dst))
+    let gap: u32 = 6u32
+    let cw: u32 = (w - gap) / 2u32
+    let ch: u32 = (h - gap) / 2u32
+    let canvas = Vec.filled(expected, 0u8)
+    let xs: Vec<u32> = [0u32, cw + gap, 0u32, cw + gap]
+    let ys: Vec<u32> = [0u32, 0u32, ch + gap, ch + gap]
+    let placed: u64 = 0u64
+    let pi: u64 = 0u64
+    let lim = if picks.len() < 4u64 { picks.len() } else { 4u64 }
+    while pi < lim {
+        let p = picks[pi].path
+        let tile_opt: Option<Vec<u8>> = .None
+        if picks[pi].is_vid {
+            let tmp_png = "${dst}.cell${pi}.png"
+            let vf = "scale=${cw}:${ch}:force_original_aspect_ratio=increase,crop=${cw}:${ch}"
+            let fargs: Vec<str> = ["-y", "-v", "error", "-ss", "1", "-i", p.clone(), "-vframes", "1", "-vf", vf.clone(), tmp_png.clone()]
+            let _ = run_cmd("ffmpeg", fargs.view_of(), 3000u64)
+            let ok_sz = match (try { std.sys.Fs.stat(tmp_png)? }) { .Ok(st) => st.len > 0u64, .Err(_) => false }
+            if !ok_sz {
+                let fargs0: Vec<str> = ["-y", "-v", "error", "-ss", "0", "-i", p.clone(), "-vframes", "1", "-vf", move vf, tmp_png.clone()]
+                let _ = run_cmd("ffmpeg", fargs0.view_of(), 3000u64)
+            }
+            if read_bytes_opt(tmp_png, 8_000_000u64) is .Some(raw) {
+                if (try { image.decode(raw.view_of(), image.Caps.default())? }) is .Ok(im) {
+                    tile_opt = .Some(cover_crop_rgba(im, cw, ch))
+                }
+            }
+            let _ = try { std.sys.Fs.remove(tmp_png)? }
+        } else {
+            if read_bytes_opt(p, 24_000_000u64) is .Some(raw) {
+                if (try { image.decode(raw.view_of(), image.Caps.default())? }) is .Ok(im) {
+                    tile_opt = .Some(cover_crop_rgba(im, cw, ch))
+                }
+            }
+        }
+        if tile_opt is .Some(tile) {
+            blit_rounded(mut canvas, w, h, tile.view_of(), cw, ch, xs[placed], ys[placed], 6i64)
+            placed += 1u64
+        }
+        pi += 1u64
+    }
+    if placed == 0u64 { return 1u8 }
+    let meta_txt = "$total items · $placed newest media previews"
+    let _ = try { std.sys.Fs.write_atomic(meta, std.bytes.of_str(meta_txt).view_of())? }
+    let _ = try { std.sys.Fs.write_atomic(dst, canvas.view_of())? }
+    0u8
+}
+
+fn render_one_preview(src: str, dst: str, meta: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let w: u32 = 448u32
+    let h: u32 = 270u32
+    let expected: u64 = 448u64 * 270u64 * 4u64
+    let st = match (try { std.sys.Fs.stat(src)? }) {
+        .Ok(s) => s
+        .Err(_) => return 1u8
+    }
+    if st.kind == .Dir {
+        return render_folder_grid(src, dst, meta)
+    }
+    if (try { std.sys.Fs.stat(dst)? }) is .Ok(dst_st) {
+        if dst_st.len == expected && dst_st.modified.ns >= st.modified.ns {
+            return 0u8
+        }
+    }
+    ensure_dir(parent_dir(dst))
+    let ext = file_ext_lower(src)
+    let sz_s = human_size(st.len)
+
+    if is_img_ext(ext) {
+        let raw = match read_bytes_opt(src, 32_000_000u64) {
+            .Some(b) => move b
+            .None => return 1u8
+        }
+        let im = match (try { image.decode(raw.view_of(), image.Caps.default())? }) {
+            .Ok(i) => move i
+            .Err(_) => return 1u8
+        }
+        let canvas = contain_centered_rgba(im, w, h)
+        let fmt = if ext.len() > 1u64 { ext[1u64..ext.len()].clone() } else { "IMG" }
+        let meta_txt = "${im.w}x${im.h} · ${fmt} · $sz_s"
+        let _ = try { std.sys.Fs.write_atomic(meta, std.bytes.of_str(meta_txt).view_of())? }
+        let _ = try { std.sys.Fs.write_atomic(dst, canvas.view_of())? }
+        return 0u8
+    }
+
+    if ext == ".pdf" {
+        let pfx = "${dst}.pdfp"
+        let pargs: Vec<str> = ["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to", "448", src.clone(), pfx.clone()]
+        let (rc, _, _) = run_cmd("pdftoppm", pargs.view_of(), 4500u64)
+        let png_p = "${pfx}.png"
+        if rc == 0 {
+            if read_bytes_opt(png_p, 16_000_000u64) is .Some(raw) {
+                if (try { image.decode(raw.view_of(), image.Caps.default())? }) is .Ok(im) {
+                    let canvas = contain_centered_rgba(im, w, h)
+                    let _ = try { std.sys.Fs.write_atomic(meta, std.bytes.of_str("PDF · Page 1 · $sz_s").view_of())? }
+                    let _ = try { std.sys.Fs.write_atomic(dst, canvas.view_of())? }
+                    let _ = try { std.sys.Fs.remove(png_p)? }
+                    return 0u8
+                }
+            }
+        }
+        let _ = try { std.sys.Fs.remove(png_p)? }
+        return 1u8
+    }
+
+    if is_audio_ext(ext) {
+        let tmp_raw = "${dst}.aud.tmp"
+        let fargs: Vec<str> = [
+            "-y", "-v", "error", "-i", src.clone(),
+            "-filter_complex", "aformat=channel_layouts=mono,showwavespic=s=448x270:colors=0x7aa2f7",
+            "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", tmp_raw.clone(),
+        ]
+        let (rc, _, _) = run_cmd("ffmpeg", fargs.view_of(), 5000u64)
+        if rc != 0 {
+            let _ = try { std.sys.Fs.remove(tmp_raw)? }
+            return 1u8
+        }
+        let info = sz_s.clone()
+        let pargs: Vec<str> = [
+            "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,channels:format=duration",
+            "-of", "json", src.clone(),
+        ]
+        let (prc, pso, _) = run_cmd("ffprobe", pargs.view_of(), 2000u64)
+        if prc == 0 && !pso.trim().is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(pso).view_of())
+            let dur_s = (try { cur.field("format")?.field("duration")?.as_str()? } catch { _ => "" })
+            let dur_f = (try { std.num.parse_f64(dur_s)? } catch { _ => 0.0f64 })
+            let dur_i = dur_f.to_u64()
+            let mins = dur_i / 60u64
+            let secs = dur_i % 60u64
+            let pad = if secs < 10u64 { "0" } else { "" }
+            let ext_u = if ext.len() > 1u64 { ext[1u64..ext.len()].clone() } else { "AUDIO" }
+            info = "${mins}:${pad}${secs} · ${ext_u} · ${sz_s}"
+        }
+        if read_bytes_opt(tmp_raw, expected + 64u64) is .Some(raw_b) {
+            if raw_b.len() == expected {
+                let _ = try { std.sys.Fs.write_atomic(meta, std.bytes.of_str(info).view_of())? }
+                let _ = try { std.sys.Fs.write_atomic(dst, raw_b.view_of())? }
+                let _ = try { std.sys.Fs.remove(tmp_raw)? }
+                return 0u8
+            }
+        }
+        let _ = try { std.sys.Fs.remove(tmp_raw)? }
+        return 1u8
+    }
+
+    // Video frame via ffmpeg
+    let tmp_raw = "${dst}.vid.tmp"
+    let vf = "scale=448:270:force_original_aspect_ratio=decrease,pad=448:270:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+    let seeks: Vec<str> = ["1", "0"]
+    let si: u64 = 0u64
+    let got_vid = false
+    while si < seeks.len() && !got_vid {
+        let vargs: Vec<str> = [
+            "-y", "-v", "error", "-ss", seeks[si].clone(), "-i", src.clone(),
+            "-vframes", "1", "-vf", vf.clone(), "-f", "rawvideo", "-pix_fmt", "rgba", tmp_raw.clone(),
+        ]
+        let _ = run_cmd("ffmpeg", vargs.view_of(), 5000u64)
+        if (try { std.sys.Fs.stat(tmp_raw)? }) is .Ok(tst) {
+            if tst.len == expected { got_vid = true }
+        }
+        si += 1u64
+    }
+    if !got_vid {
+        let _ = try { std.sys.Fs.remove(tmp_raw)? }
+        return 1u8
+    }
+    let info = sz_s.clone()
+    let pargs: Vec<str> = [
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration",
+        "-of", "json", src.clone(),
+    ]
+    let (prc, pso, _) = run_cmd("ffprobe", pargs.view_of(), 2000u64)
+    if prc == 0 && !pso.trim().is_empty() {
+        let cur = std.json.Cursor.new(std.bytes.of_str(pso).view_of())
+        let dur_s = (try { cur.field("format")?.field("duration")?.as_str()? } catch { _ => "" })
+        let dur_f = (try { std.num.parse_f64(dur_s)? } catch { _ => 0.0f64 })
+        let dur_i = dur_f.to_u64()
+        let mins = dur_i / 60u64
+        let secs = dur_i % 60u64
+        let pad = if secs < 10u64 { "0" } else { "" }
+        let vw = (try { cur.field("streams")?.index(0u64)?.field("width")?.as_u64()? } catch { _ => 0u64 })
+        let vh = (try { cur.field("streams")?.index(0u64)?.field("height")?.as_u64()? } catch { _ => 0u64 })
+        if vw > 0u64 && vh > 0u64 {
+            info = "${vw}x${vh} · ${mins}:${pad}${secs} · ${sz_s}"
+        } else {
+            info = "${mins}:${pad}${secs} · ${sz_s}"
+        }
+    }
+    if read_bytes_opt(tmp_raw, expected + 64u64) is .Some(raw_b) {
+        if raw_b.len() == expected {
+            let _ = try { std.sys.Fs.write_atomic(meta, std.bytes.of_str(info).view_of())? }
+            let _ = try { std.sys.Fs.write_atomic(dst, raw_b.view_of())? }
+            let _ = try { std.sys.Fs.remove(tmp_raw)? }
+            return 0u8
+        }
+    }
+    let _ = try { std.sys.Fs.remove(tmp_raw)? }
+    1u8
+}
+
+pub fn preview_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !args.is_empty() && args[0u64] == "--batch" {
+        let rc: u8 = 0u8
+        let i: u64 = 1u64
+        while i + 2u64 < args.len() {
+            if render_one_preview(args[i], args[i + 1u64], args[i + 2u64]) != 0u8 { rc = 1u8 }
+            i += 3u64
+        }
+        return rc
+    }
+    if args.len() < 3u64 { return 2u8 }
+    render_one_preview(args[0u64], args[1u64], args[2u64])
+}
+
+// ---------------------------------------------------------------------------
+// 2. GIF CLI (`condenser gif search-grid|widget|paste|copy-url ...`)
+// ---------------------------------------------------------------------------
+
+struct GifHit {
+    id: str
+    title: str
+}
+
+fn find_omagif(home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["omagif"]
+    let (rc, so, _) = run_cmd("which", args.view_of(), 1500u64)
+    if rc == 0 && !so.trim().is_empty() { return so.trim().clone() }
+    let p = "$home/.config/omarchy/plugins/jtm.omagif/omagif"
+    if std.sys.Fs.exists(p) ?? false { return move p }
+    ""
+}
+
+fn extract_giphy_hits_from_html(body: str, limit: u64) -> Vec<GifHit> {
+    let out: Vec<GifHit> = []
+    let seen: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = body.len()
+    let marker = "giphy.com/media/"
+    while pos + 30u64 < n && out.len() < limit {
+        // Scan for "giphy.com/media/"
+        let found: Option<u64> = .None
+        let k = pos
+        while k + marker.len() < n {
+            if body[k..(k + marker.len())] == marker {
+                found = .Some(k + marker.len())
+                break
+            }
+            k += 1u64
+        }
+        let start = match found { .Some(v) => v, .None => break }
+        let cur = start
+        // Optional v1.<something>/ prefix
+        if cur + 3u64 < n && body[cur..(cur + 3u64)] == "v1." {
+            while cur < n && body.byte(cur) != 47u8 { cur += 1u64 }
+            if cur < n { cur += 1u64 }
+        }
+        let id_start = cur
+        while cur < n {
+            let b = body.byte(cur)
+            if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+                cur += 1u64
+            } else {
+                break
+            }
+        }
+        let gid = body[id_start..cur].clone()
+        pos = cur + 1u64
+        if gid.len() < 8u64 || gid.len() > 28u64 { continue }
+        let dup = false
+        let si: u64 = 0u64
+        while si < seen.len() {
+            if seen[si] == gid { dup = true; break }
+            si += 1u64
+        }
+        if dup { continue }
+        // Look ahead up to 240 bytes for alt="..."
+        let title = gid.clone()
+        let end_scan = if cur + 240u64 < n { cur + 240u64 } else { n }
+        let ai = cur
+        while ai + 5u64 < end_scan {
+            if body[ai..(ai + 5u64)] == "alt=\"" {
+                let ts = ai + 5u64
+                let te = ts
+                while te < end_scan && body.byte(te) != 34u8 { te += 1u64 }
+                if te > ts {
+                    let sub_t = body[ts..te].clone()
+                    let raw_t = sub_t.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").trim().clone()
+                    if !raw_t.is_empty() { title = move raw_t }
+                }
+                break
+            }
+            ai += 1u64
+        }
+        seen.push(gid.clone())
+        out.push(GifHit { id: move gid, title: move title })
+    }
+    move out
+}
+
+fn search_gifs(home: str, query: str, limit: u64) -> Vec<GifHit> needs { std.sys.Fs, std.sys.Process } {
+    let omagif = find_omagif(home)
+    if !omagif.is_empty() {
+        let oargs: Vec<str> = ["search", query.clone(), "$limit"]
+        let (rc, so, _) = run_cmd(omagif, oargs.view_of(), 8000u64)
+        if rc == 0 && !so.trim().is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+            let out: Vec<GifHit> = []
+            let i: u64 = 0u64
+            while i < limit {
+                if (try { cur.index(i)? }) is .Ok(el) {
+                    let gid = (try { el.field("id")?.as_str()? } catch { _ => "" }).trim().clone()
+                    if !gid.is_empty() {
+                        let ttl = (try { el.field("title")?.as_str()? } catch { _ => "" }).trim().clone()
+                        out.push(GifHit { id: gid.clone(), title: if ttl.is_empty() { move gid } else { move ttl } })
+                    }
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if !out.is_empty() { return move out }
+        }
+    }
+    let q = query.trim()
+    let url = if q.is_empty() {
+        "https://giphy.com/trending-gifs"
+    } else {
+        "https://giphy.com/search/${url_encode_plus(q)}"
+    }
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    let cargs: Vec<str> = ["-sSL", "--max-time", "10", "-A", ua, move url]
+    let (rc, body, _) = run_cmd("curl", cargs.view_of(), 12000u64)
+    if rc != 0 || body.is_empty() { return [] }
+    extract_giphy_hits_from_html(body, limit)
+}
+
+fn render_gif_thumb_rgba(home: str, gid: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let gw: u32 = 200u32
+    let gh: u32 = 178u32
+    let expected: u64 = 200u64 * 178u64 * 4u64
+    let cdir = "$home/.cache/condenser/gifs"
+    ensure_dir(cdir)
+    let dst = "$cdir/${gid}_200x178.rgba"
+    let anim_dst = "$cdir/${gid}_200x178.anim"
+    if (try { std.sys.Fs.stat(dst)? }) is .Ok(ds) {
+        if (try { std.sys.Fs.stat(anim_dst)? }) is .Ok(as_) {
+            if ds.len == expected && as_.len >= (4u64 + expected) {
+                return move dst
+            }
+        }
+    }
+    let tmp_gif = "$cdir/${gid}.dl.tmp"
+    let urls: Vec<str> = [
+        "https://media.giphy.com/media/$gid/200w.gif",
+        "https://i.giphy.com/media/$gid/200w.gif",
+        "https://media.giphy.com/media/$gid/100w.gif",
+        "https://i.giphy.com/$gid.gif",
+    ]
+    let raw: Vec<u8> = []
+    let ui: u64 = 0u64
+    while ui < urls.len() && raw.is_empty() {
+        let cargs: Vec<str> = ["-sSL", "--max-time", "8", "-o", tmp_gif.clone(), urls[ui].clone()]
+        let (rc, _, _) = run_cmd("curl", cargs.view_of(), 9000u64)
+        if rc == 0 {
+            if read_bytes_opt(tmp_gif, 12_000_000u64) is .Some(bytes) {
+                if bytes.len() > 64u64 { raw = move bytes }
+            }
+        }
+        ui += 1u64
+    }
+    let _ = try { std.sys.Fs.remove(tmp_gif)? }
+    if raw.is_empty() { return "" }
+
+    let frames: Vec<Vec<u8>> = []
+    // Try multi-frame pure-Blood GIF decoder first!
+    if (try { image.gif_open(raw.view_of(), image.Caps.default())? }) is .Ok(gr) {
+        let fi: u64 = 0u64
+        while fi < 40u64 && frames.len() < 10u64 {
+            match (try { image.gif_next(raw.view_of(), mut gr)? }) {
+                .Ok(step_opt) => {
+                    if step_opt is .Some(_) {
+                        // Sample every 2nd frame after first 2 so we cover longer clips cleanly
+                        if fi < 2u64 || (fi % 2u64 == 0u64) {
+                            let f_rgba = cover_crop_rgba(gr.frame(), gw, gh)
+                            frames.push(move f_rgba)
+                        }
+                        fi += 1u64
+                    } else {
+                        break
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    if frames.is_empty() {
+        if (try { image.decode(raw.view_of(), image.Caps.default())? }) is .Ok(im) {
+            frames.push(cover_crop_rgba(im, gw, gh))
+        }
+    }
+    if frames.is_empty() { return "" }
+
+    let _ = try { std.sys.Fs.write_atomic(dst, frames[0u64].view_of())? }
+    let anim_buf = Vec.with_capacity(4u64 + frames.len() * expected)
+    let nf = frames.len().to_u32()
+    anim_buf.push((nf & 255u32).to_u8())
+    anim_buf.push(((nf >> 8u32) & 255u32).to_u8())
+    anim_buf.push(((nf >> 16u32) & 255u32).to_u8())
+    anim_buf.push(((nf >> 24u32) & 255u32).to_u8())
+    let k: u64 = 0u64
+    while k < frames.len() {
+        let bi: u64 = 0u64
+        while bi < frames[k].len() {
+            anim_buf.push(frames[k][bi])
+            bi += 1u64
+        }
+        k += 1u64
+    }
+    let _ = try { std.sys.Fs.write_atomic(anim_dst, anim_buf.view_of())? }
+    move dst
+}
+
+pub fn gif_cli(home: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() { return 2u8 }
+    let sub = args[0u64]
+    let cdir = "$home/.cache/condenser/gifs"
+    ensure_dir(cdir)
+
+    if sub == "copy-url" {
+        if args.len() < 2u64 { return 2u8 }
+        let url = "https://i.giphy.com/${args[1u64]}.gif"
+        let _ = run_sh("printf '%s' ${shell_quote(url)} | wl-copy --type 'text/plain;charset=utf-8'", 3000u64)
+        return 0u8
+    }
+
+    if sub == "paste" {
+        if args.len() < 2u64 { return 2u8 }
+        let gid = args[1u64]
+        let copy_only = args.len() >= 3u64 && args[2u64] == "--copy-only"
+        let out_gif = "$cdir/${gid}.gif"
+        let need_dl = match (try { std.sys.Fs.stat(out_gif)? }) { .Ok(st) => st.len < 128u64, .Err(_) => true }
+        if need_dl {
+            let urls: Vec<str> = [
+                "https://i.giphy.com/$gid.gif",
+                "https://media.giphy.com/media/$gid/giphy.gif",
+            ]
+            let ui: u64 = 0u64
+            while ui < urls.len() {
+                let cargs: Vec<str> = ["-sSL", "--max-time", "20", "-o", out_gif.clone(), urls[ui].clone()]
+                let (rc, _, _) = run_cmd("curl", cargs.view_of(), 22000u64)
+                if rc == 0 {
+                    if (try { std.sys.Fs.stat(out_gif)? }) is .Ok(st2) {
+                        if st2.len > 128u64 { break }
+                    }
+                }
+                ui += 1u64
+            }
+        }
+        let _ = run_sh("wl-copy --type image/gif < ${shell_quote(out_gif)}", 4000u64)
+        if !copy_only && which_exists("hyprctl") {
+            let hargs: Vec<str> = ["dispatch", "sendshortcut", "CTRL,V,activewindow"]
+            let _ = run_cmd("hyprctl", hargs.view_of(), 1500u64)
+        }
+        return 0u8
+    }
+
+    if sub == "widget" {
+        let q_parts: Vec<str> = []
+        let lim: u64 = 12u64
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1u64 < args.len() {
+                lim = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 12u64 })
+                i += 2u64
+            } else {
+                q_parts.push(args[i].clone())
+                i += 1u64
+            }
+        }
+        let q = ""
+        let qi: u64 = 0u64
+        while qi < q_parts.len() {
+            if qi > 0u64 { q = "$q " }
+            q = "$q${q_parts[qi]}"
+            qi += 1u64
+        }
+        let title = if q.trim().is_empty() { "Trending GIFs" } else { "GIFs: ${q.trim()}" }
+        println("{\"op\":\"header\",\"title\":\"${json_esc(title)}\",\"subtitle\":\"Searching Giphy...\",\"badge\":\"\",\"tone\":\"accent\"}")
+        let hits = search_gifs(home, q, lim)
+        if hits.is_empty() {
+            println("{\"op\":\"header\",\"title\":\"${json_esc(title)}\",\"subtitle\":\"No GIFs found\",\"badge\":\"Empty\",\"tone\":\"warn\"}")
+            return 0u8
+        }
+        println("{\"op\":\"header\",\"title\":\"${json_esc(title)}\",\"subtitle\":\"${hits.len()} results · Enter paste GIF · M copy URL\",\"badge\":\"\",\"tone\":\"accent\"}")
+        let hi: u64 = 0u64
+        while hi < hits.len() {
+            let g = hits[hi]
+            let lbl = if g.title.len() > 56u64 { g.title[0u64..56u64].clone() } else { g.title.clone() }
+            let act_s = if hi == 0u64 { "1" } else { "0" }
+            let gshort = if g.id.len() > 10u64 { g.id[0u64..10u64].clone() } else { g.id.clone() }
+            println("{\"op\":\"control\",\"label\":\"${json_esc(lbl)}\",\"value\":\"giphy/${json_esc(gshort)}\",\"pct\":\"0\",\"active\":\"$act_s\",\"muted\":\"0\",\"tone\":\"accent\",\"select\":\"condenser-gif paste '${json_esc(g.id)}'\",\"toggle\":\"condenser-gif copy-url '${json_esc(g.id)}'\"}")
+            hi += 1u64
+        }
+        return 0u8
+    }
+
+    if sub == "search-grid" {
+        let query = if args.len() >= 2u64 { args[1u64].clone() } else { "" }
+        let out_tsv = ""
+        let lim: u64 = 20u64
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1u64 < args.len() {
+                lim = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 20u64 })
+                i += 2u64
+            } else if out_tsv.is_empty() && !args[i].starts_with("--") {
+                out_tsv = args[i].clone()
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        let q = query.trim()
+        let key = hash_fnv64_hex(lower_ascii(q))
+        let cache_p = "$cdir/q3_${key}.tsv"
+        let now_ns = std.sys.Clock.wall().ns
+        if (try { std.sys.Fs.stat(cache_p)? }) is .Ok(cst) {
+            if (now_ns - cst.modified.ns) < 900_000_000_000i64 {
+                if read_text_opt(cache_p) is .Some(cached) {
+                    if !cached.trim().is_empty() {
+                        if !out_tsv.is_empty() && out_tsv != cache_p {
+                            ensure_dir(parent_dir(out_tsv))
+                            let _ = try { std.sys.Fs.write_atomic(out_tsv, std.bytes.of_str(cached).view_of())? }
+                        }
+                        return 0u8
+                    }
+                }
+            }
+        }
+        let hits = search_gifs(home, q, lim)
+        if hits.is_empty() {
+            if !out_tsv.is_empty() {
+                ensure_dir(parent_dir(out_tsv))
+                let _ = try { std.sys.Fs.write_atomic(out_tsv, std.bytes.of_str("EMPTY\n").view_of())? }
+            }
+            return 0u8
+        }
+        let payload = ""
+        let hi: u64 = 0u64
+        while hi < hits.len() {
+            let tp = render_gif_thumb_rgba(home, hits[hi].id)
+            let gid = clean_tsv(hits[hi].id)
+            let ttl_raw = clean_tsv(hits[hi].title)
+            let ttl = if ttl_raw.len() > 64u64 { ttl_raw[0u64..64u64].clone() } else { move ttl_raw }
+            payload = "${payload}${gid}\t${ttl}\t${tp}\n"
+            hi += 1u64
+        }
+        let _ = try { std.sys.Fs.write_atomic(cache_p, std.bytes.of_str(payload).view_of())? }
+        if !out_tsv.is_empty() && out_tsv != cache_p {
+            ensure_dir(parent_dir(out_tsv))
+            let _ = try { std.sys.Fs.write_atomic(out_tsv, std.bytes.of_str(payload).view_of())? }
+        }
+        return 0u8
+    }
+
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. EMOJI CLI (`condenser emoji dump-tsv|paste|render-icons|gen|setup`)
+// ---------------------------------------------------------------------------
+
+fn emit_builtin_emojis(mut out: str) {
+    let rows: Vec<str> = [
+        "😀\tgrinning face\tSmileys\thappy smile grin laugh\t",
+        "😂\tface with tears of joy\tSmileys\tlol laugh funny cry\t",
+        "😎\tsmiling face with sunglasses\tSmileys\tcool shades\t",
+        "🤔\tthinking face\tSmileys\thmm think wonder\t",
+        "🤯\texploding head\tSmileys\tmind blown shocked\t",
+        "💀\tskull\tSmileys\tdead lmao rip\t",
+        "🔥\tfire\tSymbols\tlit hot flame\t",
+        "✨\tsparkles\tSymbols\tmagic shiny stars\t",
+        "💯\thundred points\tSymbols\t100 perfect agree\t",
+        "🚀\trocket\tObjects\tlaunch ship fast space\t",
+        "⚡\thigh voltage\tSymbols\tfast lightning zap\t",
+        "👍\tthumbs up\tGestures\tyes ok good approve\t",
+        "👎\tthumbs down\tGestures\tno bad disapprove\t",
+        "🙏\tfolded hands\tGestures\tplease thanks pray\t",
+        "❤️\tred heart\tSymbols\tlove heart\t",
+        "✅\tcheck mark button\tSymbols\tdone yes pass ok\t",
+        "❌\tcross mark\tSymbols\tno fail wrong cancel\t",
+        "🎉\tparty popper\tActivities\tcelebrate congrats hooray\t",
+        "👀\teyes\tBody\tlook watching sus\t",
+        "🧠\tbrain\tBody\tsmart mind think\t",
+        "🐛\tbug\tAnimals\tinsect software bug\t",
+        "🎧\theadphone\tObjects\taudio music sound\t",
+        "🎬\tclapper board\tObjects\tvideo film movie\t",
+        "¯\\_(ツ)_/¯\tShrug\tKaomoji\tdunno whatever idk kaomoji\t",
+        "(╯°□°)╯︵ ┻━┻\tTable flip\tKaomoji\trage angry flip kaomoji\t",
+        "ಠ_ಠ\tDisapproval\tKaomoji\tstare judging really kaomoji\t",
+    ]
+    let i: u64 = 0u64
+    while i < rows.len() {
+        out = "${out}${rows[i]}\n"
+        i += 1u64
+    }
+}
+
+fn emoji_dump_tsv(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = ""
+    let img_dirs: Vec<str> = [
+        "$home/.local/share/condenser/emojis/images",
+        "$home/.local/share/elephant/emojis/images",
+    ]
+    let seen_imgs: Vec<str> = []
+    let di: u64 = 0u64
+    while di < img_dirs.len() {
+        if (try { std.sys.Fs.list(img_dirs[di])? }) is .Ok(entries) {
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let nm = entries[ei].name
+                let ext = file_ext_lower(nm)
+                if is_img_ext(ext) {
+                    let stem = file_stem(nm).replace("_", " ").replace("-", " ").trim().clone()
+                    let key = lower_ascii(stem)
+                    let dup = false
+                    let si: u64 = 0u64
+                    while si < seen_imgs.len() { if seen_imgs[si] == key { dup = true; break }; si += 1u64 }
+                    if !dup && !stem.is_empty() {
+                        seen_imgs.push(move key)
+                        let full = "${img_dirs[di]}/$nm"
+                        out = "${out}🖼\t${clean_tsv(stem)}\tCustom emote\t${clean_tsv(stem)} emote sticker image custom\t${clean_tsv(full)}\n"
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        di += 1u64
+    }
+
+    let loaded_std = false
+    let std_paths: Vec<str> = [
+        "$home/.local/share/condenser/emojis/standard.json",
+        "$home/.local/share/elephant/emojis/standard.json",
+    ]
+    let spi: u64 = 0u64
+    while spi < std_paths.len() && !loaded_std {
+        if read_text_opt(std_paths[spi]) is .Some(raw) {
+            let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+            let idx: u64 = 0u64
+            let b = std.bytes.Bytes.with_capacity(262_144u64)
+            b.push_bytes(std.bytes.of_str(out).view_of())
+            while true {
+                if (try { cur.index(idx)? }) is .Ok(it) {
+                    let val = clean_tsv(try { it.field("value")?.as_str()? } catch { _ => "" })
+                    let nm = clean_tsv(try { it.field("name")?.as_str()? } catch { _ => "" })
+                    let cat = clean_tsv(try { it.field("category")?.as_str()? } catch { _ => "Emoji" })
+                    let kws = ""
+                    if (try { it.field("keywords")? }) is .Ok(karr) {
+                        let ki: u64 = 0u64
+                        while ki < 24u64 {
+                            if (try { karr.index(ki)?.as_str()? }) is .Ok(ks) {
+                                if !kws.is_empty() { kws = "$kws " }
+                                kws = "${kws}${clean_tsv(ks)}"
+                                ki += 1u64
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if !val.is_empty() && !nm.is_empty() {
+                        let ln = "$val\t$nm\t$cat\t$kws\t\n"
+                        b.push_bytes(std.bytes.of_str(ln).view_of())
+                        loaded_std = true
+                    }
+                    idx += 1u64
+                } else {
+                    break
+                }
+            }
+            out = b.to_str() ?? out
+        }
+        spi += 1u64
+    }
+
+    let toml_paths: Vec<str> = [
+        "$home/.config/condenser/emojis.toml",
+        "$home/.config/elephant/emojis.toml",
+    ]
+    let ti: u64 = 0u64
+    while ti < toml_paths.len() {
+        if read_text_opt(toml_paths[ti]) is .Some(txt) {
+            if (try { toml.parse(txt)? }) is .Ok(doc) {
+                if doc.get_array("entries") is .Some(arr) {
+                    let ei: u64 = 0u64
+                    while ei < arr.len() {
+                        let it = arr[ei]
+                        let nm = clean_tsv(it.get_str("name") ?? "")
+                        let val = clean_tsv(it.get_str("value") ?? "")
+                        let kws = ""
+                        if it.get_array("keywords") is .Some(ka) {
+                            let ki: u64 = 0u64
+                            while ki < ka.len() {
+                                if ka[ki] is .Str { v } {
+                                    if !kws.is_empty() { kws = "$kws " }
+                                    kws = "${kws}${clean_tsv(v)}"
+                                }
+                                ki += 1u64
+                            }
+                        }
+                        if !nm.is_empty() && !val.is_empty() {
+                            out = "${out}$val\t$nm\tKaomoji\t$nm $kws\t\n"
+                        }
+                        ei += 1u64
+                    }
+                }
+            }
+        }
+        ti += 1u64
+    }
+
+    if !loaded_std {
+        emit_builtin_emojis(mut out)
+    }
+    let _ = try { std.sys.Stdio.write_out(out)? }
+    0u8
+}
+
+fn send_paste_shortcut(is_image: bool) needs { std.sys.Process } {
+    if which_exists("hyprctl") {
+        let sc = if is_image { "CTRL,V,activewindow" } else { "SHIFT,Insert,activewindow" }
+        let args: Vec<str> = ["dispatch", "sendshortcut", move sc]
+        let _ = run_cmd("hyprctl", args.view_of(), 1500u64)
+    } else if which_exists("wtype") {
+        if is_image {
+            let args: Vec<str> = ["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+            let _ = run_cmd("wtype", args.view_of(), 1500u64)
+        } else {
+            let args: Vec<str> = ["-M", "shift", "-k", "Insert", "-m", "shift"]
+            let _ = run_cmd("wtype", args.view_of(), 1500u64)
+        }
+    }
+}
+
+fn emoji_paste(text: str, image_path: str, copy_only: bool) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    if !image_path.is_empty() {
+        let raw = match read_bytes_opt(image_path, 16_000_000u64) {
+            .Some(b) => move b
+            .None => return 1u8
+        }
+        let png_bytes = if raw.len() >= 8u64 && raw[0u64] == 137u8 && raw[1u64] == 80u8 {
+            move raw
+        } else {
+            match (try { image.decode(raw.view_of(), image.Caps.default())? }) {
+                .Ok(im) => match (try { image.png_encode(im)? }) { .Ok(pb) => move pb, .Err(_) => return 1u8 }
+                .Err(_) => return 1u8
+            }
+        }
+        let tmp_png = "${image_path}.clip.png"
+        let _ = try { std.sys.Fs.write_atomic(tmp_png, png_bytes.view_of())? }
+        let _ = run_sh("wl-copy --type image/png < ${shell_quote(tmp_png)}", 3000u64)
+        let _ = try { std.sys.Fs.remove(tmp_png)? }
+        if !copy_only { send_paste_shortcut(true) }
+        return 0u8
+    }
+    if !text.is_empty() {
+        let _ = run_sh("printf '%s' ${shell_quote(text)} | wl-copy --type 'text/plain;charset=utf-8'", 3000u64)
+        if !copy_only { send_paste_shortcut(false) }
+        return 0u8
+    }
+    1u8
+}
+
+fn emoji_render_icons(cache_dir: str, specs: [str]) -> u8 needs { std.sys.Fs, std.sys.Process } {
+    ensure_dir(cache_dir)
+    let expected: u64 = 44u64 * 44u64 * 4u64
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let raw = specs[i]
+        let eq_pos: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < raw.len() {
+            if raw.byte(k) == 61u8 { eq_pos = .Some(k); break }
+            k += 1u64
+        }
+        let (key, spec) = match eq_pos {
+            .Some(p) => (raw[0u64..p].clone(), raw[(p + 1u64)..raw.len()].clone())
+            .None => (hash_fnv64_hex(raw), raw.clone())
+        }
+        let out_p = "$cache_dir/${key}_44.rgba"
+        let already = match (try { std.sys.Fs.stat(out_p)? }) { .Ok(st) => st.len == expected, .Err(_) => false }
+        if !already {
+            if spec.starts_with("emote:") {
+                let ip = spec[6u64..spec.len()]
+                if read_bytes_opt(ip, 16_000_000u64) is .Some(bytes) {
+                    if (try { image.decode(bytes.view_of(), image.Caps.default())? }) is .Ok(im) {
+                        let tile = contain_centered_rgba(im, 44u32, 44u32)
+                        let _ = try { std.sys.Fs.write_atomic(out_p, tile.view_of())? }
+                    }
+                }
+            } else if spec.starts_with("emoji:") {
+                let glyph = spec[6u64..spec.len()]
+                if !glyph.is_empty() {
+                    let tmp_png = "$cache_dir/${key}.pango.png"
+                    let pargs: Vec<str> = [
+                        "-q", "--no-display", "--background=transparent", "--margin=2",
+                        "--font=Noto Color Emoji 32", "--text=$glyph", "-o", tmp_png.clone(),
+                    ]
+                    let (rc, _, _) = run_cmd("pango-view", pargs.view_of(), 2500u64)
+                    if rc == 0 {
+                        if read_bytes_opt(tmp_png, 2_000_000u64) is .Some(bytes) {
+                            if (try { image.decode(bytes.view_of(), image.Caps.default())? }) is .Ok(im) {
+                                let cropped = crop_alpha_bbox(im)
+                                let tile = contain_centered_rgba(cropped, 44u32, 44u32)
+                                let _ = try { std.sys.Fs.write_atomic(out_p, tile.view_of())? }
+                            }
+                        }
+                    }
+                    let _ = try { std.sys.Fs.remove(tmp_png)? }
+                }
+            }
+        }
+        i += 1u64
+    }
+    0u8
+}
+
+fn find_env_key(home: str, key_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty(key_name) is .Some(v) { return move v }
+    let files: Vec<str> = ["$home/.config/condenser/.env", "$home/.env"]
+    if (try { std.sys.Fs.list("$home/.config/environment.d")? }) is .Ok(es) {
+        let ei: u64 = 0u64
+        while ei < es.len() {
+            if es[ei].name.ends_with(".conf") { files.push("$home/.config/environment.d/${es[ei].name}") }
+            ei += 1u64
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        if read_text_opt(files[fi]) is .Some(txt) {
+            let lns = txt.lines()
+            let li: u64 = 0u64
+            while li < lns.len() {
+                let s = lns[li].trim()
+                if s.starts_with("export ") { s = s[7u64..s.len()].trim() }
+                let pfx = "${key_name}="
+                if s.starts_with(pfx) {
+                    let v0 = s[pfx.len()..s.len()].trim().clone()
+                    let v1 = trim_byte(v0, 34u8)
+                    let v = trim_byte(v1, 39u8)
+                    if !v.is_empty() { return move v }
+                }
+                li += 1u64
+            }
+        }
+        fi += 1u64
+    }
+    ""
+}
+
+fn slugify_prompt(s: str) -> str {
+    let lo = lower_ascii(s)
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let prev_dash = true
+    let i: u64 = 0u64
+    while i < lo.len() && out.len() < 48u64 {
+        let c = lo.byte(i)
+        if (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) {
+            out.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let res = trim_byte(out.to_str() ?? "", 45u8)
+    if res.is_empty() { "custom-emoji" } else { move res }
+}
+
+fn load_gen_cmd(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = ["$home/.config/condenser/config.toml", "$home/.config/condenser/actions.toml"]
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if read_text_opt(paths[i]) is .Some(txt) {
+            if (try { toml.parse(txt)? }) is .Ok(doc) {
+                if doc.get_table("emoji") is .Some(em) {
+                    if em.get_str("gen_cmd") is .Some(c) {
+                        if !c.trim().is_empty() { return c.trim().clone() }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_CMD") ?? ""
+}
+
+fn emoji_gen(home: str, prompt: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let p = prompt.trim()
+    if p.is_empty() {
+        println("{\"op\":\"header\",\"title\":\"GenEmoji\",\"subtitle\":\"Describe the custom emoji to generate\",\"badge\":\"\",\"tone\":\"warn\"}")
+        println("{\"op\":\"text\",\"body\":\"Usage: type :gen <description>.\"}")
+        return 1u8
+    }
+    let slug = slugify_prompt(p)
+    let out_dir = "$home/.local/share/condenser/emojis/images"
+    ensure_dir(out_dir)
+    let out_path = "$out_dir/${slug}.png"
+    println("{\"op\":\"header\",\"title\":\"GenEmoji: ${json_esc(p)}\",\"subtitle\":\"Generating custom 256x256 PNG emote...\",\"badge\":\"\",\"tone\":\"accent\"}")
+
+    let style_prompt = "Create a single crisp, expressive modern Apple/Noto-style emoji icon of: $p. Centered subject filling 80% of the frame, bold clean silhouette legible at 32px, pure solid flat white #FFFFFF background, no drop shadow on the background, no text, no watermark."
+    let raw_png: Vec<u8> = []
+    let err_detail = ""
+    let custom_cmd = load_gen_cmd(home)
+    if !custom_cmd.is_empty() {
+        let cmd_s = custom_cmd.replace("{{prompt}}", shell_quote(p)).replace("{{out}}", shell_quote(out_path))
+        let (rc, so, se) = run_sh(cmd_s, 60000u64)
+        if rc == 0 {
+            if read_bytes_opt(out_path, 16_000_000u64) is .Some(b) { raw_png = move b }
+        } else {
+            err_detail = if !se.trim().is_empty() { se.trim().clone() } else { so.trim().clone() }
+        }
+    }
+
+    let gkey = find_env_key(home, "GEMINI_API_KEY")
+    if gkey.is_empty() { gkey = find_env_key(home, "GOOGLE_API_KEY") }
+    let okey = find_env_key(home, "OPENAI_API_KEY")
+    let rkey = find_env_key(home, "OPENROUTER_API_KEY")
+
+    if raw_png.is_empty() && !gkey.is_empty() {
+        let model = std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_MODEL") ?? "gemini-2.5-flash-image"
+        let url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gkey}"
+        let body = "{\"contents\":[{\"parts\":[{\"text\":\"${json_esc(style_prompt)}\"}]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\"]}}"
+        let tmp_req = "$out_dir/.gen_req.json"
+        let _ = try { std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body).view_of())? }
+        let cargs: Vec<str> = ["-sSL", "--max-time", "45", "-H", "Content-Type: application/json", "-d", "@$tmp_req", move url]
+        let (rc, so, _) = run_cmd("curl", cargs.view_of(), 50000u64)
+        let _ = try { std.sys.Fs.remove(tmp_req)? }
+        if rc == 0 && !so.trim().is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+            let b64 = (try { cur.field("candidates")?.index(0u64)?.field("content")?.field("parts")?.index(0u64)?.field("inlineData")?.field("data")?.as_str()? } catch { _ => "" })
+            if b64.is_empty() {
+                b64 = (try { cur.field("candidates")?.index(0u64)?.field("content")?.field("parts")?.index(1u64)?.field("inlineData")?.field("data")?.as_str()? } catch { _ => "" })
+            }
+            if !b64.is_empty() {
+                if (try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? }) is .Ok(dec) {
+                    raw_png = move dec
+                }
+            }
+        }
+    }
+
+    if raw_png.is_empty() && !okey.is_empty() {
+        let body = "{\"model\":\"gpt-image-1\",\"prompt\":\"${json_esc(style_prompt)}\",\"size\":\"1024x1024\",\"background\":\"transparent\"}"
+        let tmp_req = "$out_dir/.gen_req.json"
+        let _ = try { std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body).view_of())? }
+        let cargs: Vec<str> = ["-sSL", "--max-time", "60", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer $okey", "-d", "@$tmp_req", "https://api.openai.com/v1/images/generations"]
+        let (rc, so, _) = run_cmd("curl", cargs.view_of(), 65000u64)
+        let _ = try { std.sys.Fs.remove(tmp_req)? }
+        if rc == 0 && !so.trim().is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+            let b64 = (try { cur.field("data")?.index(0u64)?.field("b64_json")?.as_str()? } catch { _ => "" })
+            if !b64.is_empty() {
+                if (try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? }) is .Ok(dec) {
+                    raw_png = move dec
+                }
+            }
+        }
+    }
+
+    if raw_png.is_empty() && !rkey.is_empty() {
+        let model = std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_MODEL") ?? "google/gemini-2.5-flash-image"
+        let body = "{\"model\":\"${json_esc(model)}\",\"messages\":[{\"role\":\"user\",\"content\":\"${json_esc(style_prompt)}\"}],\"modalities\":[\"image\",\"text\"]}"
+        let tmp_req = "$out_dir/.gen_req.json"
+        let _ = try { std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body).view_of())? }
+        let cargs: Vec<str> = ["-sSL", "--max-time", "60", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer $rkey", "-d", "@$tmp_req", "https://openrouter.ai/api/v1/chat/completions"]
+        let (rc, so, _) = run_cmd("curl", cargs.view_of(), 65000u64)
+        let _ = try { std.sys.Fs.remove(tmp_req)? }
+        if rc == 0 && !so.trim().is_empty() {
+            let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+            let u = (try { cur.field("choices")?.index(0u64)?.field("message")?.field("images")?.index(0u64)?.field("image_url")?.field("url")?.as_str()? } catch { _ => "" })
+            if u.starts_with("data:") {
+                let ci: u64 = 0u64
+                while ci < u.len() && u.byte(ci) != 44u8 { ci += 1u64 }
+                if ci + 1u64 < u.len() {
+                    let b64 = u[(ci + 1u64)..u.len()]
+                    if (try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? }) is .Ok(dec) {
+                        raw_png = move dec
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_png.is_empty() {
+        if custom_cmd.is_empty() && gkey.is_empty() && okey.is_empty() && rkey.is_empty() {
+            println("{\"op\":\"header\",\"title\":\"GenEmoji setup needed\",\"subtitle\":\"Press Enter to configure an API key (~/.config/condenser/.env)\",\"badge\":\"Setup\",\"tone\":\"warn\"}")
+            println("{\"op\":\"text\",\"body\":\"Detects OPENROUTER_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY, OPENAI_API_KEY, or [emoji] gen_cmd.\"}")
+            println("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Run 1-step setup\",\"kind\":\"terminal\",\"cmd\":\"condenser-emoji setup\",\"primary\":true,\"auto\":\"0\"}")
+            return 1u8
+        }
+        let msg = if err_detail.is_empty() { "No image returned" } else { err_detail.clone() }
+        println("{\"op\":\"header\",\"title\":\"GenEmoji failed\",\"subtitle\":\"${json_esc(msg)}\",\"badge\":\"Error\",\"tone\":\"danger\"}")
+        println("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Configure key\",\"kind\":\"terminal\",\"cmd\":\"condenser-emoji setup\",\"primary\":true,\"auto\":\"0\"}")
+        return 1u8
+    }
+
+    let im = match (try { image.decode(raw_png.view_of(), image.Caps.default())? }) {
+        .Ok(d) => move d
+        .Err(_) => return 1u8
+    }
+    let clean = strip_flat_background(im)
+    let rgba256 = contain_centered_rgba(clean, 256u32, 256u32)
+    let final_png = match (try { image.png_encode(image.Image { w: 256u32, h: 256u32, pixels: move rgba256 })? }) {
+        .Ok(b) => move b
+        .Err(_) => return 1u8
+    }
+    let _ = try { std.sys.Fs.write_atomic(out_path, final_png.view_of())? }
+    let _ = emoji_paste("", out_path, true)
+    let _ = run_sh("(command -v condenserctl >/dev/null && condenserctl refresh) >/dev/null 2>&1 &", 1000u64)
+
+    println("{\"op\":\"header\",\"title\":\"Saved custom emote: ${json_esc(slug)}\",\"subtitle\":\"Copied as PNG · searchable via :${json_esc(slug.replace("-", " "))}\",\"badge\":\"\",\"tone\":\"ok\"}")
+    println("{\"op\":\"kv\",\"key\":\"Saved to\",\"val\":\"${json_esc(out_path)}\"}")
+    println("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Paste emote\",\"kind\":\"cmd\",\"cmd\":\"condenser-emoji paste --image '${json_esc(out_path)}'\",\"primary\":true,\"auto\":\"0\"}")
+    println("{\"op\":\"action\",\"key\":\"C\",\"label\":\"Copy PNG\",\"kind\":\"cmd\",\"cmd\":\"condenser-emoji paste --copy-only --image '${json_esc(out_path)}'\",\"primary\":false,\"auto\":\"0\"}")
+    0u8
+}
+
+pub fn emoji_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() { return 2u8 }
+    let sub = args[0u64]
+    if sub == "dump-tsv" {
+        return emoji_dump_tsv(home)
+    }
+    if sub == "paste" {
+        let text = ""
+        let img = ""
+        let copy_only = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--image" && i + 1u64 < args.len() {
+                img = args[i + 1u64].clone(); i += 2u64
+            } else if args[i] == "--copy-only" {
+                copy_only = true; i += 1u64
+            } else if text.is_empty() {
+                text = args[i].clone(); i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        return emoji_paste(text, img, copy_only)
+    }
+    if sub == "render-icons" {
+        if args.len() < 2u64 { return 2u8 }
+        let specs: Vec<str> = []
+        let i: u64 = 2u64
+        while i < args.len() { specs.push(args[i].clone()); i += 1u64 }
+        return emoji_render_icons(args[1u64], specs.view_of())
+    }
+    if sub == "gen" {
+        let p = ""
+        let i: u64 = 1u64
+        while i < args.len() {
+            if i > 1u64 { p = "$p " }
+            p = "$p${args[i]}"
+            i += 1u64
+        }
+        return emoji_gen(home, p)
+    }
+    if sub == "setup" {
+        let sh = r#"mkdir -p "$HOME/.config/condenser" && echo 'Condenser GenEmoji Setup' && echo '1) OPENROUTER_API_KEY  2) GEMINI_API_KEY  3) OPENAI_API_KEY' && read -r -p 'Provider [1-3]: ' c && case "$c" in 2) v=GEMINI_API_KEY;; 3) v=OPENAI_API_KEY;; *) v=OPENROUTER_API_KEY;; esac && read -r -s -p "Paste $v: " k && echo '' && [ -n "$k" ] && touch "$HOME/.config/condenser/.env" && chmod 600 "$HOME/.config/condenser/.env" && grep -v "^$v=" "$HOME/.config/condenser/.env" > "$HOME/.config/condenser/.env.tmp" || true; printf '%s="%s"\n' "$v" "$k" >> "$HOME/.config/condenser/.env.tmp" && mv "$HOME/.config/condenser/.env.tmp" "$HOME/.config/condenser/.env" && chmod 600 "$HOME/.config/condenser/.env" && echo "Saved $v to ~/.config/condenser/.env""#
+        let (rc, _, _) = run_sh(sh, 120000u64)
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
+    2u8
+}

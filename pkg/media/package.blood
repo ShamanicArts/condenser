@@ -1,0 +1,8 @@
+Package {
+    name: "condenser.media"
+    deps: [
+        Dep { name: "condenser.config", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

@@ -1,0 +1,333 @@
+namespace condenser.tools
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood MCP Server (JSON-RPC 2.0 over stdio, Zero Python)
+// Replaces scripts/condenser-mcp with in-process config & tool execution.
+// ---------------------------------------------------------------------------
+
+const MCP_TOOLS_JSON: str = r#"[{"name":"condenser_providers_list","description":"List enabled providers and configured custom runners.","inputSchema":{"type":"object","properties":{}}},{"name":"condenser_resolve","description":"Execute a deterministic target and optionally learn a correction after success. External and irreversible operations require explicit confirmation.","inputSchema":{"type":"object","required":["kind","target"],"properties":{"kind":{"type":"string","enum":["action","focus","open","play","runner"]},"target":{"type":"string","minLength":1},"action_id":{"type":"string"},"runner":{"type":"string"},"query":{"type":"string"},"args":{"type":"object"},"confirm":{"type":"boolean","default":false},"learn_alias":{"type":"object","required":["spoken","target"],"properties":{"spoken":{"type":"string","minLength":1},"target":{"type":"string","minLength":1}}},"learn_route":{"type":"object","required":["phrase","route"],"properties":{"phrase":{"type":"string","minLength":1},"route":{"type":"string","minLength":1}}}}}},{"name":"condenser_search","description":"ReadOnly (auto): Fast whole-machine discovery combining plocate and bounded fd.","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"kind":{"type":"string","enum":["any","video","image","audio","doc","code"],"default":"any"},"limit":{"type":"integer","default":10}}}},{"name":"condenser_context","description":"ReadOnly (auto): Returns live active window, open windows, clipboard preview, and BB fleet counts.","inputSchema":{"type":"object","properties":{}}},{"name":"condenser_windows","description":"ReadOnly (auto): Lists open windows with address, class, title, and workspace.","inputSchema":{"type":"object","properties":{}}},{"name":"condenser_audio","description":"Inspect PipeWire audio routing or adjust volume/default/mute (Reversible).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set_default","set_volume","toggle_mute"],"default":"status"},"node_id":{"type":"string"},"volume":{"type":"string"}}}},{"name":"condenser_bb_fleet","description":"ReadOnly (auto): Live BB active threads, running turns, pending interactions, and optional quotas.","inputSchema":{"type":"object","properties":{"include_quotas":{"type":"boolean","default":false},"limit":{"type":"integer","default":10}}}},{"name":"condenser_play","description":"Reversible (auto): Play a local video or audio file immediately in mpv (detached).","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},{"name":"condenser_open","description":"Reversible (auto): Open a local file or URL with xdg-open (detached).","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},{"name":"condenser_reveal","description":"Reversible (auto): Open the containing folder of a file in the file manager.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}},{"name":"condenser_focus","description":"Reversible (auto): Focus an open window by address or window class.","inputSchema":{"type":"object","required":["target"],"properties":{"target":{"type":"string"}}}},{"name":"condenser_copy","description":"Reversible (auto): Copy text straight into the Wayland clipboard.","inputSchema":{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}},{"name":"condenser_toast","description":"Reversible (auto): Display a native desktop notification from Condenser.","inputSchema":{"type":"object","required":["title","body"],"properties":{"title":{"type":"string"},"body":{"type":"string"}}}},{"name":"condenser_render_ui","description":"Reversible (auto): Push a native Vulkan NDJSON mini-widget or approval card onto Condenser.","inputSchema":{"type":"object","required":["ops"],"properties":{"ops":{"type":"array","items":{"type":"object"}}}}},{"name":"condenser_cua_start","description":"External (Per-App Scoped Grant Gate): Run background-seat GUI automation via cua-driver.","inputSchema":{"type":"object","required":["goal"],"properties":{"goal":{"type":"string"},"app":{"type":"string"},"max_steps":{"type":"integer","default":4}}}},{"name":"condenser_cua_kill","description":"Reversible (auto): Immediately sever any running background CUA loop.","inputSchema":{"type":"object","properties":{}}},{"name":"condenser_actions_list","description":"ReadOnly (auto): List configured declarative Condenser actions and spoken aliases.","inputSchema":{"type":"object","properties":{}}},{"name":"condenser_action_run","description":"Run a configured Condenser action by id through the unified BlastRadius gate.","inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"args":{"type":"object"},"query":{"type":"string"},"confirm":{"type":"boolean","default":false}}}}]"#
+
+fn valid_wpctl_id(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 64u8 || c == 46u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn valid_wpctl_vol(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 37u8 || c == 43u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn extract_raw_id_json(line: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    if (try { cur.field("id")?.as_i64()? }) is .Ok(n) { return "$n" }
+    if (try { cur.field("id")?.as_str()? }) is .Ok(s) { return "\"${json_esc(s)}\"" }
+    "null"
+}
+
+fn has_id_field(line: str) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    (try { cur.field("id")? }).is_ok()
+}
+
+fn mcp_handle_audio(args: std.json.Cursor) -> (bool, str) needs { std.sys.Process } {
+    let act = (try { args.field("action")?.as_str()? } catch { _ => "status" })
+    let nid = (try { args.field("node_id")?.as_str()? } catch { _ => "@DEFAULT_AUDIO_SINK@" })
+    if nid.is_empty() { nid = "@DEFAULT_AUDIO_SINK@" }
+    if !valid_wpctl_id(nid) { return (true, "{\"error\":\"invalid node_id\"}") }
+    if act == "status" {
+        let wargs: Vec<str> = ["status"]
+        let (_, so, _) = run_cmd("wpctl", wargs.view_of(), 2000u64)
+        let sub = if so.len() > 3000u64 { so[0u64..3000u64].clone() } else { move so }
+        return (false, "{\"status\":\"${json_esc(sub)}\"}")
+    }
+    if act == "set_default" {
+        let wargs: Vec<str> = ["set-default", nid.clone()]
+        let (rc, _, _) = run_cmd("wpctl", wargs.view_of(), 2000u64)
+        let ok_s = if rc == 0 { "true" } else { "false" }
+        return (rc != 0, "{\"ok\":$ok_s,\"node_id\":\"${json_esc(nid)}\"}")
+    }
+    if act == "set_volume" {
+        let vol = (try { args.field("volume")?.as_str()? } catch { _ => "5%+" })
+        if !valid_wpctl_vol(vol) { return (true, "{\"error\":\"invalid volume\"}") }
+        let wargs: Vec<str> = ["set-volume", "-l", "1.0", nid.clone(), vol.clone()]
+        let (rc, _, _) = run_cmd("wpctl", wargs.view_of(), 2000u64)
+        let ok_s = if rc == 0 { "true" } else { "false" }
+        return (rc != 0, "{\"ok\":$ok_s,\"node_id\":\"${json_esc(nid)}\",\"volume\":\"${json_esc(vol)}\"}")
+    }
+    if act == "toggle_mute" {
+        let wargs: Vec<str> = ["set-mute", nid.clone(), "toggle"]
+        let (rc, _, _) = run_cmd("wpctl", wargs.view_of(), 2000u64)
+        let ok_s = if rc == 0 { "true" } else { "false" }
+        return (rc != 0, "{\"ok\":$ok_s,\"node_id\":\"${json_esc(nid)}\"}")
+    }
+    (true, "{\"error\":\"unknown audio action: ${json_esc(act)}\"}")
+}
+
+fn run_self_actions_json(home: str, action_args: [str]) -> str needs { std.sys.Fs, std.sys.Process } {
+    let bin = self_bin_or(home, "condenser-actions")
+    let argv: Vec<str> = []
+    if !bin.ends_with("condenser-actions") { argv.push("actions") }
+    let i: u64 = 0u64
+    while i < action_args.len() { argv.push(action_args[i].clone()); i += 1u64 }
+    let (rc, so, se) = run_cmd(bin, argv.view_of(), 30_000u64)
+    let trimmed = so.trim().clone()
+    if !trimmed.is_empty() { return move trimmed }
+    let ok_s = if rc == 0 { "true" } else { "false" }
+    "{\"ok\":$ok_s,\"stderr\":\"${json_esc(se.trim())}\"}"
+}
+
+fn mcp_handle_call(home: str, name: str, args: std.json.Cursor, raw_line: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if name == "condenser_providers_list" {
+        let a: Vec<str> = ["providers", "--list"]
+        return (false, run_self_actions_json(home, a.view_of()))
+    }
+    if name == "condenser_actions_list" {
+        let a: Vec<str> = ["list"]
+        return (false, run_self_actions_json(home, a.view_of()))
+    }
+    if name == "condenser_action_run" {
+        let aid = (try { args.field("id")?.as_str()? } catch { _ => "" }).trim().clone()
+        if aid.is_empty() { return (true, "{\"error\":\"id is required\"}") }
+        let cmd: Vec<str> = ["run", aid.clone()]
+        let q = (try { args.field("query")?.as_str()? } catch { _ => "" }).trim().clone()
+        if !q.is_empty() { cmd.push("--query=$q") }
+        if (try { args.field("confirm")?.as_bool()? } catch { _ => false }) { cmd.push("--confirm") }
+        let res = run_self_actions_json(home, cmd.view_of())
+        let is_err = res.contains("\"error\"") || res.contains("\"blocked\":true")
+        return (is_err, move res)
+    }
+    if name == "condenser_resolve" {
+        let kind = (try { args.field("kind")?.as_str()? } catch { _ => "" }).trim().clone()
+        let target = (try { args.field("target")?.as_str()? } catch { _ => "" }).trim().clone()
+        let valid_k = kind == "action" || kind == "focus" || kind == "open" || kind == "play" || kind == "runner"
+        if !valid_k || target.is_empty() { return (true, "{\"ok\":false,\"error\":\"Invalid kind or target\"}") }
+        let ident = if kind == "action" {
+            let aid = (try { args.field("action_id")?.as_str()? } catch { _ => "" }).trim().clone()
+            if aid.is_empty() { target.clone() } else { move aid }
+        } else if kind == "runner" {
+            (try { args.field("runner")?.as_str()? } catch { _ => "" }).trim().clone()
+        } else {
+            kind.clone()
+        }
+        if ident.is_empty() { return (true, "{\"ok\":false,\"error\":\"Invalid action or runner\"}") }
+        let q = (try { args.field("query")?.as_str()? } catch { _ => "" }).trim().clone()
+        let cmd: Vec<str> = ["run", "--kind=$kind", "--target=$target", "--query=$q"]
+        if (try { args.field("confirm")?.as_bool()? } catch { _ => false }) { cmd.push("--confirm") }
+        cmd.push("--")
+        cmd.push(move ident)
+        let res = run_self_actions_json(home, cmd.view_of())
+        let rcur = std.json.Cursor.new(std.bytes.of_str(res).view_of())
+        let ok = (try { rcur.field("ok")?.as_bool()? } catch { _ => false })
+        if !ok { return (true, move res) }
+        let la_s = "null"
+        if (try { args.field("learn_alias")? }) is .Ok(la) {
+            let sp = (try { la.field("spoken")?.as_str()? } catch { _ => "" }).trim().clone()
+            let tg = (try { la.field("target")?.as_str()? } catch { _ => "" }).trim().clone()
+            if !sp.is_empty() && !tg.is_empty() {
+                let lcmd: Vec<str> = ["learn", "--source", "agent", "--", move sp, move tg]
+                la_s = run_self_actions_json(home, lcmd.view_of())
+            }
+        }
+        let lr_s = "null"
+        if (try { args.field("learn_route")? }) is .Ok(lr) {
+            let ph = (try { lr.field("phrase")?.as_str()? } catch { _ => "" }).trim().clone()
+            let rt = (try { lr.field("route")?.as_str()? } catch { _ => "" }).trim().clone()
+            if !ph.is_empty() && !rt.is_empty() {
+                let lcmd: Vec<str> = ["learn-route", "--source", "agent", "--", move ph, move rt]
+                lr_s = run_self_actions_json(home, lcmd.view_of())
+            }
+        }
+        spawn_detached_sh("command -v condenserctl >/dev/null && condenserctl refresh")
+        return (false, "{\"ok\":true,\"resolved\":true,\"learned_alias\":$la_s,\"learned_route\":$lr_s,\"result\":$res}")
+    }
+    if name == "condenser_search" {
+        let q = (try { args.field("query")?.as_str()? } catch { _ => "" }).trim().clone()
+        if q.is_empty() { return (true, "{\"error\":\"query is required and must be non-empty\"}") }
+        let kind = (try { args.field("kind")?.as_str()? } catch { _ => "any" })
+        if !is_valid_search_kind(kind) && kind != "thread" {
+            return (true, "{\"error\":\"invalid kind '${json_esc(kind)}'\"}")
+        }
+        let lim = (try { args.field("limit")?.as_u64()? } catch { _ => 10u64 })
+        if lim < 1u64 { lim = 1u64 } else if lim > 50u64 { lim = 50u64 }
+        let eff_kind = if kind == "thread" { "any" } else { kind }
+        let (rc, res) = search_json(home, q, eff_kind, lim)
+        return (rc != 0u8, move res)
+    }
+    if name == "condenser_windows" {
+        return (false, windows_json(home))
+    }
+    if name == "condenser_context" {
+        let ctx = context_json(home)
+        let fl = bb_fleet_json(home, 6u64, false)
+        // Splice bb_fleet into context object cleanly
+        if ctx.ends_with("}") {
+            let head = ctx[0u64..(ctx.len() - 1u64)].clone()
+            return (false, "${head},\"bb_fleet\":$fl}")
+        }
+        return (false, move ctx)
+    }
+    if name == "condenser_audio" {
+        return mcp_handle_audio(args)
+    }
+    if name == "condenser_bb_fleet" {
+        let lim = (try { args.field("limit")?.as_u64()? } catch { _ => 10u64 })
+        let inc = (try { args.field("include_quotas")?.as_bool()? } catch { _ => false })
+        return (false, bb_fleet_json(home, lim, inc))
+    }
+    if name == "condenser_play" {
+        let p = (try { args.field("path")?.as_str()? } catch { _ => "" })
+        if p.is_empty() || !(std.sys.Fs.exists(p) ?? false) { return (true, "{\"error\":\"file not found: ${json_esc(p)}\"}") }
+        spawn_detached_sh("mpv --force-window=yes ${shell_quote(p)}")
+        return (false, "{\"ok\":true,\"played\":\"${json_esc(p)}\"}")
+    }
+    if name == "condenser_open" {
+        let p = (try { args.field("path")?.as_str()? } catch { _ => "" })
+        if p.is_empty() { return (true, "{\"error\":\"path is required\"}") }
+        spawn_detached_sh("xdg-open ${shell_quote(p)}")
+        return (false, "{\"ok\":true,\"opened\":\"${json_esc(p)}\"}")
+    }
+    if name == "condenser_reveal" {
+        let p = (try { args.field("path")?.as_str()? } catch { _ => "" })
+        if p.is_empty() { return (true, "{\"error\":\"path is required\"}") }
+        let is_d = match (try { std.sys.Fs.stat(p)? }) { .Ok(st) => st.kind == .Dir, .Err(_) => false }
+        let d = if is_d { p.clone() } else { parent_dir(p) }
+        spawn_detached_sh("xdg-open ${shell_quote(d)}")
+        return (false, "{\"ok\":true,\"revealed\":\"${json_esc(d)}\"}")
+    }
+    if name == "condenser_focus" {
+        let t = (try { args.field("target")?.as_str()? } catch { _ => "" })
+        let (rc, res) = focus_window_json(home, t)
+        return (rc != 0u8, move res)
+    }
+    if name == "condenser_copy" {
+        let t = (try { args.field("text")?.as_str()? } catch { _ => "" })
+        let _ = run_sh("printf '%s' ${shell_quote(t)} | wl-copy", 2000u64)
+        return (false, "{\"ok\":true,\"chars\":${t.len()}}")
+    }
+    if name == "condenser_toast" {
+        let ttl = (try { args.field("title")?.as_str()? } catch { _ => "Condenser" })
+        let body = (try { args.field("body")?.as_str()? } catch { _ => "" })
+        let nargs: Vec<str> = ["-a", "Condenser", "-t", "3200", ttl.clone(), body.clone()]
+        let _ = run_cmd("notify-send", nargs.view_of(), 2000u64)
+        return (false, "{\"ok\":true}")
+    }
+    if name == "condenser_render_ui" {
+        let cdir = "$home/.cache/condenser"
+        ensure_dir(cdir)
+        let ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let out_p = "$cdir/mcp_widget_${ms}.jsonl"
+        // Extract flat JSONL lines from params.arguments.ops via jq (preserves arbitrary op objects)
+        let (rc, so, _) = run_sh("printf '%s' ${shell_quote(raw_line)} | jq -c '.params.arguments.ops[]'", 2000u64)
+        if rc != 0 || so.trim().is_empty() {
+            return (true, "{\"error\":\"ops must be a non-empty list\"}")
+        }
+        let _ = try { std.sys.Fs.write_atomic(out_p, std.bytes.of_str(so).view_of())? }
+        let (rrc, _, _) = run_sh("condenserctl render ${shell_quote(out_p)}", 3000u64)
+        let ok_s = if rrc == 0 { "true" } else { "false" }
+        return (rrc != 0, "{\"ok\":$ok_s,\"rendered\":\"${json_esc(out_p)}\"}")
+    }
+    if name == "condenser_cua_start" {
+        let goal = (try { args.field("goal")?.as_str()? } catch { _ => "" }).trim().clone()
+        if goal.is_empty() { return (true, "{\"error\":\"goal is required\"}") }
+        if is_dangerous_goal(goal) {
+            return (true, "{\"blocked\":true,\"blast\":\"Irreversible\",\"reason\":\"Blocked by deterministic BlastRadius policy — destructive verb detected in CUA goal.\"}")
+        }
+        let app = (try { args.field("app")?.as_str()? } catch { _ => "" }).trim().clone()
+        let msteps = (try { args.field("max_steps")?.as_u64()? } catch { _ => 4u64 })
+        if msteps < 1u64 { msteps = 1u64 } else if msteps > 8u64 { msteps = 8u64 }
+        let bin = self_bin_or(home, "condenser-cua-bg")
+        let sub_p = if bin.ends_with("condenser-cua-bg") { shell_quote(bin) } else { "${shell_quote(bin)} cua-bg" }
+        let wflag = if app.is_empty() { "" } else { " --window ${shell_quote(app)}" }
+        spawn_detached_sh("$sub_p ${shell_quote(goal)}$wflag --max-steps $msteps")
+        let app_disp = if app.is_empty() { "auto" } else { app.clone() }
+        return (false, "{\"ok\":true,\"dispatched\":true,\"goal\":\"${json_esc(goal)}\",\"app\":\"${json_esc(app_disp)}\",\"max_steps\":$msteps}")
+    }
+    if name == "condenser_cua_kill" {
+        let cdir = "$home/.cache/condenser"
+        ensure_dir(cdir)
+        let ns = std.sys.Clock.wall().ns
+        let secs = ns / 1_000_000_000i64
+        let usec = (ns % 1_000_000_000i64) / 1000i64
+        let ts = "${secs}.${usec}"
+        let _ = try { std.sys.Fs.write_atomic("$cdir/cua-kill", std.bytes.of_str(ts).view_of())? }
+        return (false, "{\"ok\":true,\"killed\":true}")
+    }
+    (true, "{\"error\":\"Unknown tool: ${json_esc(name)}\"}")
+}
+
+pub fn mcp_cli(home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let acc = std.bytes.Bytes.with_capacity(4096u64)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        buf.clear()
+        let n = (try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 })
+        if n == 0u64 { break }
+        acc.push_bytes(buf.view_of())
+        // Drain complete lines
+        while true {
+            let nl: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < acc.len() {
+                if acc.byte(i) == 10u8 { nl = .Some(i); break }
+                i += 1u64
+            }
+            let pos = match nl { .Some(p) => p, .None => break }
+            let line_b = std.bytes.Bytes.with_capacity(pos)
+            line_b.push_bytes(acc.view_of()[0u64..pos])
+            let rem_b = std.bytes.Bytes.with_capacity(acc.len() - pos - 1u64)
+            if pos + 1u64 < acc.len() {
+                rem_b.push_bytes(acc.view_of()[(pos + 1u64)..acc.len()])
+            }
+            acc = move rem_b
+            let ln = (line_b.to_str() ?? "").trim().clone()
+            if ln.is_empty() { continue }
+            if !ln.starts_with("{") {
+                if ln.starts_with("[") || ln.starts_with("\"") || ln == "null" || ln == "true" || ln == "false" {
+                    println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request: expected JSON object\"}}")
+                } else {
+                    println("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+                }
+                continue
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(ln).view_of())
+            let method = (try { cur.field("method")?.as_str()? } catch { _ => "" })
+            let mid = extract_raw_id_json(ln)
+            if method == "initialize" {
+                let pver = (try { cur.field("params")?.field("protocolVersion")?.as_str()? } catch { _ => "2024-11-05" })
+                println("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"result\":{\"protocolVersion\":\"${json_esc(pver)}\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"condenser\",\"version\":\"0.0.2\"}}}")
+            } else if method == "notifications/initialized" {
+                continue
+            } else if method == "ping" {
+                println("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"result\":{}}")
+            } else if method == "tools/list" {
+                println("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"result\":{\"tools\":$MCP_TOOLS_JSON}}")
+            } else if method == "tools/call" {
+                let tname = (try { cur.field("params")?.field("name")?.as_str()? } catch { _ => "" })
+                let targs = match (try { cur.field("params")?.field("arguments")? }) {
+                    .Ok(ac) => ac
+                    .Err(_) => std.json.Cursor.new(std.bytes.of_str("{}").view_of())
+                }
+                let (is_err, res_json) = mcp_handle_call(home, tname, targs, ln)
+                let err_s = if is_err { "true" } else { "false" }
+                println("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_esc(res_json)}\"}],\"isError\":$err_s}}")
+            } else if has_id_field(ln) {
+                println("{\"jsonrpc\":\"2.0\",\"id\":$mid,\"error\":{\"code\":-32601,\"message\":\"Method not found: ${json_esc(method)}\"}}")
+            }
+        }
+    }
+    0u8
+}

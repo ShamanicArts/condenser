@@ -113,22 +113,7 @@ keywords = ["aliases", "learned", "voice", "speech", "adapt", "dictionary", "voc
 triggers = ["learned aliases", "voice aliases", "my aliases"]
 mode = "widget"
 blast = "read"
-cmd = """python3 -c '
-import json, subprocess
-d = json.loads(subprocess.check_output(["condenser-actions", "aliases"], text=True))
-learned = d.get("learned") or {}
-active = d.get("active_aliases") or {}
-print(json.dumps({"op": "header", "title": "Voice Aliases", "subtitle": f"{len(active)} active · {len(learned)} learned", "badge": "", "tone": "accent"}))
-print(json.dumps({"op": "row", "head": "1", "cols": "SPOKEN|TARGET|SOURCE"}))
-for k, rec in sorted(learned.items()):
-    st = rec.get("source", "?")
-    hits = rec.get("hits", 1)
-    print(json.dumps({"op": "row", "cols": f"{k}|{rec.get(\"target\",\"\")}|{st} ({hits}x)"}))
-for k, v in sorted(active.items()):
-    if k not in learned:
-        print(json.dumps({"op": "row", "cols": f"{k}|{v}|config"}))
-print(json.dumps({"op": "done", "toast": ""}))
-'"""
+cmd = "condenser-actions aliases-widget"
 
 [[action]]
 id = "tail-service-logs"
@@ -137,15 +122,7 @@ subtitle = "Inspect recent user systemd journal"
 keywords = ["logs", "journal", "journalctl", "systemd", "service", "debug"]
 mode = "widget"
 blast = "read"
-cmd = """python3 -c '
-import json, subprocess, sys
-svc = sys.argv[1]
-out = subprocess.run(["journalctl", "--user", "-u", svc, "-n", "18", "--no-pager", "-o", "short-iso"], capture_output=True, text=True).stdout.strip()
-print(json.dumps({"op": "header", "title": f"Logs · {svc}", "subtitle": "Last 18 lines", "badge": "", "tone": "accent"}))
-print(json.dumps({"op": "code", "lang": "log", "text": out or "(no log entries)"}))
-print(json.dumps({"op": "action", "key": "C", "label": "Copy logs", "kind": "copy", "text": out}))
-print(json.dumps({"op": "done", "toast": ""}))
-' {{service}}"""
+cmd = "condenser-actions logs-widget {{service}}"
 
   [[action.arg]]
   id = "service"
@@ -190,7 +167,8 @@ cmd = "cargo test {{query}}"
 # Leave unset for terminal detection.
 # terminal = "foot"
 # terminal_exec = "{terminal} -e {cmd}"
-launcher_prefix = ""
+# "auto" uses uwsm-app -- when available so launched apps escape condenserd's cgroup limits.
+launcher_prefix = "auto"
 file_manager = "xdg-open"
 media_player = "mpv --force-window=yes"
 

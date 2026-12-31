@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: [
         "vendor/ui_authority",
         "vendor/ui_doc",
@@ -13,6 +13,9 @@ Workspace {
         "pkg/semantic",
         "pkg/index",
         "pkg/decision",
+        "pkg/config",
+        "pkg/media",
+        "pkg/tools",
         "pkg/adapters",
         "pkg/views",
         "pkg/app",

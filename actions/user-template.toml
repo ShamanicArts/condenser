@@ -26,13 +26,7 @@ exclude = []
 # triggers = ["check endpoint"]
 # mode = "widget"       # silent | terminal | widget | copy | open | agent
 # blast = "read"        # read | reversible | external | irreversible
-# cmd = """python3 -c '
-# import json, urllib.request, sys
-# url = sys.argv[1]
-# r = urllib.request.urlopen(url, timeout=5)
-# print(json.dumps({"op": "header", "title": url, "subtitle": f"HTTP {r.status}", "badge": "", "tone": "ok"}))
-# print(json.dumps({"op": "done", "toast": ""}))
-# ' {{url}}"""
+# cmd = "code=$(curl -s -o /dev/null -w '%{http_code}' {{url}}); printf '{\"op\":\"header\",\"title\":\"%s\",\"subtitle\":\"HTTP %s\",\"badge\":\"\",\"tone\":\"ok\"}\\n{\"op\":\"done\",\"toast\":\"\"}\\n' {{url}} \"$code\""
 #
 #   [[action.arg]]
 #   id = "url"

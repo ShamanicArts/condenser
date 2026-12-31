@@ -419,13 +419,11 @@ pub fn read_cached_media_preview_rgba(media_path: str, home: str) -> Option<Vec<
     .None
 }
 
-/// Spawns `condenser-preview --batch` completely detached in the background (<0.2ms, NEVER blocks Wayland UI!)
-/// pre-warming the selected item plus the next few visible media items in a single Python process.
+/// Spawns `condenser preview --batch` completely detached in the background (<0.2ms, NEVER blocks Wayland UI!).
 pub fn start_media_previews_batch_async(paths: [str], home: str) -> str needs { std.sys.Fs, std.sys.Process } {
     if paths.is_empty() { return "" }
-    let bin = "$home/.local/bin/condenser-preview"
-    let s_bin = bin.replace("'", "'\\''")
-    let cmd = "'$s_bin' --batch"
+    let pfx = self_sub_cmd(home, "preview", "condenser-preview")
+    let cmd = "CONDENSER_IN_HOST=1 $pfx --batch"
     let first_out = ""
     let count: u64 = 0u64
     let i: u64 = 0u64
@@ -461,8 +459,61 @@ pub fn read_media_preview_meta(media_path: str, home: str) -> str needs { std.sy
     }
 }
 
+fn find_freedesktop_icon(icon_name: str, home: str) -> str needs { std.sys.Fs } {
+    if icon_name.starts_with("/") && (std.sys.Fs.exists(icon_name) ?? false) {
+        return icon_name.clone()
+    }
+    let lo = to_lower_ascii(icon_name)
+    let exts: Vec<str> = [".png", ".svg", ".webp", ".jpg"]
+    let ei0: u64 = 0u64
+    while ei0 < exts.len() {
+        let p = "/usr/share/pixmaps/$icon_name${exts[ei0]}"
+        if std.sys.Fs.exists(p) ?? false { return move p }
+        let p2 = "/usr/share/pixmaps/$lo${exts[ei0]}"
+        if std.sys.Fs.exists(p2) ?? false { return move p2 }
+        ei0 += 1u64
+    }
+    if std.sys.Fs.exists("/usr/share/pixmaps/$icon_name") ?? false {
+        return "/usr/share/pixmaps/$icon_name"
+    }
+    let bases: Vec<str> = ["$home/.local/share/icons", "/usr/share/icons"]
+    let themes: Vec<str> = ["breeze-dark", "Adwaita", "hicolor", "breeze"]
+    let sizes: Vec<str> = ["64x64", "48x48", "128x128", "256x256", "scalable", "32x32", "512x512"]
+    let cats: Vec<str> = ["apps", "categories", "places", "devices", "mimetypes"]
+    let bi: u64 = 0u64
+    while bi < bases.len() {
+        let ti: u64 = 0u64
+        while ti < themes.len() {
+            let si: u64 = 0u64
+            while si < sizes.len() {
+                let ci: u64 = 0u64
+                while ci < cats.len() {
+                    let dir = "${bases[bi]}/${themes[ti]}/${sizes[si]}/${cats[ci]}"
+                    if std.sys.Fs.exists(dir) ?? false {
+                        let ei: u64 = 0u64
+                        while ei < exts.len() {
+                            let p = "$dir/$icon_name${exts[ei]}"
+                            if std.sys.Fs.exists(p) ?? false { return move p }
+                            if lo != icon_name {
+                                let p2 = "$dir/$lo${exts[ei]}"
+                                if std.sys.Fs.exists(p2) ?? false { return move p2 }
+                            }
+                            ei += 1u64
+                        }
+                    }
+                    ci += 1u64
+                }
+                si += 1u64
+            }
+            ti += 1u64
+        }
+        bi += 1u64
+    }
+    ""
+}
+
 /// Resolves a freedesktop `Icon=` name into a cached 44×44 Retina RGBA tile on disk (`~/.cache/condenser/icons/`).
-/// On cache hit: 0.05ms pure-Blood `Fs.read` with zero subprocess!
+/// 100% pure Blood (`image` + `svg`, zero Python!).
 pub fn extract_app_icon_rgba(icon_name: str, home: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
     let clean = icon_name.trim()
     if clean.is_empty() { return .None }
@@ -479,8 +530,40 @@ pub fn extract_app_icon_rgba(icon_name: str, home: str) -> Option<Vec<u8>> needs
         if !(std.sys.Fs.exists(cache_dir) ?? false) {
             let _ = run_capture("mkdir", ["-p", cache_dir.clone()], 1_500u64)
         }
-        let py = "import os, subprocess, sys, io\nfrom PIL import Image\nname, dst, miss, home = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\ndef find_icon(n):\n  if os.path.isabs(n) and os.path.isfile(n): return n\n  bases = [\n    os.path.join(home, '.local/share/icons'),\n    '/usr/share/icons',\n    '/usr/share/pixmaps',\n  ]\n  themes = ['breeze-dark', 'Adwaita', 'hicolor', 'breeze']\n  sizes = ['64x64', '48x48', '128x128', '256x256', 'scalable', '32x32', '512x512']\n  exts = ('.png', '.svg', '.webp', '.xpm')\n  # Direct pixmaps check\n  for ext in ('',) + exts:\n    p = os.path.join('/usr/share/pixmaps', n + ext)\n    if os.path.isfile(p): return p\n  for base in bases[:2]:\n    for th in themes:\n      for sz in sizes:\n        for cat in ('apps', 'categories', 'places', 'devices', 'mimetypes'):\n          d = os.path.join(base, th, sz, cat)\n          if not os.path.isdir(d): continue\n          for ext in exts:\n            p = os.path.join(d, n + ext)\n            if os.path.isfile(p): return p\n            p2 = os.path.join(d, n.lower() + ext)\n            if os.path.isfile(p2): return p2\n  return None\nsrc = find_icon(name)\nif not src:\n  open(miss, 'wb').close()\n  sys.exit(0)\ntry:\n  if src.lower().endswith('.svg'):\n    png = subprocess.check_output(['rsvg-convert', '-w', '44', '-h', '44', src], timeout=2)\n    im = Image.open(io.BytesIO(png)).convert('RGBA')\n  else:\n    im = Image.open(src).convert('RGBA')\n  im = im.resize((44, 44), Image.Resampling.LANCZOS)\n  open(dst, 'wb').write(im.tobytes())\nexcept Exception:\n  open(miss, 'wb').close()\n"
-        let _ = run_capture("python3", ["-c", py, clean.clone(), out_file.clone(), miss_file.clone(), home.clone()], 3_000u64)
+        let src = find_freedesktop_icon(clean.clone(), home)
+        let rendered: Option<Vec<u8>> = .None
+        if !src.is_empty() {
+            let raw_opt: Option<Vec<u8>> = try { std.sys.Fs.read(src)? }
+            if move raw_opt is .Some(raw) {
+                let src_lo = to_lower_ascii(src)
+                if src_lo.ends_with(".svg") {
+                    if (try { svg.render(raw.view_of(), 44u64, 44u64)? }) is .Ok(surf) {
+                        if surf.pixels.len() == expected {
+                            rendered = .Some(move surf.pixels)
+                        }
+                    }
+                } else {
+                    if (try { image.decode(raw.view_of(), image.Caps.default())? }) is .Ok(im) {
+                        if (try { image.resize(im, 44u32, 44u32)? }) is .Ok(rs) {
+                            if rs.pixels.len() == expected {
+                                rendered = .Some(move rs.pixels)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match move rendered {
+            .Some(px) => {
+                let _ = try { std.sys.Fs.write_atomic(out_file, px.view_of())? }
+                return .Some(move px)
+            }
+            .None => {
+                let empty_v: Vec<u8> = []
+                let _ = try { std.sys.Fs.write(miss_file, empty_v)? }
+                return .None
+            }
+        }
     }
 
     let bytes_opt: Option<Vec<u8>> = try { std.sys.Fs.read(out_file)? }
@@ -844,135 +927,245 @@ pub fn load_brain_boosts(home: str) -> (Map<str, i64>, Map<str, i64>) needs { st
 }
 
 // ---------------------------------------------------------------------------
-// 0b. Live Wayland Clipboard History (`wl-paste` + XDG JSON / cliphist / Elephant)
+// 0b. Live Wayland Clipboard History — 100% Pure Blood (`wl-paste` + JSON / cliphist)
 // ---------------------------------------------------------------------------
 
-pub fn read_clipboard_history(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
-    let out: Vec<condenser.contract.Item> = []
-    let py = "import json, os, re, shutil, struct, subprocess, sys, time\nhome = sys.argv[1]\nnow = time.time()\nentries = []\nseen_txt = set()\nseen_img = set()\ndef fmt_sz(sz):\n  if sz >= 1048576: return f'{sz/1048576:.1f} MB'\n  if sz >= 1024: return f'{sz//1024} KB'\n  return f'{sz} B'\ndef fmt_age(mt):\n  secs = max(0, int(now - mt))\n  if secs < 60: return 'Now'\n  mins = secs // 60\n  if mins < 60: return f'{mins}m ago'\n  if mins < 2880: return f'{mins//60}h ago'\n  return f'{mins//1440}d ago'\ndef png_dims(p):\n  try:\n    with open(p, 'rb') as f:\n      h = f.read(24)\n    if len(h) >= 24 and h[:8] == b'\\x89PNG\\r\\n\\x1a\\n':\n      w, hh = struct.unpack('>II', h[16:24])\n      return f'{w}x{hh}'\n  except Exception: pass\n  return ''\ndef add_text(s, mt, age):\n  s = (s or '').strip()\n  if not s or len(s) > 12000: return\n  k = s[:200]\n  if k in seen_txt: return\n  seen_txt.add(k)\n  entries.append(('TEXT', s, '', int(mt), age, 'Clipboard'))\ndef add_img(p, mt=None, age=''):\n  if not p or p in seen_img or not os.path.isfile(p): return\n  try:\n    st = os.stat(p)\n  except Exception: return\n  seen_img.add(p)\n  use_mt = st.st_mtime if mt is None else mt\n  dims = png_dims(p)\n  title = f'Image ({dims})' if dims else f'Image · {fmt_sz(st.st_size)}'\n  sub = f'PNG · {fmt_sz(st.st_size)}'\n  entries.append(('IMG', title, p, int(use_mt), age or fmt_age(st.st_mtime), sub))\n# 1) Current live Wayland clipboard text (skip wl-paste text call if current selection is image-only)\ntry:\n  types_out = subprocess.check_output(['wl-paste', '--list-types'], text=True, stderr=subprocess.DEVNULL, timeout=0.25)\n  tlines = {t.strip() for t in types_out.splitlines() if t.strip()}\n  has_img = any(t.startswith('image/') for t in tlines)\n  has_txt = ('UTF8_STRING' in tlines or 'STRING' in tlines or any(t.startswith('text/') for t in tlines))\n  if has_txt and not has_img:\n    cur = subprocess.check_output(['wl-paste', '--no-newline'], text=True, stderr=subprocess.DEVNULL, timeout=0.25)\n    add_text(cur, now, 'Now')\nexcept Exception: pass\n# 2) Structured Wayland clipboard history JSON (Omarchy / XDG state)\nstate_dir = os.environ.get('XDG_STATE_HOME') or os.path.join(home, '.local/state')\nhist_json = os.path.join(state_dir, 'omarchy/clipboard-history.json')\nif os.path.isfile(hist_json):\n  try:\n    raw_h = json.load(open(hist_json, 'r', encoding='utf-8'))\n    if isinstance(raw_h, list):\n      for idx, item in enumerate(raw_h[:80]):\n        if len(entries) >= 36: break\n        if not isinstance(item, dict): continue\n        tp = item.get('type')\n        if tp == 'text':\n          add_text(item.get('text', ''), now - (idx + 1), 'Now' if idx == 0 and not entries else 'Text')\n        elif tp == 'image':\n          add_img(item.get('path', ''), None, '')\n  except Exception: pass\n# 3) Generic Linux Wayland cliphist fallback\nif len(entries) < 8 and shutil.which('cliphist'):\n  try:\n    ch = subprocess.check_output(['cliphist', 'list'], text=True, stderr=subprocess.DEVNULL, timeout=0.4)\n    for idx, ln in enumerate(ch.splitlines()[:30]):\n      if len(entries) >= 36: break\n      parts = ln.split('\\t', 1)\n      if len(parts) == 2 and not parts[1].startswith('[[ binary data'):\n        add_text(parts[1], now - 60 - idx, 'Text')\n  except Exception: pass\n# 4) Legacy Elephant clipboard cache fallback\nif len(entries) < 8:\n  img_dir = os.path.join(home, '.cache/elephant/clipboardimages')\n  if os.path.isdir(img_dir):\n    imgs = []\n    for e in os.scandir(img_dir):\n      if e.name.endswith('.png'):\n        try: imgs.append((e.stat().st_mtime, e.path))\n        except Exception: pass\n    imgs.sort(key=lambda x: -x[0])\n    for mt, p in imgs[:10]:\n      add_img(p, mt, fmt_age(mt))\n  gob = os.path.join(home, '.cache/elephant/clipboard.gob')\n  if os.path.isfile(gob):\n    data = open(gob, 'rb').read()\n    for m in re.finditer(rb'[\\x20-\\x7e\\n\\t]{8,600}', data):\n      s = m.group(0).decode('utf-8', 'ignore').strip()\n      if not s or s.startswith('/') or s.startswith('=/') or 'clipboardimages/' in s or s in ('Content','URIList','editable','Pinned','[]string'): continue\n      if re.fullmatch(r'[0-9a-f]{24,64}', s) or len(s) < 10: continue\n      add_text(s, now - 120, 'Text')\n      if len(entries) >= 36: break\nfor kind, txt, path, mt, age, sub in entries[:36]:\n  one = txt.replace('\\r',' ').replace('\\n',' ').replace('\\t',' ').strip()\n  full = txt.replace('\\t',' ').replace('\\n','\\\\n')[:1200]\n  print(f'{kind}\\t{one[:90]}\\t{full}\\t{path}\\t{mt}\\t{age}\\t{sub}')\n"
-    let raw = run_capture("python3", ["-c", py, home.clone()], 2_000u64)
-    let lines = raw.lines()
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let cols = lines[i].split("\t")
-        if cols.len() >= 6u64 {
-            let kind = cols[0]
-            let preview = cols[1].clone()
-            let full_raw = cols[2].replace("\\n", "\n")
-            let path = cols[3].clone()
-            let mt = try { std.num.parse_i64(cols[4])? } catch { _ => 0 }
-            let age = cols[5].clone()
-            let sub_meta = if cols.len() >= 7u64 { cols[6].clone() } else { "PNG" }
-            if kind == "IMG" {
-                let copy_img = condenser.contract.Action {
-                    key_hint: "RET",
-                    label: "Copy Image",
-                    kind: .CopyText,
-                    target: "IMG:$path",
-                    primary: true,
-                }
-                let open_img = condenser.contract.Action {
-                    key_hint: "O",
-                    label: "Open Image",
-                    kind: .OpenFile,
-                    target: path.clone(),
-                    primary: false,
-                }
-                out.push(condenser.contract.Item {
-                    id: "clip:img:$i",
-                    kind: .Clipboard,
-                    title: preview.clone(),
-                    subtitle: sub_meta.clone(),
-                    search_text: "clipboard clip image screenshot paste $preview $sub_meta",
-                    icon_name: "emote:$path",
-                    path: path.clone(),
-                    thread_id: "",
-                    badge: "",
-                    meta_right: age.clone(),
-                    default_action: copy_img,
-                    lens: [
-                        condenser.contract.GenOp.Header {
-                            title: preview.clone(),
-                            subtitle: "$sub_meta · $age",
-                            badge: "PNG",
-                            tone: .Accent,
-                        },
-                        condenser.contract.GenOp.Kv {
-                            rows: [
-                                condenser.contract.KvRow { key: "Format", val: sub_meta.clone() },
-                                condenser.contract.KvRow { key: "Captured", val: age.clone() },
-                            ]
-                        },
-                        condenser.contract.GenOp.Actions {
-                            items: [
-                                condenser.contract.Action {
-                                    key_hint: "RET",
-                                    label: "Copy to Clipboard",
-                                    kind: .CopyText,
-                                    target: "IMG:$path",
-                                    primary: true,
-                                },
-                                open_img,
-                            ]
-                        },
-                    ],
-                    base_rank: 650 - (i.to_i64() * 3),
-                    mtime: mt,
-                })
-            } else {
-                let copy_txt = condenser.contract.Action {
-                    key_hint: "RET",
-                    label: "Copy Text",
-                    kind: .CopyText,
-                    target: full_raw.clone(),
-                    primary: true,
-                }
-                out.push(condenser.contract.Item {
-                    id: "clip:txt:$i",
-                    kind: .Clipboard,
-                    title: preview.clone(),
-                    subtitle: "",
-                    search_text: "clipboard clip copy paste $preview $full_raw",
-                    icon_name: "",
-                    path: "",
-                    thread_id: "",
-                    badge: "",
-                    meta_right: age.clone(),
-                    default_action: copy_txt,
-                    lens: [
-                        condenser.contract.GenOp.Header {
-                            title: "Clipboard Entry",
-                            subtitle: "$age · ${full_raw.len()} bytes",
-                            badge: "Text",
-                            tone: .Neutral,
-                        },
-                        condenser.contract.GenOp.Code {
-                            lang: "text",
-                            text: full_raw.clone(),
-                        },
-                        condenser.contract.GenOp.Actions {
-                            items: [
-                                condenser.contract.Action {
-                                    key_hint: "RET",
-                                    label: "Copy to Clipboard",
-                                    kind: .CopyText,
-                                    target: full_raw.clone(),
-                                    primary: true,
-                                },
-                            ]
-                        },
-                    ],
-                    base_rank: 650 - (i.to_i64() * 3),
-                    mtime: mt,
-                })
+fn fmt_age_secs(now: i64, mt: i64) -> str {
+    let secs = if now > mt { now - mt } else { 0 }
+    if secs < 60 { return "Now" }
+    let mins = secs / 60
+    if mins < 60 { return "${mins}m ago" }
+    if mins < 2880 { return "${mins / 60}h ago" }
+    "${mins / 1440}d ago"
+}
+
+fn read_png_dims_str(path: str) -> str needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_regular_bounded(path, 32u64)? }) is .Ok(hdr) {
+        let b = hdr.view_of()
+        if b.len() >= 24u64
+            && b[0u64] == 137u8 && b[1u64] == 80u8 && b[2u64] == 78u8 && b[3u64] == 71u8
+        {
+            let w: u64 = (b[16u64].to_u64() * 16777216u64)
+                + (b[17u64].to_u64() * 65536u64)
+                + (b[18u64].to_u64() * 256u64)
+                + b[19u64].to_u64()
+            let h: u64 = (b[20u64].to_u64() * 16777216u64)
+                + (b[21u64].to_u64() * 65536u64)
+                + (b[22u64].to_u64() * 256u64)
+                + b[23u64].to_u64()
+            if w > 0u64 && h > 0u64 {
+                return "${w}x${h}"
             }
         }
-        i += 1u64
     }
+    ""
+}
+
+fn clean_one_line(raw: str, max_len: u64) -> str {
+    let s = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let tr = s.trim()
+    if tr.len() > max_len { tr[0u64..max_len].clone() } else { tr.clone() }
+}
+
+fn push_clip_text(
+    mut out: Vec<condenser.contract.Item>,
+    mut seen_txt: Set<str>,
+    raw_txt: str,
+    mt: i64,
+    age: str,
+) {
+    let tr = raw_txt.trim()
+    if tr.is_empty() || tr.len() > 12_000u64 { return }
+    let key = if tr.len() > 180u64 { tr[0u64..180u64].clone() } else { tr.clone() }
+    if seen_txt.contains(key) { return }
+    let _ = seen_txt.insert(move key)
+    let preview = clean_one_line(tr, 90u64)
+    let full = if tr.len() > 1200u64 { tr[0u64..1200u64].clone() } else { tr.clone() }
+    let idx = out.len()
+    let copy_txt = condenser.contract.Action {
+        key_hint: "RET",
+        label: "Copy Text",
+        kind: .CopyText,
+        target: full.clone(),
+        primary: true,
+    }
+    out.push(condenser.contract.Item {
+        id: "clip:txt:$idx",
+        kind: .Clipboard,
+        title: preview.clone(),
+        subtitle: "",
+        search_text: "clipboard clip copy paste $preview $full",
+        icon_name: "",
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: age.clone(),
+        default_action: copy_txt,
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: "Clipboard Entry",
+                subtitle: "$age · ${full.len()} bytes",
+                badge: "Text",
+                tone: .Neutral,
+            },
+            condenser.contract.GenOp.Code {
+                lang: "text",
+                text: full.clone(),
+            },
+            condenser.contract.GenOp.Actions {
+                items: [
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Copy to Clipboard",
+                        kind: .CopyText,
+                        target: full.clone(),
+                        primary: true,
+                    },
+                ]
+            },
+        ],
+        base_rank: 650 - (idx.to_i64() * 3),
+        mtime: mt,
+    })
+}
+
+fn push_clip_image(
+    mut out: Vec<condenser.contract.Item>,
+    mut seen_img: Set<str>,
+    path: str,
+    now: i64,
+) needs { std.sys.Fs } {
+    if path.is_empty() || seen_img.contains(path) { return }
+    let st_res = try { std.sys.Fs.stat(path)? }
+    let .Ok(st) = move st_res else { return }
+    if st.kind != .File { return }
+    let _ = seen_img.insert(path.clone())
+    let mt = st.modified.ns / 1_000_000_000
+    let age = fmt_age_secs(now, mt)
+    let sz_s = fmt_bytes_short(st.len)
+    let dims = read_png_dims_str(path)
+    let title = if !dims.is_empty() { "Image ($dims)" } else { "Image · $sz_s" }
+    let sub_meta = "PNG · $sz_s"
+    let idx = out.len()
+    let copy_img = condenser.contract.Action {
+        key_hint: "RET",
+        label: "Copy Image",
+        kind: .CopyText,
+        target: "IMG:$path",
+        primary: true,
+    }
+    let open_img = condenser.contract.Action {
+        key_hint: "O",
+        label: "Open Image",
+        kind: .OpenFile,
+        target: path.clone(),
+        primary: false,
+    }
+    out.push(condenser.contract.Item {
+        id: "clip:img:$idx",
+        kind: .Clipboard,
+        title: title.clone(),
+        subtitle: sub_meta.clone(),
+        search_text: "clipboard clip image screenshot paste $title $sub_meta",
+        icon_name: "emote:$path",
+        path: path.clone(),
+        thread_id: "",
+        badge: "",
+        meta_right: age.clone(),
+        default_action: copy_img,
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: title.clone(),
+                subtitle: "$sub_meta · $age",
+                badge: "PNG",
+                tone: .Accent,
+            },
+            condenser.contract.GenOp.Kv {
+                rows: [
+                    condenser.contract.KvRow { key: "Format", val: sub_meta.clone() },
+                    condenser.contract.KvRow { key: "Captured", val: age.clone() },
+                ]
+            },
+            condenser.contract.GenOp.Actions {
+                items: [
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Copy to Clipboard",
+                        kind: .CopyText,
+                        target: "IMG:$path",
+                        primary: true,
+                    },
+                    open_img,
+                ]
+            },
+        ],
+        base_rank: 650 - (idx.to_i64() * 3),
+        mtime: mt,
+    })
+}
+
+pub fn read_clipboard_history(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<condenser.contract.Item> = []
+    let seen_txt: Set<str> = Set.new()
+    let seen_img: Set<str> = Set.new()
+    let now = now_unix_secs()
+
+    // 1) Current live Wayland clipboard text (skip wl-paste text call if current selection is image-only)
+    let types_raw = run_capture("wl-paste", ["--list-types"], 250u64)
+    let has_img = false
+    let has_txt = false
+    let tlines = types_raw.lines()
+    let ti: u64 = 0u64
+    while ti < tlines.len() {
+        let tl = tlines[ti].trim()
+        if tl.starts_with("image/") { has_img = true }
+        if tl == "UTF8_STRING" || tl == "STRING" || tl.starts_with("text/") { has_txt = true }
+        ti += 1u64
+    }
+    if has_txt && !has_img {
+        let cur = run_capture("wl-paste", ["--no-newline"], 250u64)
+        push_clip_text(mut out, mut seen_txt, cur, now, "Now")
+    }
+
+    // 2) Structured Wayland clipboard history JSON (parsed natively in <0.5ms via std.json.Cursor!)
+    let hist_path = "$home/.local/state/omarchy/clipboard-history.json"
+    if (try { std.sys.Fs.read_regular_bounded(hist_path, 2_000_000u64)? }) is .Ok(raw_b) {
+        let cur = std.json.Cursor.new(raw_b.view_of())
+        let scanned: u64 = 0u64
+        while out.len() < 36u64 && scanned < 80u64 {
+            let el_res = try { cur.next_elem()? }
+            let .Ok(.Some(el)) = move el_res else { break }
+            let tp = (try { el.str_or("type", "")? } catch { _ => "" })
+            if tp == "text" {
+                let txt = (try { el.str_or("text", "")? } catch { _ => "" })
+                let age = if scanned == 0u64 && out.is_empty() { "Now" } else { "Text" }
+                push_clip_text(mut out, mut seen_txt, txt, now - (scanned.to_i64() + 1), age)
+            } else if tp == "image" {
+                let p = (try { el.str_or("path", "")? } catch { _ => "" })
+                push_clip_image(mut out, mut seen_img, p, now)
+            }
+            scanned += 1u64
+        }
+    }
+
+    // 3) Generic Wayland `cliphist` fallback for other desktops
+    if out.len() < 8u64 {
+        let ch = run_capture("cliphist", ["list"], 350u64)
+        let clines = ch.lines()
+        let ci: u64 = 0u64
+        while ci < clines.len() && out.len() < 36u64 && ci < 30u64 {
+            let parts = clines[ci].split("\t")
+            if parts.len() >= 2u64 && !parts[1u64].starts_with("[[ binary data") {
+                push_clip_text(mut out, mut seen_txt, parts[1u64], now - 60 - ci.to_i64(), "Text")
+            }
+            ci += 1u64
+        }
+    }
+
     move out
 }
 
-pub fn execute_action(home: str, desk: condenser.contract.DesktopConfig, act: condenser.contract.Action, slots: [condenser.contract.Slot]) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn execute_action(home: str, desk: condenser.contract.DesktopConfig, act: condenser.contract.Action, slots: [condenser.contract.Slot]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let target = condenser.contract.interpolate_slots(act.target, slots)
     let pfx = if desk.launcher_prefix.trim().is_empty() { "" } else { "${desk.launcher_prefix.trim()} " }
     let term = if desk.terminal.trim().is_empty() { "xdg-terminal-exec" } else { desk.terminal.trim().clone() }
@@ -998,8 +1191,14 @@ pub fn execute_action(home: str, desk: condenser.contract.DesktopConfig, act: co
         .FocusWindow => {
             let parts = target.split("|")
             let focus_arg = if parts.len() >= 2u64 { parts[1].clone() } else { target.clone() }
-            let tool = "$home/.local/bin/condenser-tool"
-            let _ = run_capture(tool, ["focus", focus_arg], 2_000u64)
+            let exe_opt: Option<str> = try { std.sys.Fs.read_link("/proc/self/exe")? }
+            if exe_opt is .Some(exe) {
+                if exe.starts_with("/") {
+                    let _ = run_capture(exe, ["tool", "focus", focus_arg.clone()], 2_000u64)
+                    return "Focused window"
+                }
+            }
+            let _ = run_capture("$home/.local/bin/condenser-tool", ["focus", focus_arg], 2_000u64)
             "Focused window"
         }
         .LaunchApp => {
@@ -1041,23 +1240,22 @@ pub fn execute_action(home: str, desk: condenser.contract.DesktopConfig, act: co
             if parts.len() >= 2u64 {
                 let rname = parts[0].replace("'", "'\\''")
                 let rarg = parts[1].replace("'", "'\\''")
-                let bin = "$home/.local/bin/condenser-actions"
-                let _ = run_detached("'$bin' run --kind runner '$rname' --target '$rarg'")
+                let pfx = self_actions_cmd(home)
+                let _ = run_detached("CONDENSER_IN_HOST=1 $pfx run --kind runner '$rname' --target '$rarg'")
                 "Ran $rname"
             } else {
                 "Invalid runner target"
             }
         }
         .PasteEmoji => {
-            let bin = "$home/.local/bin/condenser-emoji"
-            let safe_bin = bin.replace("'", "'\\''")
+            let pfx = self_sub_cmd(home, "emoji", "condenser-emoji")
             if target.starts_with("IMG|") {
                 let ip = target[4u64..target.len()].trim().replace("'", "'\\''")
-                let _ = run_detached("'$safe_bin' paste --image '$ip'")
+                let _ = run_detached("CONDENSER_IN_HOST=1 $pfx paste --image '$ip'")
                 "Pasted emote"
             } else {
                 let safe_g = target.replace("'", "'\\''")
-                let _ = run_detached("'$safe_bin' paste '$safe_g'")
+                let _ = run_detached("CONDENSER_IN_HOST=1 $pfx paste '$safe_g'")
                 "Pasted $target"
             }
         }
@@ -1233,52 +1431,282 @@ fn make_fs_item(
     }
 }
 
-/// Lists one directory inline inside Condenser with sortable ordering (0=Newest, 1=Name, 2=Size).
-pub fn list_directory(dir_path: str, home: str, sort_mode: u8) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
-    let py = "import os, sys, time\nd = sys.argv[1]\nsm = int(sys.argv[2])\nif not os.path.isdir(d): sys.exit(0)\nnow = time.time()\nrows = []\ntry:\n  for entry in os.scandir(d):\n    name = entry.name\n    if name.startswith('.'): continue\n    try:\n      st = entry.stat(follow_symlinks=True)\n      isdir = 1 if entry.is_dir(follow_symlinks=True) else 0\n      sz = 0 if isdir else st.st_size\n      mt = int(st.st_mtime)\n      ah = max(0, int((now - st.st_mtime) / 3600))\n      age = f'{ah}h ago' if ah < 48 else f'{ah//24}d ago'\n      rows.append((name, entry.path, isdir, sz, mt, age))\n    except Exception: pass\nexcept Exception: pass\nif sm == 0:\n  rows.sort(key=lambda r: (-r[4], r[0].lower()))\nelif sm == 1:\n  rows.sort(key=lambda r: (0 if r[2] else 1, r[0].lower()))\nelse:\n  rows.sort(key=lambda r: (-r[3], r[0].lower()))\nfor r in rows[:120]:\n  print(f'{r[0]}\\t{r[1]}\\t{r[2]}\\t{r[3]}\\t{r[4]}\\t{r[5]}')\n"
-    let raw = run_capture("python3", ["-c", py, dir_path.clone(), "$sort_mode"], 2_000u64)
-    let out: Vec<condenser.contract.Item> = []
-    let lines = raw.lines()
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let cols = lines[i].split("\t")
-        if cols.len() >= 6u64 {
-            let name = cols[0].clone()
-            let path = cols[1].clone()
-            let is_dir = cols[2] == "1"
-            let sz = try { std.num.parse_u64(cols[3])? } catch { _ => 0u64 }
-            let mt = try { std.num.parse_i64(cols[4])? } catch { _ => 0 }
-            let age = cols[5].clone()
-            out.push(make_fs_item("dir", name, path, is_dir, sz, mt, age, home, 800 - i.to_i64()))
+struct FsRow {
+    name: str
+    path: str
+    is_dir: bool
+    sz: u64
+    mt: i64
+    age: str
+}
+
+fn basename_path(p: str) -> str {
+    let tr = p.trim()
+    let end = tr.len()
+    while end > 1u64 && tr.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let slice = tr[0u64..end]
+    let i = slice.len()
+    while i > 0u64 {
+        if slice.byte(i - 1u64) == 47u8 {
+            return slice[i..slice.len()].clone()
+        }
+        i -= 1u64
+    }
+    slice.clone()
+}
+
+fn fmt_age_hours(now: i64, mt: i64) -> str {
+    let diff = if now > mt { now - mt } else { 0 }
+    let ah = diff / 3600
+    if ah < 48 { "${ah}h ago" } else { "${ah / 24}d ago" }
+}
+
+fn fs_row_before(a: FsRow, b: FsRow, sort_mode: u8) -> bool {
+    if sort_mode == 0u8 {
+        if a.mt != b.mt { return a.mt > b.mt }
+        return to_lower_ascii(a.name) < to_lower_ascii(b.name)
+    }
+    if sort_mode == 1u8 {
+        if a.is_dir != b.is_dir { return a.is_dir }
+        return to_lower_ascii(a.name) < to_lower_ascii(b.name)
+    }
+    if a.sz != b.sz { return a.sz > b.sz }
+    to_lower_ascii(a.name) < to_lower_ascii(b.name)
+}
+
+fn sort_fs_rows(mut rows: Vec<FsRow>, sort_mode: u8) {
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && fs_row_before(rows[j], rows[j - 1u64], sort_mode) {
+            rows.swap(j - 1u64, j)
+            j -= 1u64
         }
         i += 1u64
+    }
+}
+
+/// Lists one directory inline inside Condenser with sortable ordering (0=Newest, 1=Name, 2=Size).
+/// 100% pure Blood (`std.sys.Fs.list` + `stat`, zero subprocesses!).
+pub fn list_directory(dir_path: str, home: str, sort_mode: u8) -> Vec<condenser.contract.Item> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<condenser.contract.Item> = []
+    let now = now_unix_secs()
+    let list_res = try { std.sys.Fs.list(dir_path)? }
+    let .Ok(entries) = move list_res else { return move out }
+    let rows: Vec<FsRow> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm = entries[i].name
+        if !nm.starts_with(".") {
+            let full = if dir_path == "/" { "/$nm" } else { "$dir_path/$nm" }
+            if (try { std.sys.Fs.stat(full)? }) is .Ok(st) {
+                let is_dir = st.kind == .Dir
+                let sz = if is_dir { 0u64 } else { st.len }
+                let mt = st.modified.ns / 1_000_000_000
+                rows.push(FsRow {
+                    name: nm.clone(),
+                    path: move full,
+                    is_dir,
+                    sz,
+                    mt,
+                    age: fmt_age_hours(now, mt),
+                })
+            }
+        }
+        i += 1u64
+    }
+    sort_fs_rows(mut rows, sort_mode)
+    let k: u64 = 0u64
+    while k < rows.len() && k < 120u64 {
+        let r = rows[k]
+        out.push(make_fs_item("dir", r.name, r.path, r.is_dir, r.sz, r.mt, r.age, home, 800 - k.to_i64()))
+        k += 1u64
     }
     move out
 }
 
-/// Preloads Quick Folders + ALL high-signal user files (following symlinks for ~/Videos, ~/Downloads,
-/// ~/Pictures/Screenshots, ~/Documents, ~/Desktop, ~/Music, ~/Projects, ~/dev depth 2) in ~30ms
-/// so pure-Blood fuzzy + phonetic + semantic search runs in <1ms per keystroke with zero subprocesses!
-fn read_quick_folders_and_recent_files(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
-    let out: Vec<condenser.contract.Item> = []
-    let py = "import os, sys, time, tomllib\nhome = sys.argv[1]\nnow = time.time()\nextra_roots, extra_skip = [], []\nfor cfg in (os.path.join(home, '.config/condenser/config.toml'), os.path.join(home, '.config/condenser/actions.toml')):\n  if os.path.isfile(cfg):\n    try:\n      sec = tomllib.loads(open(cfg, encoding='utf-8').read()).get('search') or {}\n      for r in (sec.get('extra_roots') or []):\n        rp = os.path.expanduser(str(r).strip())\n        if rp and os.path.isdir(rp): extra_roots.append(rp)\n      for ex in (sec.get('exclude') or []):\n        s = str(ex).strip().lower()\n        if s: extra_skip.append(s)\n    except Exception: pass\npinned = [\n  ('Downloads', os.path.join(home, 'Downloads')),\n  ('Videos', os.path.join(home, 'Videos')),\n  ('Screenshots', os.path.join(home, 'Pictures', 'Screenshots')),\n  ('dev', os.path.join(home, 'dev')),\n  ('Documents', os.path.join(home, 'Documents')),\n  ('Pictures', os.path.join(home, 'Pictures')),\n  ('Desktop', os.path.join(home, 'Desktop')),\n] + [(os.path.basename(r.rstrip('/')), r) for r in extra_roots]\nfor label, p in pinned:\n  if os.path.isdir(p):\n    st = os.stat(p)\n    print(f'PIN\\t{label}\\t{p}\\t1\\t0\\t{int(st.st_mtime)}\\tFolder')\nseen = set(p for _, p in pinned)\nSKIP = tuple(['node_modules','target','__pycache__','.git','.jj','vendor','/private/'] + extra_skip)\ndef scan_one(root, limit, depth=1):\n  if not os.path.isdir(root): return []\n  found = []\n  def walk(d, cur_d):\n    try:\n      for e in os.scandir(d):\n        if e.name.startswith('.'): continue\n        p = e.path\n        lo = p.lower()\n        if any(k in lo for k in SKIP): continue\n        if p in seen: continue\n        seen.add(p)\n        try:\n          st = e.stat(follow_symlinks=True)\n          isdir = 1 if e.is_dir(follow_symlinks=True) else 0\n          sz = 0 if isdir else st.st_size\n          mt = int(st.st_mtime)\n          ah = max(0, int((now - st.st_mtime) / 3600))\n          age = f'{ah}h ago' if ah < 48 else f'{ah//24}d ago'\n          found.append((e.name, p, isdir, sz, mt, age))\n          if isdir and cur_d < depth:\n            walk(p, cur_d + 1)\n        except Exception: pass\n    except Exception: pass\n  walk(root, 1)\n  found.sort(key=lambda r: -r[4])\n  return found[:limit]\nall_rec = []\nall_rec.extend(scan_one(os.path.join(home, 'Videos'), 120, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Downloads'), 260, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Pictures', 'Screenshots'), 120, 1))\nall_rec.extend(scan_one(os.path.join(home, 'Documents'), 100, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Desktop'), 60, 1))\nall_rec.extend(scan_one(os.path.join(home, 'Music'), 60, 2))\nall_rec.extend(scan_one(os.path.join(home, 'dev'), 220, 2))\nall_rec.extend(scan_one(os.path.join(home, 'Projects'), 100, 2))\nfor er in extra_roots: all_rec.extend(scan_one(er, 80, 2))\nall_rec.extend(scan_one(home, 80, 1))\nall_rec.sort(key=lambda r: -r[4])\nfor r in all_rec[:950]:\n  print(f'REC\\t{r[0]}\\t{r[1]}\\t{r[2]}\\t{r[3]}\\t{r[4]}\\t{r[5]}')\n"
-    let raw = run_capture("python3", ["-c", py, home.clone()], 3_000u64)
-    let lines = raw.lines()
+fn path_has_skip_token(lo_path: str, skips: [str]) -> bool {
     let i: u64 = 0u64
-    while i < lines.len() {
-        let cols = lines[i].split("\t")
-        if cols.len() >= 7u64 {
-            let tag = cols[0]
-            let name = cols[1].clone()
-            let path = cols[2].clone()
-            let is_dir = cols[3] == "1"
-            let sz = try { std.num.parse_u64(cols[4])? } catch { _ => 0u64 }
-            let mt = try { std.num.parse_i64(cols[5])? } catch { _ => 0 }
-            let age = cols[6].clone()
-            let rank = if tag == "PIN" { 890 - (i.to_i64() * 3) } else { 680 }
-            out.push(make_fs_item(if tag == "PIN" { "pin" } else { "rec" }, name, path, is_dir, sz, mt, age, home, rank))
+    while i < skips.len() {
+        if !skips[i].is_empty() && lo_path.contains(skips[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn scan_dir_depth(
+    dir_path: str,
+    cur_d: u64,
+    max_d: u64,
+    now: i64,
+    skips: [str],
+    mut seen: Set<str>,
+    mut found: Vec<FsRow>,
+) needs { std.sys.Fs } {
+    let list_res = try { std.sys.Fs.list(dir_path)? }
+    let .Ok(entries) = move list_res else { return }
+    let i: u64 = 0u64
+    while i < entries.len() && found.len() < 800u64 {
+        let nm = entries[i].name
+        if !nm.starts_with(".") {
+            let full = "$dir_path/$nm"
+            let lo = to_lower_ascii(full)
+            if !path_has_skip_token(lo, skips) && !seen.contains(full) {
+                let _ = seen.insert(full.clone())
+                if (try { std.sys.Fs.stat(full)? }) is .Ok(st) {
+                    let is_dir = st.kind == .Dir
+                    let sz = if is_dir { 0u64 } else { st.len }
+                    let mt = st.modified.ns / 1_000_000_000
+                    found.push(FsRow {
+                        name: nm.clone(),
+                        path: full.clone(),
+                        is_dir,
+                        sz,
+                        mt,
+                        age: fmt_age_hours(now, mt),
+                    })
+                    if is_dir && cur_d < max_d {
+                        scan_dir_depth(full, cur_d + 1u64, max_d, now, skips, mut seen, mut found)
+                    }
+                }
+            }
         }
         i += 1u64
+    }
+}
+
+fn scan_root_capped(
+    root: str,
+    limit: u64,
+    max_d: u64,
+    now: i64,
+    skips: [str],
+    mut seen: Set<str>,
+    mut dst: Vec<FsRow>,
+) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(root) ?? false) { return }
+    let found: Vec<FsRow> = []
+    scan_dir_depth(root, 1u64, max_d, now, skips, mut seen, mut found)
+    sort_fs_rows(mut found, 0u8)
+    let i: u64 = 0u64
+    while i < found.len() && i < limit {
+        dst.push(FsRow {
+            name: found[i].name.clone(),
+            path: found[i].path.clone(),
+            is_dir: found[i].is_dir,
+            sz: found[i].sz,
+            mt: found[i].mt,
+            age: found[i].age.clone(),
+        })
+        i += 1u64
+    }
+}
+
+fn load_search_toml_overrides(home: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let extra_roots: Vec<str> = []
+    let extra_skip: Vec<str> = []
+    let cfgs: Vec<str> = ["$home/.config/condenser/config.toml", "$home/.config/condenser/actions.toml"]
+    let ci: u64 = 0u64
+    while ci < cfgs.len() {
+        let txt_opt: Option<str> = try { std.sys.Fs.read_text(cfgs[ci])? }
+        if txt_opt is .Some(txt) {
+            if (try { toml.parse(txt)? }) is .Ok(doc) {
+                if doc.get_table("search") is .Some(sec) {
+                    if sec.get_array("extra_roots") is .Some(arr) {
+                        let ai: u64 = 0u64
+                        while ai < arr.len() {
+                            if arr[ai] is .Str { v } {
+                                let raw = v.trim()
+                                let exp = if raw.starts_with("~/") { "$home/${raw[2u64..raw.len()]}" } else { raw.clone() }
+                                if !exp.is_empty() && (std.sys.Fs.exists(exp) ?? false) {
+                                    extra_roots.push(move exp)
+                                }
+                            }
+                            ai += 1u64
+                        }
+                    }
+                    if sec.get_array("exclude") is .Some(arr2) {
+                        let ei: u64 = 0u64
+                        while ei < arr2.len() {
+                            if arr2[ei] is .Str { v } {
+                                let lo = to_lower_ascii(v.trim())
+                                if !lo.is_empty() { extra_skip.push(move lo) }
+                            }
+                            ei += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    (move extra_roots, move extra_skip)
+}
+
+/// Preloads Quick Folders + ALL high-signal user files in pure Blood (`std.sys.Fs` + `toml.parse`, zero Python!).
+fn read_quick_folders_and_recent_files(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<condenser.contract.Item> = []
+    let now = now_unix_secs()
+    let (extra_roots, extra_skip) = load_search_toml_overrides(home)
+    let skips: Vec<str> = ["node_modules", "target", "__pycache__", ".git", ".jj", "vendor", "/private/"]
+    let si: u64 = 0u64
+    while si < extra_skip.len() { skips.push(extra_skip[si].clone()); si += 1u64 }
+
+    let pinned: Vec<(str, str)> = [
+        ("Downloads", "$home/Downloads"),
+        ("Videos", "$home/Videos"),
+        ("Screenshots", "$home/Pictures/Screenshots"),
+        ("dev", "$home/dev"),
+        ("Documents", "$home/Documents"),
+        ("Pictures", "$home/Pictures"),
+        ("Desktop", "$home/Desktop"),
+    ]
+    let eri: u64 = 0u64
+    while eri < extra_roots.len() {
+        let rp = extra_roots[eri]
+        let lbl = basename_path(rp)
+        pinned.push((move lbl, rp.clone()))
+        eri += 1u64
+    }
+
+    let seen: Set<str> = Set.new()
+    let pi: u64 = 0u64
+    while pi < pinned.len() {
+        let lbl = pinned[pi].0.clone()
+        let p = pinned[pi].1.clone()
+        let _ = seen.insert(p.clone())
+        if (try { std.sys.Fs.stat(p)? }) is .Ok(st) {
+            if st.kind == .Dir {
+                let mt = st.modified.ns / 1_000_000_000
+                out.push(make_fs_item("pin", lbl, p, true, 0u64, mt, "Folder", home, 890 - (pi.to_i64() * 3)))
+            }
+        }
+        pi += 1u64
+    }
+
+    let all_rec: Vec<FsRow> = []
+    scan_root_capped("$home/Videos", 120u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Downloads", 260u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Pictures/Screenshots", 120u64, 1u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Documents", 100u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Desktop", 60u64, 1u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Music", 60u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/dev", 220u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    scan_root_capped("$home/Projects", 100u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+    let ei2: u64 = 0u64
+    while ei2 < extra_roots.len() {
+        scan_root_capped(extra_roots[ei2], 80u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+        ei2 += 1u64
+    }
+    scan_root_capped(home, 80u64, 1u64, now, skips.view_of(), mut seen, mut all_rec)
+
+    sort_fs_rows(mut all_rec, 0u8)
+    let ri: u64 = 0u64
+    while ri < all_rec.len() && ri < 950u64 {
+        let r = all_rec[ri]
+        out.push(make_fs_item("rec", r.name, r.path, r.is_dir, r.sz, r.mt, r.age, home, 680))
+        ri += 1u64
     }
     move out
 }
@@ -1396,83 +1824,122 @@ fn read_recent_agent_media(home: str) -> Vec<condenser.contract.Item> needs { st
 }
 
 // ---------------------------------------------------------------------------
-// 3. Live Desktop Open Windows (delegated via `condenser-tool windows` — supports Hyprland, Sway, Niri, custom [wm])
+// 3. Live Desktop Open Windows — 100% Pure Blood (`hyprctl` / `niri` + `std.json.Cursor`)
 // ---------------------------------------------------------------------------
 
+fn push_desktop_window_item(
+    mut out: Vec<condenser.contract.Item>,
+    cls_raw: str,
+    ttl_raw: str,
+    addr: str,
+    ws_id: str,
+) {
+    let cls = cls_raw.trim()
+    let ttl = clean_one_line(if ttl_raw.trim().is_empty() { cls } else { ttl_raw }, 72u64)
+    if (cls.is_empty() && ttl.is_empty()) || addr.is_empty() { return }
+    if is_sensitive(ttl) || is_sensitive(cls) { return }
+    let use_cls = if cls.is_empty() { ttl.clone() } else { cls.clone() }
+    let app_name = pretty_app_class(use_cls)
+    let disp_title = if to_lower_ascii(ttl).starts_with(to_lower_ascii(app_name)) {
+        ttl.clone()
+    } else {
+        "$app_name — $ttl"
+    }
+    let ws = "WS $ws_id"
+    let focus_target = "$ws_id|$addr"
+    let focus_act = condenser.contract.Action {
+        key_hint: "RET",
+        label: "Focus Window",
+        kind: .FocusWindow,
+        target: focus_target.clone(),
+        primary: true,
+    }
+    let idx = out.len()
+    out.push(condenser.contract.Item {
+        id: "win:$addr",
+        kind: .Window,
+        title: disp_title.clone(),
+        subtitle: app_name.clone(),
+        search_text: "$app_name $use_cls $ttl $ws window open switch",
+        icon_name: to_lower_ascii(use_cls),
+        path: "",
+        thread_id: "",
+        badge: "",
+        meta_right: ws.clone(),
+        default_action: focus_act,
+        lens: [
+            condenser.contract.GenOp.Header {
+                title: disp_title.clone(),
+                subtitle: "Running Window",
+                badge: ws.clone(),
+                tone: .Ok,
+            },
+            condenser.contract.GenOp.Kv {
+                rows: [
+                    condenser.contract.KvRow { key: "Application", val: app_name.clone() },
+                    condenser.contract.KvRow { key: "Class", val: use_cls.clone() },
+                    condenser.contract.KvRow { key: "Workspace", val: ws.clone() },
+                ]
+            },
+            condenser.contract.GenOp.Actions {
+                items: [
+                    condenser.contract.Action {
+                        key_hint: "RET",
+                        label: "Focus Window",
+                        kind: .FocusWindow,
+                        target: focus_target.clone(),
+                        primary: true,
+                    },
+                ]
+            },
+        ],
+        base_rank: 960 - (idx.to_i64() * 5),
+    })
+}
+
 pub fn read_desktop_windows(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+    let _ = home
     let out: Vec<condenser.contract.Item> = []
-    let tool = "$home/.local/bin/condenser-tool"
-    let py = "import json, subprocess, sys\ntry:\n  raw=subprocess.check_output([sys.argv[1],'windows'], text=True, timeout=2)\n  for c in json.loads(raw):\n    cls=(c.get('class') or '').strip()\n    ttl=(c.get('title') or cls).replace('\\t',' ').replace('\\n',' ')[:72]\n    addr=str(c.get('address',''))\n    ws=str(c.get('workspace','?'))\n    if (cls or ttl) and addr: print(f'{cls or ttl}\\t{ttl}\\t{addr}\\tWS {ws}\\t{ws}')\nexcept Exception: pass\n"
-    let raw = run_capture("python3", ["-c", py, tool], 2_500u64)
-    let lines = raw.lines()
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let cols = lines[i].split("\t")
-        if cols.len() >= 5u64 {
-            let cls = cols[0].clone()
-            let ttl = cols[1].clone()
-            let addr = cols[2].clone()
-            let ws = cols[3].clone()
-            let ws_id = cols[4].clone()
-            if !is_sensitive(ttl) && !is_sensitive(cls) {
-                let app_name = pretty_app_class(cls)
-                let disp_title = if to_lower_ascii(ttl).starts_with(to_lower_ascii(app_name)) {
-                    ttl.clone()
-                } else {
-                    "$app_name — $ttl"
-                }
-                let focus_target = "$ws_id|$addr"
-                let focus_act = condenser.contract.Action {
-                    key_hint: "RET",
-                    label: "Focus Window",
-                    kind: .FocusWindow,
-                    target: focus_target.clone(),
-                    primary: true,
-                }
-                out.push(condenser.contract.Item {
-                    id: "win:$addr",
-                    kind: .Window,
-                    title: disp_title.clone(),
-                    subtitle: app_name.clone(),
-                    search_text: "$app_name $cls $ttl $ws window open switch",
-                    icon_name: to_lower_ascii(cls),
-                    path: "",
-                    thread_id: "",
-                    badge: "",
-                    meta_right: ws.clone(),
-                    default_action: focus_act,
-                    lens: [
-                        condenser.contract.GenOp.Header {
-                            title: disp_title.clone(),
-                            subtitle: "Running Hyprland Window",
-                            badge: ws.clone(),
-                            tone: .Ok,
-                        },
-                        condenser.contract.GenOp.Kv {
-                            rows: [
-                                condenser.contract.KvRow { key: "Application", val: app_name.clone() },
-                                condenser.contract.KvRow { key: "Class", val: cls.clone() },
-                                condenser.contract.KvRow { key: "Workspace", val: ws.clone() },
-                            ]
-                        },
-                        condenser.contract.GenOp.Actions {
-                            items: [
-                                condenser.contract.Action {
-                                    key_hint: "RET",
-                                    label: "Focus Window",
-                                    kind: .FocusWindow,
-                                    target: focus_target.clone(),
-                                    primary: true,
-                                },
-                            ]
-                        },
-                    ],
-                    base_rank: 960 - (i.to_i64() * 5),
-                })
+
+    // 1) Hyprland (`hyprctl clients -j`)
+    let hypr_raw = run_capture("hyprctl", ["clients", "-j"], 800u64)
+    if hypr_raw.trim().starts_with("[") {
+        let cur = std.json.Cursor.new(std.bytes.of_str(hypr_raw).view_of())
+        while out.len() < 64u64 {
+            let el_res = try { cur.next_elem()? }
+            let .Ok(.Some(el)) = move el_res else { break }
+            let cls = (try { el.str_or("class", "")? } catch { _ => "" })
+            let ttl = (try { el.str_or("title", "")? } catch { _ => "" })
+            let addr = (try { el.str_or("address", "")? } catch { _ => "" })
+            let ws_id = if (try { el.opt_field("workspace")? } catch { _ => .None }) is .Some(wcur) {
+                let wid = (try { wcur.i64_or("id", -1)? } catch { _ => -1 })
+                let wnm = (try { wcur.str_or("name", "")? } catch { _ => "" })
+                if wid >= 0 { "$wid" } else if !wnm.is_empty() { move wnm } else { "?" }
+            } else {
+                "?"
+            }
+            push_desktop_window_item(mut out, cls, ttl, addr, ws_id)
+        }
+        if !out.is_empty() { return move out }
+    }
+
+    // 2) Niri (`niri msg --json windows`)
+    let niri_raw = run_capture("niri", ["msg", "--json", "windows"], 800u64)
+    if niri_raw.trim().starts_with("[") {
+        let cur = std.json.Cursor.new(std.bytes.of_str(niri_raw).view_of())
+        while out.len() < 64u64 {
+            let el_res = try { cur.next_elem()? }
+            let .Ok(.Some(el)) = move el_res else { break }
+            let cls = (try { el.str_or("app_id", "")? } catch { _ => "" })
+            let ttl = (try { el.str_or("title", "")? } catch { _ => "" })
+            let wid = (try { el.i64_or("id", -1)? } catch { _ => -1 })
+            let ws_n = (try { el.i64_or("workspace_id", 0)? } catch { _ => 0 })
+            if wid >= 0 {
+                push_desktop_window_item(mut out, cls, ttl, "$wid", "$ws_n")
             }
         }
-        i += 1u64
     }
+
     move out
 }
 
@@ -2160,11 +2627,11 @@ pub fn write_handoff_packet(
     move uniq_path
 }
 
-/// Dispatches Background Computer Use (`scripts/condenser-cua-bg`) completely detached AFTER Condenser hides!
-pub fn start_background_cua(home: str, utterance: str) needs { std.sys.Process } {
-    let script = "$home/dev/condenser/scripts/condenser-cua-bg"
+/// Dispatches Background Computer Use (`condenser cua-bg`) completely detached AFTER Condenser hides!
+pub fn start_background_cua(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
+    let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
     let su = utterance.replace("'", "'\\''")
-    let _ = run_detached("'$script' '$su'")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx '$su'")
 }
 
 /// Starts a non-blocking request-scoped Condenser agent/wizard NDJSON stream in the background.
@@ -2175,11 +2642,11 @@ pub fn start_agent_stream(query: str, home: str, handoff_path: str) -> str needs
     }
     let ns = std.sys.Clock.wall().ns
     let out_file = "$cache_dir/agent_${ns}.jsonl"
-    let script = "$home/.local/bin/condenser-agent"
+    let pfx = self_sub_cmd(home, "agent", "condenser-agent")
     let sq = query.replace("'", "'\\''")
     let so = out_file.replace("'", "'\\''")
     let sh = handoff_path.replace("'", "'\\''")
-    let _ = run_detached("'$script' '$sq' '$so' '$sh'")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx '$sq' '$so' '$sh'")
     move out_file
 }
 
@@ -2307,10 +2774,25 @@ pub fn poll_voice_dictation(home: str) -> (bool, str, str) needs { std.sys.Fs } 
 // Declarative Configurable Action Runner (`actions/*.toml` + `~/.config/condenser/actions*.toml`)
 // ---------------------------------------------------------------------------
 
-fn build_action_run_shell(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, stream_path: str, confirm: bool, delay_focus: bool) -> str {
-    let bin = "$home/.local/bin/condenser-actions"
+fn self_sub_cmd(home: str, sub: str, fallback_script: str) -> str needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_link("/proc/self/exe")? }) is .Ok(exe) {
+        if !exe.is_empty() && exe.starts_with("/") {
+            let bin = exe.replace("'", "'\\''")
+            return "'$bin' $sub"
+        }
+    }
+    let fallback = "$home/.local/bin/$fallback_script".replace("'", "'\\''")
+    "'$fallback'"
+}
+
+fn self_actions_cmd(home: str) -> str needs { std.sys.Fs } {
+    self_sub_cmd(home, "actions", "condenser-actions")
+}
+
+fn build_action_run_shell(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, stream_path: str, confirm: bool, delay_focus: bool) -> str needs { std.sys.Fs } {
+    let pfx = self_actions_cmd(home)
     let sid = action_id.replace("'", "'\\''")
-    let cmd = "'$bin' run '$sid'"
+    let cmd = "CONDENSER_IN_HOST=1 $pfx run '$sid'"
     let i: u64 = 0u64
     while i < slots.len() {
         let sk = slots[i].id.replace("'", "'\\''")
@@ -2337,7 +2819,7 @@ fn build_action_run_shell(home: str, action_id: str, slots: [condenser.contract.
     }
 }
 
-pub fn run_configured_action_detached(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, confirm: bool, delay_focus: bool) -> bool needs { std.sys.Process } {
+pub fn run_configured_action_detached(home: str, action_id: str, slots: [condenser.contract.Slot], query: str, confirm: bool, delay_focus: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
     let sh = build_action_run_shell(home, action_id, slots, query, "", confirm, delay_focus)
     run_detached(sh)
 }
@@ -2354,12 +2836,9 @@ pub fn start_configured_action_widget(home: str, action_id: str, slots: [condens
     move out_file
 }
 
-fn load_plugin_provider_items(home: str) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
+fn load_plugin_provider_items(cfg: condenser.config.MergedConfig) -> Vec<condenser.contract.Item> needs { std.sys.Process } {
     let out: Vec<condenser.contract.Item> = []
-    let bin = "$home/.local/bin/condenser-actions"
-    let raw = run_capture(bin, ["providers"], 2_500u64)
-    if raw.trim().is_empty() { return move out }
-    let lines = raw.lines()
+    let lines = condenser.config.collect_provider_ndjson(cfg)
     let i: u64 = 0u64
     while i < lines.len() {
         let ln = lines[i].trim()
@@ -2440,6 +2919,7 @@ fn load_plugin_provider_items(home: str) -> Vec<condenser.contract.Item> needs {
 }
 
 struct LoadedActionConfig {
+    merged: condenser.config.MergedConfig = condenser.config.MergedConfig {}
     desk: condenser.contract.DesktopConfig = condenser.contract.DesktopConfig {}
     win: condenser.contract.WindowConfig = condenser.contract.WindowConfig {}
     pill: condenser.contract.PillConfig = condenser.contract.PillConfig {}
@@ -2452,191 +2932,46 @@ struct LoadedActionConfig {
     items: Vec<condenser.contract.Item> = []
 }
 
-fn load_configured_actions(home: str) -> LoadedActionConfig needs { std.sys.Process } {
+fn load_configured_actions(home: str) -> LoadedActionConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let out_cfg = LoadedActionConfig {}
-    let bin = "$home/.local/bin/condenser-actions"
-    let raw = run_capture(bin, ["dump-tsv"], 2_500u64)
-    if raw.trim().is_empty() {
-        return move out_cfg
-    }
-    let kw_by_id: Map<str, str> = Map.new()
-    let lines = raw.lines()
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let cols = lines[i].split("\t")
-        if cols.len() >= 3u64 && cols[0] == "DESKTOP" {
-            let dk = cols[1]
-            let dv = cols[2].clone()
-            if dk == "terminal" && !dv.is_empty() { out_cfg.desk.terminal = move dv }
-            else if dk == "launcher_prefix" { out_cfg.desk.launcher_prefix = move dv }
-            else if dk == "file_manager" && !dv.is_empty() { out_cfg.desk.file_manager = move dv }
-            else if dk == "media_player" && !dv.is_empty() { out_cfg.desk.media_player = move dv }
-            else if dk == "clipboard_adapter" && !dv.is_empty() { out_cfg.desk.clipboard_adapter = move dv }
-        } else if cols.len() >= 3u64 && cols[0] == "WINDOW" {
-            let wk = cols[1]
-            let wv = cols[2].clone()
-            if wk == "position" && !wv.is_empty() { out_cfg.win.position = move wv }
-            else if wk == "layer" && !wv.is_empty() { out_cfg.win.layer = move wv }
-            else if wk == "margin_top" { out_cfg.win.margin_top = (try { std.num.parse_i64(wv)? } catch { _ => 0 }).to_i32() }
-            else if wk == "margin_bottom" { out_cfg.win.margin_bottom = (try { std.num.parse_i64(wv)? } catch { _ => 0 }).to_i32() }
-            else if wk == "width" {
-                let n = std.num.parse_f64_bytes(std.bytes.of_str(wv).view_of()) ?? 740.0f64
-                if n >= 480.0f64 && n <= 1600.0f64 { out_cfg.win.width = n.to_f32() }
-            } else if wk == "height" {
-                let n = std.num.parse_f64_bytes(std.bytes.of_str(wv).view_of()) ?? 492.0f64
-                if n >= 300.0f64 && n <= 1200.0f64 { out_cfg.win.height = n.to_f32() }
-            }
-        } else if cols.len() >= 3u64 && cols[0] == "PILL" {
-            let pk = cols[1]
-            let pv = cols[2].clone()
-            if pk == "position" && !pv.is_empty() { out_cfg.pill.position = move pv }
-            else if pk == "keyboard" && !pv.is_empty() { out_cfg.pill.keyboard = move pv }
-            else if pk == "margin_top" { out_cfg.pill.margin_top = (try { std.num.parse_i64(pv)? } catch { _ => 18 }).to_i32() }
-            else if pk == "margin_bottom" { out_cfg.pill.margin_bottom = (try { std.num.parse_i64(pv)? } catch { _ => 18 }).to_i32() }
-            else if pk == "exclusive_zone" { out_cfg.pill.exclusive_zone = (try { std.num.parse_i64(pv)? } catch { _ => 0 }).to_i32() }
-        } else if cols.len() >= 3u64 && cols[0] == "VOICE" {
-            let vk = cols[1]
-            let vv = cols[2].clone()
-            if vk == "mode" && !vv.is_empty() { out_cfg.voice.mode = move vv }
-            else if vk == "silence_ms" {
-                let ms = try { std.num.parse_u64(vv)? } catch { _ => 800u64 }
-                if ms >= 250u64 && ms <= 5000u64 { out_cfg.voice.silence_ms = ms }
-            }
-        } else if cols.len() >= 3u64 && cols[0] == "UI" {
-            let uk = cols[1]
-            let uv = cols[2]
-            if uk == "start_mode" && !uv.is_empty() { out_cfg.ui_cfg.start_mode = uv.clone() }
-            else if uk == "bento_home" { out_cfg.ui_cfg.bento_home = uv != "0" }
-            else if uk == "pinned_widgets" && !uv.is_empty() {
-                let pp = uv.split("|")
-                let pi2: u64 = 0u64
-                while pi2 < pp.len() {
-                    let s = pp[pi2].trim().clone()
-                    if !s.is_empty() { out_cfg.ui_cfg.pinned_widgets.push(move s) }
-                    pi2 += 1u64
-                }
-            } else if uk == "left_kinds" && !uv.is_empty() {
-                let lp = uv.split("|")
-                let li2: u64 = 0u64
-                while li2 < lp.len() {
-                    let s = lp[li2].trim().clone()
-                    if !s.is_empty() { out_cfg.ui_cfg.left_kinds.push(move s) }
-                    li2 += 1u64
-                }
-            } else if uk == "right_kinds" && !uv.is_empty() {
-                let rp = uv.split("|")
-                let ri2: u64 = 0u64
-                while ri2 < rp.len() {
-                    let s = rp[ri2].trim().clone()
-                    if !s.is_empty() { out_cfg.ui_cfg.right_kinds.push(move s) }
-                    ri2 += 1u64
-                }
-            } else if uk == "right_clip_max" {
-                let n = try { std.num.parse_u64(uv)? } catch { _ => 3u64 }
-                if n <= 7u64 { out_cfg.ui_cfg.right_clip_max = n }
-            } else if uk == "emoji_cols" {
-                let n = try { std.num.parse_u64(uv)? } catch { _ => 8u64 }
-                if n >= 4u64 && n <= 12u64 { out_cfg.ui_cfg.emoji_cols = n }
-            } else if uk == "gif_cols" {
-                let n = try { std.num.parse_u64(uv)? } catch { _ => 4u64 }
-                if n >= 2u64 && n <= 6u64 { out_cfg.ui_cfg.gif_cols = n }
-            }
-        } else if cols.len() >= 3u64 && cols[0] == "ALIAS" {
-            out_cfg.aliases.push((cols[1].clone(), cols[2].clone()))
-        } else if cols.len() >= 3u64 && cols[0] == "ROUTE" {
-            out_cfg.routes.push(condenser.contract.RouteExemplar { route_id: cols[1].clone(), phrase: cols[2].clone() })
-        } else if cols.len() >= 7u64 && cols[0] == "GRAMMAR" {
-            let verbs: Vec<str> = []
-            let vp = cols[2].split("|")
-            let vi: u64 = 0u64
-            while vi < vp.len() {
-                let vs = vp[vi].trim().clone()
-                if !vs.is_empty() { verbs.push(move vs) }
-                vi += 1u64
-            }
-            let thr_f = std.num.parse_f64_bytes(std.bytes.of_str(cols[6]).view_of()) ?? 0.85f64
-            let thr_u = if thr_f <= 1.0f64 { (thr_f * 100.0f64).to_u64() } else { thr_f.to_u64() }
-            out_cfg.grammars.push(condenser.contract.GrammarRule {
-                id: cols[1].clone(),
-                verbs: move verbs,
-                target_kind: cols[3].clone(),
-                runner: cols[4].clone(),
-                blast: cols[5].clone(),
-                auto_threshold: thr_u,
-            })
-        } else if cols.len() >= 8u64 && cols[0] == "ACT" {
-            let aid = cols[1].clone()
-            let title = cols[2].clone()
-            let sub = cols[3].clone()
-            let mode = cols[4].clone()
-            let blast = cols[5].clone()
-            let kws = cols[6].clone()
-            let tr_raw = cols[7].clone()
-            let trs: Vec<str> = []
-            if !tr_raw.is_empty() {
-                let tp = tr_raw.split("|")
-                let ti: u64 = 0u64
-                while ti < tp.len() {
-                    let s = tp[ti].trim().clone()
-                    if !s.is_empty() { trs.push(move s) }
-                    ti += 1u64
-                }
-            }
-            let _ = kw_by_id.insert(aid.clone(), move kws)
-            out_cfg.cfgs.push(condenser.contract.ConfiguredAction {
-                id: move aid,
-                title: move title,
-                subtitle: move sub,
-                mode: move mode,
-                blast: move blast,
-                triggers: move trs,
-                args: [],
-            })
-        } else if cols.len() >= 6u64 && cols[0] == "ARG" {
-            let aid = cols[1]
-            let arg_id = cols[2].clone()
-            let arg_lbl = cols[3].clone()
-            let arg_def = cols[4].clone()
-            let ch_raw = cols[5]
-            let choices: Vec<str> = []
-            if !ch_raw.is_empty() {
-                let cp = ch_raw.split("|")
-                let ci: u64 = 0u64
-                while ci < cp.len() {
-                    choices.push(cp[ci].clone())
-                    ci += 1u64
-                }
-            }
-            if choices.is_empty() { choices.push(arg_def.clone()) }
-            let ci2: u64 = 0u64
-            while ci2 < out_cfg.cfgs.len() {
-                if out_cfg.cfgs[ci2].id == aid {
-                    out_cfg.cfgs[ci2].args.push(condenser.contract.Slot {
-                        id: move arg_id,
-                        label: move arg_lbl,
-                        value: move arg_def,
-                        choices: move choices,
-                    })
-                    break
-                }
-                ci2 += 1u64
-            }
-        }
-        i += 1u64
-    }
+    let repo_root = condenser.config.resolve_repo_root(home)
+    let m = condenser.config.load_all(home, repo_root, true)
+    out_cfg.desk = m.desk.clone()
+    out_cfg.win = m.win.clone()
+    out_cfg.pill = m.pill.clone()
+    out_cfg.voice = m.voice.clone()
+    out_cfg.ui_cfg = m.ui.clone()
+    out_cfg.aliases = m.aliases.clone()
+    out_cfg.routes = condenser.config.all_route_exemplars(home, m.actions.view_of())
+    out_cfg.grammars = m.grammars.clone()
 
-    let ci: u64 = 0u64
-    while ci < out_cfg.cfgs.len() {
-        let ca = out_cfg.cfgs[ci]
-        let kws = kw_by_id.get(ca.id) ?? ""
+    let ai: u64 = 0u64
+    while ai < m.actions.len() {
+        let a = m.actions[ai]
+        let kws = ""
+        let ki: u64 = 0u64
+        while ki < a.keywords.len() {
+            kws = if kws.is_empty() { a.keywords[ki].clone() } else { "$kws ${a.keywords[ki]}" }
+            ki += 1u64
+        }
         let tr_blob = ""
         let ti: u64 = 0u64
-        while ti < ca.triggers.len() {
-            tr_blob = "$tr_blob ${ca.triggers[ti]}"
+        while ti < a.triggers.len() {
+            tr_blob = "$tr_blob ${a.triggers[ti]}"
             ti += 1u64
         }
+        let mode_disp = if !a.runner.is_empty() { a.runner.clone() } else { a.mode.clone() }
+        let ca = condenser.contract.ConfiguredAction {
+            id: a.id.clone(),
+            title: a.title.clone(),
+            subtitle: a.subtitle.clone(),
+            mode: move mode_disp,
+            blast: a.blast.clone(),
+            triggers: a.triggers.clone(),
+            args: a.args.clone(),
+        }
         let has_args = !ca.args.is_empty()
-        let needs_conf = ca.blast == "external" || ca.blast == "irreversible"
+        let needs_conf = condenser.config.needs_confirmation(m.policy, ca.id, ca.blast)
         let verb = if has_args {
             "Configure"
         } else if ca.mode == "copy" {
@@ -2691,21 +3026,18 @@ fn load_configured_actions(home: str) -> LoadedActionConfig needs { std.sys.Proc
                     ]
                 },
             ],
-            base_rank: 830 - (ci.to_i64() * 2),
+            base_rank: 830 - (ai.to_i64() * 2),
         })
-        ci += 1u64
+        out_cfg.cfgs.push(move ca)
+        ai += 1u64
     }
-
+    out_cfg.merged = move m
     move out_cfg
 }
 
-pub fn learn_alias(home: str, spoken: str, target: str, source: str) -> bool needs { std.sys.Process } {
-    let sp = spoken.trim().replace("'", "'\\''")
-    let tg = target.trim().replace("'", "'\\''")
-    let src = source.trim().replace("'", "'\\''")
-    if sp.is_empty() || tg.is_empty() || sp == tg { return false }
-    let bin = "$home/.local/bin/condenser-actions"
-    run_detached("'$bin' learn '$sp' '$tg' --source '$src'")
+pub fn learn_alias(home: str, spoken: str, target: str, source: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (ok, _) = condenser.config.learn_alias(home, spoken, target, source)
+    ok
 }
 
 fn write_voice_vocab(
@@ -2802,6 +3134,16 @@ pub fn render_emoji_icons_batch(home: str, specs: [str]) needs { std.sys.Fs, std
         i += 1u64
     }
     if missing == 0u64 { return }
+    let exe_opt: Option<str> = try { std.sys.Fs.read_link("/proc/self/exe")? }
+    if exe_opt is .Some(exe) {
+        if !exe.is_empty() && exe.starts_with("/") {
+            let argv: Vec<str> = ["emoji"]
+            let ai: u64 = 0u64
+            while ai < args.len() { argv.push(args[ai].clone()); ai += 1u64 }
+            let _ = run_capture(exe, argv, 2_500u64)
+            return
+        }
+    }
     let bin = "$home/.local/bin/condenser-emoji"
     let _ = run_capture(bin, args, 2_500u64)
 }
@@ -2869,14 +3211,13 @@ pub fn read_cached_gif_grid_items(home: str, term_lo: str) -> (bool, Vec<condens
     (true, move out)
 }
 
-/// Spawns detached `condenser-gif search-grid` in the background (zero UI blocking!).
-pub fn start_gif_grid_async(home: str, term_lo: str) -> str needs { std.sys.Process } {
+/// Spawns detached `condenser gif search-grid` in the background (zero UI blocking!).
+pub fn start_gif_grid_async(home: str, term_lo: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let out_tsv = gif_grid_cache_path(home, term_lo)
-    let bin = "$home/.local/bin/condenser-gif"
-    let s_bin = bin.replace("'", "'\\''")
+    let pfx = self_sub_cmd(home, "gif", "condenser-gif")
     let s_q = term_lo.trim().replace("'", "'\\''")
     let s_out = out_tsv.replace("'", "'\\''")
-    let _ = run_detached("'$s_bin' search-grid '$s_q' '$s_out' --limit 20")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx search-grid '$s_q' '$s_out' --limit 20")
     move out_tsv
 }
 
@@ -2940,11 +3281,17 @@ pub fn read_cached_emoji_icon_rgba(home: str, spec: str) -> Option<Vec<u8>> need
     .None
 }
 
-/// Loads standard Unicode emojis, kaomoji (`emojis.toml`), and custom image emotes via `condenser-emoji dump-tsv`.
-pub fn load_emojis(home: str) -> Vec<condenser.contract.EmojiEntry> needs { std.sys.Process } {
+/// Loads standard Unicode emojis, kaomoji (`emojis.toml`), and custom image emotes via `condenser emoji dump-tsv`.
+pub fn load_emojis(home: str) -> Vec<condenser.contract.EmojiEntry> needs { std.sys.Fs, std.sys.Process } {
     let out: Vec<condenser.contract.EmojiEntry> = []
-    let bin = "$home/.local/bin/condenser-emoji"
-    let raw = run_capture(bin, ["dump-tsv"], 3_000u64)
+    let raw = match (try { std.sys.Fs.read_link("/proc/self/exe")? }) {
+        .Ok(exe) => if !exe.is_empty() && exe.starts_with("/") {
+            run_capture(exe, ["emoji", "dump-tsv"], 3_000u64)
+        } else {
+            run_capture("$home/.local/bin/condenser-emoji", ["dump-tsv"], 3_000u64)
+        }
+        .Err(_) => run_capture("$home/.local/bin/condenser-emoji", ["dump-tsv"], 3_000u64)
+    }
     if raw.trim().is_empty() { return move out }
     let lines = raw.lines()
     let i: u64 = 0u64
@@ -2987,13 +3334,13 @@ pub fn start_widget_cmd_stream(home: str, cmd: str) -> str needs { std.sys.Clock
     move out_file
 }
 
-pub fn load_live_snapshot(home: str) -> condenser.contract.LiveSnapshot needs { std.sys.Fs, std.sys.Process } {
+pub fn load_live_snapshot(home: str) -> condenser.contract.LiveSnapshot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let harnesses: Vec<str> = ["pi", "acp-agy", "claude-code", "codex", "opencode", "acp-grok"]
     let models: Vec<str> = models_for_provider("pi")
 
     let (projects, _legacy_threads) = read_bb_projects_and_threads("$home/.bb/bb.db")
     let cfg = load_configured_actions(home)
-    let plugin_items = load_plugin_provider_items(home)
+    let plugin_items = load_plugin_provider_items(cfg.merged)
     let wins = read_desktop_windows(home)
     write_voice_vocab(home, wins.view_of(), projects.view_of(), cfg.cfgs.view_of(), cfg.aliases.view_of())
     let quick_fs = read_quick_folders_and_recent_files(home)

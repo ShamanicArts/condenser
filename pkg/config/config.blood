@@ -1,0 +1,1639 @@
+namespace condenser.config
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood Configuration, Action Packs, Plugins, Custom Runners,
+// Adaptive Memory (Aliases + Routes), and Unified BlastRadius Policy Gate.
+//
+// Zero Python — 100% native Blood (`toml` + `std.json` + `std.sys.Fs`).
+// ---------------------------------------------------------------------------
+
+pub struct RunnerSpec {
+    pub name: str = ""
+    pub cmd: str = ""
+    pub mode: str = "silent"
+    pub blast: str = "reversible"
+}
+
+pub struct ProviderSpec {
+    pub name: str = ""
+    pub path: str = ""
+}
+
+pub struct ActionDef {
+    pub id: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub keywords: Vec<str> = []
+    pub triggers: Vec<str> = []
+    pub mode: str = "silent"
+    pub blast: str = "reversible"
+    pub runner: str = ""
+    pub target: str = ""
+    pub cmd: str = ""
+    pub text: str = ""
+    pub cwd: str = ""
+    pub args: Vec<condenser.contract.Slot> = []
+    pub source: str = ""
+}
+
+pub struct AgentConfig {
+    pub provider: str = "auto"
+    pub model: str = ""
+    pub cmd: str = ""
+}
+
+pub struct PolicyConfig {
+    pub auto_allow_external: Vec<str> = []
+    pub require_confirm: Vec<str> = []
+}
+
+pub struct LearnedAlias {
+    pub spoken: str = ""
+    pub target: str = ""
+    pub hits: i64 = 1
+    pub source: str = "explicit"
+    pub updated_at: i64 = 0
+}
+
+pub struct LearnedRoute {
+    pub phrase: str = ""
+    pub route: str = ""
+    pub hits: i64 = 1
+    pub source: str = "explicit"
+    pub updated_at: i64 = 0
+    pub active: bool = true
+}
+
+pub struct MergedConfig {
+    pub desk: condenser.contract.DesktopConfig = condenser.contract.DesktopConfig {}
+    pub win: condenser.contract.WindowConfig = condenser.contract.WindowConfig {}
+    pub pill: condenser.contract.PillConfig = condenser.contract.PillConfig {}
+    pub voice: condenser.contract.VoiceConfig = condenser.contract.VoiceConfig {}
+    pub ui: condenser.contract.UiConfig = condenser.contract.UiConfig {}
+    pub agent: AgentConfig = AgentConfig {}
+    pub policy: PolicyConfig = PolicyConfig {}
+    pub wm_adapter: str = "auto"
+    pub wm_list_cmd: str = ""
+    pub wm_focus_cmd: str = ""
+    pub voice_record_cmd: str = "pw-record --rate 16000 --channels 1 --format s16 {wav}"
+    pub voice_transcribe_cmd: str = ""
+    pub terminal_exec: str = ""
+    pub providers: Vec<ProviderSpec> = []
+    pub runners: Vec<RunnerSpec> = []
+    pub grammars: Vec<condenser.contract.GrammarRule> = []
+    pub aliases: Vec<(str, str)> = []
+    pub actions: Vec<ActionDef> = []
+    pub files: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        b.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn is_valid_mode(m: str) -> bool {
+    m == "silent" || m == "terminal" || m == "widget" || m == "copy" || m == "open" || m == "agent"
+}
+
+fn blast_rank(b: str) -> i64 {
+    if b == "read" { return 0 }
+    if b == "reversible" { return 1 }
+    if b == "external" { return 2 }
+    if b == "irreversible" { return 3 }
+    -1
+}
+
+fn max_blast(a: str, b: str) -> str {
+    if blast_rank(b) > blast_rank(a) { b.clone() } else { a.clone() }
+}
+
+pub fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 { b.push_byte(92u8); b.push_byte(34u8) }
+        else if c == 92u8 { b.push_byte(92u8); b.push_byte(92u8) }
+        else if c == 10u8 { b.push_byte(92u8); b.push_byte(110u8) }
+        else if c == 13u8 { b.push_byte(92u8); b.push_byte(114u8) }
+        else if c == 9u8 { b.push_byte(92u8); b.push_byte(116u8) }
+        else if c >= 32u8 { b.push_byte(c) }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let esc = s.replace("'", "'\\''")
+    "'$esc'"
+}
+
+fn tsv_esc(s: str) -> str {
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone()
+}
+
+fn run_sh_capture(cmd: str) -> (i32, str, str) needs { std.sys.Process } {
+    let wrapped = "export CONDENSER_IN_HOST=1; $cmd"
+    let c = std.sys.Command {
+        program: "bash",
+        args: ["-lc", move wrapped],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+fn run_cmd_capture(bin: str, args: [str]) -> (i32, str, str) needs { std.sys.Process } {
+    let argv: Vec<str> = ["CONDENSER_IN_HOST=1", bin.clone()]
+    let i: u64 = 0u64
+    while i < args.len() {
+        argv.push(args[i].clone())
+        i += 1u64
+    }
+    let c = std.sys.Command {
+        program: "env",
+        args: move argv,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 15_000_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+fn which_exists(bin: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [bin.clone()]
+    let (rc, _, _) = run_cmd_capture("which", args.view_of())
+    rc == 0
+}
+
+fn ensure_dir(path: str) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let args: Vec<str> = ["-p", path.clone()]
+        let _ = run_cmd_capture("mkdir", args.view_of())
+    }
+}
+
+fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+fn sort_strs(mut v: Vec<str>) {
+    let i: u64 = 1u64
+    while i < v.len() {
+        let j = i
+        while j > 0u64 && v[j] < v[j - 1u64] {
+            v.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn list_toml_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (try { std.sys.Fs.list(dir)? }) is .Ok(ents) {
+        let i: u64 = 0u64
+        while i < ents.len() {
+            if ents[i].name.ends_with(".toml") {
+                out.push("$dir/${ents[i].name}")
+            }
+            i += 1u64
+        }
+    }
+    sort_strs(mut out)
+    move out
+}
+
+fn list_plugin_tomls(plugins_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if (try { std.sys.Fs.list(plugins_dir)? }) is .Ok(ents) {
+        let dirs: Vec<str> = []
+        let i: u64 = 0u64
+        while i < ents.len() {
+            if !ents[i].name.starts_with(".") {
+                let p = "$plugins_dir/${ents[i].name}/plugin.toml"
+                if std.sys.Fs.exists(p) ?? false {
+                    dirs.push(move p)
+                }
+            }
+            i += 1u64
+        }
+        sort_strs(mut dirs)
+        return move dirs
+    }
+    move out
+}
+
+pub fn resolve_repo_root(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("CONDENSER_ROOT") is .Some(r) {
+        if std.sys.Fs.exists("$r/actions/default.toml") ?? false { return move r }
+    }
+    if (try { std.sys.Fs.read_link("/proc/self/exe")? }) is .Ok(exe) {
+        let exe_root = parent_dir_of(parent_dir_of(exe))
+        if !exe_root.is_empty() && (std.sys.Fs.exists("$exe_root/actions/default.toml") ?? false) {
+            return move exe_root
+        }
+    }
+    if std.sys.Fs.exists("actions/default.toml") ?? false {
+        return "."
+    }
+    let opt_cur = "$home/.local/opt/condenser/current"
+    if std.sys.Fs.exists("$opt_cur/actions/default.toml") ?? false {
+        return move opt_cur
+    }
+    let fallback = "$home/dev/condenser"
+    if std.sys.Fs.exists("$fallback/actions/default.toml") ?? false {
+        return move fallback
+    }
+    "."
+}
+
+pub fn discover_pack_files(home: str, repo_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let repo_act = "$repo_root/actions"
+    let def_f = "$repo_act/default.toml"
+    if std.sys.Fs.exists(def_f) ?? false { files.push(move def_f) }
+    let extras = list_toml_sorted(repo_act)
+    let ei: u64 = 0u64
+    while ei < extras.len() {
+        let p = extras[ei]
+        if !p.ends_with("/default.toml") && !p.ends_with("/user-template.toml") {
+            files.push(p.clone())
+        }
+        ei += 1u64
+    }
+    let rplugs = list_plugin_tomls("$repo_root/plugins")
+    let rpi: u64 = 0u64
+    while rpi < rplugs.len() { files.push(rplugs[rpi].clone()); rpi += 1u64 }
+
+    let udir = "$home/.config/condenser"
+    let uplugs = list_plugin_tomls("$udir/plugins")
+    let upi: u64 = 0u64
+    while upi < uplugs.len() { files.push(uplugs[upi].clone()); upi += 1u64 }
+
+    let ucfg = "$udir/config.toml"
+    if std.sys.Fs.exists(ucfg) ?? false { files.push(move ucfg) }
+    let ulay = "$udir/layout.toml"
+    if std.sys.Fs.exists(ulay) ?? false { files.push(move ulay) }
+    let uact = "$udir/actions.toml"
+    if std.sys.Fs.exists(uact) ?? false { files.push(move uact) }
+    let uacts = list_toml_sorted("$udir/actions.d")
+    let uai: u64 = 0u64
+    while uai < uacts.len() { files.push(uacts[uai].clone()); uai += 1u64 }
+    move files
+}
+
+fn toml_str_list(v: toml.Value, key: str) -> Option<Vec<str>> {
+    let .Some(arr) = v.get_array(key) else { return .None }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if arr[i] is .Str { v: s } {
+            let t = s.trim()
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+fn normalize_spoken(raw: str) -> str {
+    let lo = lower_ascii(raw)
+    let b = std.bytes.Bytes.with_capacity(lo.len())
+    let prev_sp = true
+    let i: u64 = 0u64
+    while i < lo.len() {
+        let ch = lo.byte(i)
+        if (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) {
+            b.push_byte(ch)
+            prev_sp = false
+        } else if !prev_sp {
+            b.push_byte(32u8)
+            prev_sp = true
+        }
+        i += 1u64
+    }
+    (b.to_str() ?? "").trim().clone()
+}
+
+fn normalize_target(raw: str) -> str {
+    let lo = lower_ascii(raw)
+    let b = std.bytes.Bytes.with_capacity(lo.len())
+    let prev_sp = true
+    let i: u64 = 0u64
+    while i < lo.len() {
+        let ch = lo.byte(i)
+        if (ch >= 97u8 && ch <= 122u8) || (ch >= 48u8 && ch <= 57u8) || ch == 46u8 || ch == 95u8 || ch == 45u8 {
+            b.push_byte(ch)
+            prev_sp = false
+        } else if !prev_sp {
+            b.push_byte(32u8)
+            prev_sp = true
+        }
+        i += 1u64
+    }
+    (b.to_str() ?? "").trim().clone()
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Local Memory: Learned Aliases & Learned Semantic Routes
+// ---------------------------------------------------------------------------
+
+pub fn load_learned_aliases(home: str) -> Vec<LearnedAlias> needs { std.sys.Fs } {
+    let out: Vec<LearnedAlias> = []
+    let path = "$home/.cache/condenser/learned-aliases.json"
+    let raw_opt: Option<Vec<u8>> = try { std.sys.Fs.read(path)? }
+    let .Some(raw) = move raw_opt else { return move out }
+    let cur = std.json.Cursor.new(raw.view_of())
+    while true {
+        let f_res = try { cur.next_field()? }
+        let .Ok(.Some(fld)) = move f_res else { break }
+        let k = (try { fld.key_str()? } catch { _ => "" }).trim().clone()
+        let v = fld.value
+        let tgt = (try { v.str_or("target", "")? } catch { _ => "" }).trim().clone()
+        let src = (try { v.str_or("source", "explicit")? } catch { _ => "explicit" })
+        let hits = (try { v.i64_or("hits", 1)? } catch { _ => 1 })
+        let upd = (try { v.i64_or("updated_at", 0)? } catch { _ => 0 })
+        if !k.is_empty() && !tgt.is_empty() {
+            out.push(LearnedAlias { spoken: lower_ascii(k), target: lower_ascii(tgt), hits, source: move src, updated_at: upd })
+        }
+    }
+    move out
+}
+
+fn save_learned_aliases(home: str, items: [LearnedAlias]) needs { std.sys.Fs, std.sys.Process } {
+    let dir = "$home/.cache/condenser"
+    ensure_dir(dir)
+    let path = "$dir/learned-aliases.json"
+    let s = "{\n"
+    let i: u64 = 0u64
+    while i < items.len() {
+        let it = items[i]
+        if i > 0u64 { s = "${s},\n" }
+        s = "${s}  \"${json_esc(it.spoken)}\": {\"target\": \"${json_esc(it.target)}\", \"hits\": ${it.hits}, \"source\": \"${json_esc(it.source)}\", \"updated_at\": ${it.updated_at}}"
+        i += 1u64
+    }
+    s = "${s}\n}\n"
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(s).view_of())? }
+}
+
+pub fn learn_alias(home: str, spoken_raw: str, target_raw: str, source: str) -> (bool, LearnedAlias) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sp = normalize_spoken(spoken_raw)
+    let tg = normalize_target(target_raw)
+    if sp.is_empty() || tg.is_empty() || sp == tg || sp.len() < 2u64 || sp.len() > 40u64 {
+        return (false, LearnedAlias {})
+    }
+    let items = load_learned_aliases(home)
+    let now = now_secs()
+    let found = false
+    let res_rec = LearnedAlias { spoken: sp.clone(), target: tg.clone(), hits: 1, source: source.clone(), updated_at: now }
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].spoken == sp {
+            let same = items[i].target == tg
+            let hits = if same { items[i].hits + 1 } else { 1 }
+            let use_src = if same && (items[i].source == "explicit" || items[i].source == "agent") && source == "implicit" {
+                items[i].source.clone()
+            } else {
+                source.clone()
+            }
+            items[i] = LearnedAlias { spoken: sp.clone(), target: tg.clone(), hits, source: use_src.clone(), updated_at: now }
+            res_rec = LearnedAlias { spoken: sp.clone(), target: tg.clone(), hits, source: move use_src, updated_at: now }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        items.push(LearnedAlias { spoken: res_rec.spoken.clone(), target: res_rec.target.clone(), hits: res_rec.hits, source: res_rec.source.clone(), updated_at: now })
+    }
+    save_learned_aliases(home, items.view_of())
+    (true, move res_rec)
+}
+
+pub fn forget_alias(home: str, spoken_raw: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process } {
+    let sp = normalize_spoken(spoken_raw)
+    let items = load_learned_aliases(home)
+    let kept: Vec<LearnedAlias> = []
+    let removed = false
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].spoken == sp {
+            removed = true
+        } else {
+            kept.push(LearnedAlias {
+                spoken: items[i].spoken.clone(),
+                target: items[i].target.clone(),
+                hits: items[i].hits,
+                source: items[i].source.clone(),
+                updated_at: items[i].updated_at,
+            })
+        }
+        i += 1u64
+    }
+    if removed { save_learned_aliases(home, kept.view_of()) }
+    (removed, move sp)
+}
+
+pub fn load_learned_routes(home: str) -> Vec<LearnedRoute> needs { std.sys.Fs } {
+    let out: Vec<LearnedRoute> = []
+    let path = "$home/.cache/condenser/learned-routes.jsonl"
+    let txt_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(txt) = move txt_opt else { return move out }
+    let lines = txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("{") {
+            let cur = std.json.Cursor.new(std.bytes.of_str(ln).view_of())
+            let phrase = (try { cur.str_or("phrase", "")? } catch { _ => "" }).trim().clone()
+            let removed = (try { cur.bool_or("removed", false)? } catch { _ => false })
+            let route = (try { cur.str_or("route", "")? } catch { _ => "" }).trim().clone()
+            let hits = (try { cur.i64_or("hits", 1)? } catch { _ => 1 })
+            let src = (try { cur.str_or("source", "explicit")? } catch { _ => "explicit" })
+            let upd = (try { cur.i64_or("updated_at", 0)? } catch { _ => 0 })
+            if !phrase.is_empty() {
+                if removed {
+                    let next_out: Vec<LearnedRoute> = []
+                    let k: u64 = 0u64
+                    while k < out.len() {
+                        if out[k].phrase != phrase {
+                            next_out.push(LearnedRoute {
+                                phrase: out[k].phrase.clone(), route: out[k].route.clone(),
+                                hits: out[k].hits, source: out[k].source.clone(),
+                                updated_at: out[k].updated_at, active: out[k].active,
+                            })
+                        }
+                        k += 1u64
+                    }
+                    out = move next_out
+                } else if !route.is_empty() {
+                    let act = src != "implicit" || hits >= 2
+                    let replaced = false
+                    let k: u64 = 0u64
+                    while k < out.len() {
+                        if out[k].phrase == phrase {
+                            out[k] = LearnedRoute { phrase: phrase.clone(), route: route.clone(), hits, source: src.clone(), updated_at: upd, active: act }
+                            replaced = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if !replaced {
+                        out.push(LearnedRoute { phrase: move phrase, route: move route, hits, source: move src, updated_at: upd, active: act })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+pub fn learn_or_forget_route(home: str, phrase_raw: str, route_raw: str, source: str, is_forget: bool) -> (bool, LearnedRoute) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let phrase = normalize_spoken(phrase_raw)
+    let route = route_raw.trim().clone()
+    if phrase.is_empty() || (!is_forget && route.is_empty()) {
+        return (false, LearnedRoute {})
+    }
+    let dir = "$home/.cache/condenser"
+    ensure_dir(dir)
+    let path = "$dir/learned-routes.jsonl"
+    let prevs = load_learned_routes(home)
+    let now = now_secs()
+    let prev_opt: Option<LearnedRoute> = .None
+    let pi: u64 = 0u64
+    while pi < prevs.len() {
+        if prevs[pi].phrase == phrase {
+            prev_opt = .Some(LearnedRoute {
+                phrase: prevs[pi].phrase.clone(), route: prevs[pi].route.clone(),
+                hits: prevs[pi].hits, source: prevs[pi].source.clone(),
+                updated_at: prevs[pi].updated_at, active: prevs[pi].active,
+            })
+            break
+        }
+        pi += 1u64
+    }
+    let existing = (try { std.sys.Fs.read_text(path)? } catch { _ => "" })
+    let line = if is_forget {
+        let had = prev_opt is .Some(_)
+        let rem_s = if had { "true" } else { "false" }
+        "{\"phrase\":\"${json_esc(phrase)}\",\"updated_at\":$now,\"removed\":$rem_s}\n"
+    } else {
+        let (hits, use_src) = match prev_opt {
+            .Some(pr) => {
+                let same = pr.route == route
+                let h = if same { pr.hits + 1 } else { 1 }
+                let s = if same && source == "implicit" { pr.source.clone() } else { source.clone() }
+                (h, move s)
+            }
+            .None => (1i64, source.clone())
+        }
+        let act = use_src != "implicit" || hits >= 2
+        let act_s = if act { "true" } else { "false" }
+        let rec = LearnedRoute { phrase: phrase.clone(), route: route.clone(), hits, source: use_src.clone(), updated_at: now, active: act }
+        let ln = "{\"phrase\":\"${json_esc(phrase)}\",\"route\":\"${json_esc(route)}\",\"hits\":$hits,\"source\":\"${json_esc(use_src)}\",\"updated_at\":$now,\"active\":$act_s}\n"
+        let full = "${existing}${ln}"
+        let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(full).view_of())? }
+        return (true, move rec)
+    }
+    let full2 = "${existing}${line}"
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(full2).view_of())? }
+    (true, LearnedRoute { phrase: move phrase, route: "", hits: 0, source: "forget", updated_at: now, active: false })
+}
+
+// ---------------------------------------------------------------------------
+// Core TOML Pack Loader (Zero Python)
+// ---------------------------------------------------------------------------
+
+fn upsert_alias(mut aliases: Vec<(str, str)>, move k: str, move v: str) {
+    let i: u64 = 0u64
+    while i < aliases.len() {
+        if aliases[i].0 == k {
+            aliases[i] = (move k, move v)
+            return
+        }
+        i += 1u64
+    }
+    aliases.push((move k, move v))
+}
+
+fn upsert_runner(mut runners: Vec<RunnerSpec>, move r: RunnerSpec) {
+    let i: u64 = 0u64
+    while i < runners.len() {
+        if runners[i].name == r.name {
+            runners[i] = move r
+            return
+        }
+        i += 1u64
+    }
+    runners.push(move r)
+}
+
+fn find_runner(runners: [RunnerSpec], name: str) -> Option<RunnerSpec> {
+    let i: u64 = 0u64
+    while i < runners.len() {
+        if runners[i].name == name {
+            return .Some(RunnerSpec {
+                name: runners[i].name.clone(),
+                cmd: runners[i].cmd.clone(),
+                mode: runners[i].mode.clone(),
+                blast: runners[i].blast.clone(),
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn upsert_grammar(mut gs: Vec<condenser.contract.GrammarRule>, move g: condenser.contract.GrammarRule) {
+    let i: u64 = 0u64
+    while i < gs.len() {
+        if gs[i].id == g.id {
+            gs[i] = move g
+            return
+        }
+        i += 1u64
+    }
+    gs.push(move g)
+}
+
+fn upsert_action(mut acts: Vec<ActionDef>, move a: ActionDef) {
+    let i: u64 = 0u64
+    while i < acts.len() {
+        if acts[i].id == a.id {
+            acts[i] = move a
+            return
+        }
+        i += 1u64
+    }
+    acts.push(move a)
+}
+
+fn parent_dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return path[0u64..(i - 1u64)].clone()
+        }
+        i -= 1u64
+    }
+    "."
+}
+
+fn detect_default_terminal() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("TERMINAL") is .Some(t) {
+        if t != "auto" { return move t }
+    }
+    let cands: Vec<str> = ["kitty", "alacritty", "ghostty", "foot", "wezterm"]
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if which_exists(cands[i]) { return cands[i].clone() }
+        i += 1u64
+    }
+    "xdg-terminal-exec"
+}
+
+pub fn load_all(home: str, repo_root: str, resolve_choices: bool) -> MergedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg = MergedConfig {}
+    cfg.desk.terminal = detect_default_terminal()
+    cfg.desk.launcher_prefix = if which_exists("uwsm-app") { "uwsm-app --" } else { "" }
+    cfg.ui.pinned_widgets = ["audio-routing", "system-stats", "disk-usage", "listening-ports", "git-repos"]
+    cfg.ui.left_kinds = ["window", "media", "thread", "file"]
+    cfg.ui.right_kinds = ["clipboard", "folder", "app", "harness"]
+
+    // Learned aliases load first so explicit TOML [aliases] always take precedence
+    let learned = load_learned_aliases(home)
+    let li: u64 = 0u64
+    while li < learned.len() {
+        let rec = learned[li]
+        if !rec.target.is_empty() && (rec.source == "explicit" || rec.source == "agent" || rec.hits >= 2) {
+            upsert_alias(mut cfg.aliases, rec.spoken.clone(), rec.target.clone())
+        }
+        li += 1u64
+    }
+
+    let files = discover_pack_files(home, repo_root)
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let path = files[fi]
+        cfg.files.push(path.clone())
+        let txt_opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+        let .Some(txt) = move txt_opt else { fi += 1u64; continue }
+        let doc_res = try { toml.parse(txt)? }
+        let .Ok(doc) = move doc_res else {
+            cfg.errors.push("$path: TOML parse error")
+            fi += 1u64
+            continue
+        }
+
+        // Plugin manifest handling
+        if path.ends_with("/plugin.toml") {
+            let enabled = true
+            let pid = ""
+            let prov_cmd = "provider"
+            if doc.get_table("plugin") is .Some(psec) {
+                if psec.get_bool("enabled") is .Some(eb) { enabled = eb }
+                if psec.get_str("id") is .Some(s) { pid = s.clone() }
+                else if psec.get_str("name") is .Some(s2) { pid = s2.clone() }
+                if psec.get_str("provider") is .Some(ps) { prov_cmd = ps.clone() }
+                else if psec.get_table("provider") is .Some(pt) {
+                    if pt.get_str("cmd") is .Some(pc) { prov_cmd = pc.clone() }
+                }
+            }
+            if !enabled { fi += 1u64; continue }
+            let pdir = parent_dir_of(path)
+            if pid.is_empty() {
+                let slash = pdir.len()
+                let k = slash
+                while k > 0u64 {
+                    if pdir.byte(k - 1u64) == 47u8 { pid = pdir[k..slash].clone(); break }
+                    k -= 1u64
+                }
+            }
+            if !prov_cmd.is_empty() {
+                let exe = "$pdir/$prov_cmd"
+                if std.sys.Fs.exists(exe) ?? false {
+                    cfg.providers.push(ProviderSpec { name: move pid, path: move exe })
+                }
+            }
+        }
+
+        if doc.get_table("desktop") is .Some(d) {
+            if d.get_str("terminal") is .Some(s) { cfg.desk.terminal = s.clone() }
+            if d.get_str("terminal_exec") is .Some(s) { cfg.terminal_exec = s.clone() }
+            if d.get_str("launcher_prefix") is .Some(s) { cfg.desk.launcher_prefix = s.clone() }
+            if d.get_str("file_manager") is .Some(s) { cfg.desk.file_manager = s.clone() }
+            if d.get_str("media_player") is .Some(s) { cfg.desk.media_player = s.clone() }
+        }
+        if doc.get_table("wm") is .Some(w) {
+            if w.get_str("adapter") is .Some(s) { cfg.wm_adapter = s.clone() }
+            if w.get_str("list_cmd") is .Some(s) { cfg.wm_list_cmd = s.clone() }
+            if w.get_str("focus_cmd") is .Some(s) { cfg.wm_focus_cmd = s.clone() }
+        }
+        if doc.get_table("clipboard") is .Some(cb) {
+            if cb.get_str("adapter") is .Some(s) { cfg.desk.clipboard_adapter = s.clone() }
+        }
+        if doc.get_table("voice") is .Some(vc) {
+            if vc.get_str("mode") is .Some(s) { cfg.voice.mode = s.clone() }
+            if vc.get_int("silence_ms") is .Some(n) { if n >= 250 && n <= 5000 { cfg.voice.silence_ms = n.to_u64() } }
+            if vc.get_str("record_cmd") is .Some(s) { cfg.voice_record_cmd = s.clone() }
+            if vc.get_str("transcribe_cmd") is .Some(s) { cfg.voice_transcribe_cmd = s.clone() }
+        }
+        if doc.get_table("window") is .Some(wn) {
+            if wn.get_str("position") is .Some(s) { cfg.win.position = s.clone() }
+            if wn.get_str("layer") is .Some(s) { cfg.win.layer = s.clone() }
+            if wn.get_int("margin_top") is .Some(n) { cfg.win.margin_top = n.to_i32() }
+            if wn.get_int("margin_bottom") is .Some(n) { cfg.win.margin_bottom = n.to_i32() }
+            if wn.get_int("width") is .Some(n) { if n >= 480 && n <= 1600 { cfg.win.width = n.to_f32() } }
+            else if wn.get_float("width") is .Some(f) { if f >= 480.0f64 && f <= 1600.0f64 { cfg.win.width = f.to_f32() } }
+            if wn.get_int("height") is .Some(n) { if n >= 300 && n <= 1200 { cfg.win.height = n.to_f32() } }
+            else if wn.get_float("height") is .Some(f) { if f >= 300.0f64 && f <= 1200.0f64 { cfg.win.height = f.to_f32() } }
+        }
+        if doc.get_table("pill") is .Some(pl) {
+            if pl.get_str("position") is .Some(s) { cfg.pill.position = s.clone() }
+            if pl.get_str("keyboard") is .Some(s) { cfg.pill.keyboard = s.clone() }
+            if pl.get_int("margin_top") is .Some(n) { cfg.pill.margin_top = n.to_i32() }
+            if pl.get_int("margin_bottom") is .Some(n) { cfg.pill.margin_bottom = n.to_i32() }
+            if pl.get_int("exclusive_zone") is .Some(n) { cfg.pill.exclusive_zone = n.to_i32() }
+        }
+        if doc.get_table("agent") is .Some(ag) {
+            if ag.get_str("provider") is .Some(s) { cfg.agent.provider = s.trim().clone() }
+            if ag.get_str("model") is .Some(s) { cfg.agent.model = s.trim().clone() }
+            if ag.get_str("cmd") is .Some(s) { cfg.agent.cmd = s.trim().clone() }
+        }
+        if doc.get_table("policy") is .Some(pol) {
+            if toml_str_list(pol, "auto_allow_external") is .Some(v) { cfg.policy.auto_allow_external = move v }
+            if toml_str_list(pol, "require_confirm") is .Some(v) { cfg.policy.require_confirm = move v }
+        }
+        if doc.get_table("ui") is .Some(u) {
+            if u.get_str("start_mode") is .Some(s) { cfg.ui.start_mode = s.clone() }
+            if u.get_bool("bento_home") is .Some(b) { cfg.ui.bento_home = b }
+            if toml_str_list(u, "pinned_widgets") is .Some(v) { cfg.ui.pinned_widgets = move v }
+            if toml_str_list(u, "left_kinds") is .Some(v) { cfg.ui.left_kinds = move v }
+            if toml_str_list(u, "right_kinds") is .Some(v) { cfg.ui.right_kinds = move v }
+            if u.get_int("right_clip_max") is .Some(n) { if n >= 0 && n <= 7 { cfg.ui.right_clip_max = n.to_u64() } }
+            if u.get_int("emoji_cols") is .Some(n) { if n >= 4 && n <= 12 { cfg.ui.emoji_cols = n.to_u64() } }
+            if u.get_int("gif_cols") is .Some(n) { if n >= 2 && n <= 6 { cfg.ui.gif_cols = n.to_u64() } }
+        }
+        if doc.get_table("layout") is .Some(lay) {
+            if lay.get_str("start_mode") is .Some(s) { cfg.ui.start_mode = s.clone() }
+            if lay.get_bool("bento_home") is .Some(b) { cfg.ui.bento_home = b }
+            if toml_str_list(lay, "dock") is .Some(v) { cfg.ui.pinned_widgets = move v }
+            if toml_str_list(lay, "pinned_widgets") is .Some(v) { cfg.ui.pinned_widgets = move v }
+            if toml_str_list(lay, "left_kinds") is .Some(v) { cfg.ui.left_kinds = move v }
+            if toml_str_list(lay, "right_kinds") is .Some(v) { cfg.ui.right_kinds = move v }
+            if lay.get_int("right_clip_max") is .Some(n) { if n >= 0 && n <= 7 { cfg.ui.right_clip_max = n.to_u64() } }
+            if lay.get_int("emoji_cols") is .Some(n) { if n >= 4 && n <= 12 { cfg.ui.emoji_cols = n.to_u64() } }
+            if lay.get_int("gif_cols") is .Some(n) { if n >= 2 && n <= 6 { cfg.ui.gif_cols = n.to_u64() } }
+        }
+        if doc.get_table("runners") is .Some(rsec) {
+            if rsec is .Table { entries } {
+                let ri: u64 = 0u64
+                while ri < entries.len() {
+                    let rname = entries[ri].key.clone()
+                    let rv = entries[ri].value
+                    let rcmd = (rv.get_str("cmd") ?? "").trim().clone()
+                    let rmode = lower_ascii(rv.get_str("mode") ?? "silent")
+                    let rblast = lower_ascii(rv.get_str("blast") ?? "reversible")
+                    if rcmd.is_empty() || !is_valid_mode(rmode) || blast_rank(rblast) < 0 {
+                        cfg.errors.push("$path: invalid runner $rname")
+                    } else {
+                        upsert_runner(mut cfg.runners, RunnerSpec { name: move rname, cmd: move rcmd, mode: move rmode, blast: move rblast })
+                    }
+                    ri += 1u64
+                }
+            }
+        }
+        if doc.get_array("grammar") is .Some(garr) {
+            let gi: u64 = 0u64
+            while gi < garr.len() {
+                let gv = garr[gi]
+                let gid = (gv.get_str("id") ?? "").trim().clone()
+                let grun = (gv.get_str("runner") ?? "").trim().clone()
+                if !gid.is_empty() && !grun.is_empty() {
+                    let verbs = toml_str_list(gv, "verbs") ?? []
+                    let tk = gv.get_str("target_kind") ?? "any"
+                    let bl = gv.get_str("blast") ?? "reversible"
+                    let thr_u: u64 = if gv.get_float("auto_threshold") is .Some(tf) {
+                        if tf <= 1.0f64 { (tf * 100.0f64).to_u64() } else { tf.to_u64() }
+                    } else if gv.get_int("auto_threshold") is .Some(ti2) {
+                        ti2.to_u64()
+                    } else {
+                        85u64
+                    }
+                    upsert_grammar(mut cfg.grammars, condenser.contract.GrammarRule {
+                        id: move gid, verbs: move verbs, target_kind: move tk,
+                        runner: move grun, blast: move bl, auto_threshold: thr_u,
+                    })
+                }
+                gi += 1u64
+            }
+        }
+        if doc.get_table("aliases") is .Some(asec) {
+            if asec is .Table { entries } {
+                let ai: u64 = 0u64
+                while ai < entries.len() {
+                    let ks = lower_ascii(entries[ai].key.trim())
+                    if entries[ai].value is .Str { v: vs_raw } {
+                        let vs = lower_ascii(vs_raw.trim())
+                        if !ks.is_empty() && !vs.is_empty() {
+                            upsert_alias(mut cfg.aliases, move ks, move vs)
+                        }
+                    }
+                    ai += 1u64
+                }
+            }
+        }
+        if doc.get_array("action") is .Some(aarr) {
+            let ai: u64 = 0u64
+            while ai < aarr.len() {
+                let av = aarr[ai]
+                let aid = (av.get_str("id") ?? "").trim().clone()
+                let title = (av.get_str("title") ?? "").trim().clone()
+                let cmd = (av.get_str("cmd") ?? "").trim().clone()
+                let text_v = av.get_str("text") ?? ""
+                let runner_v = (av.get_str("runner") ?? "").trim().clone()
+                let mode = lower_ascii((av.get_str("mode") ?? "silent").trim())
+                let blast = lower_ascii((av.get_str("blast") ?? "reversible").trim())
+                if aid.is_empty() || title.is_empty() {
+                    cfg.errors.push("$path: action missing required id/title")
+                } else if !is_valid_mode(mode) {
+                    cfg.errors.push("$path: action '$aid' invalid mode '$mode'")
+                } else if blast_rank(blast) < 0 {
+                    cfg.errors.push("$path: action '$aid' invalid blast '$blast'")
+                } else if cmd.is_empty() && text_v.is_empty() && runner_v.is_empty() {
+                    cfg.errors.push("$path: action '$aid' must define 'cmd' or 'text'")
+                } else {
+                    let slots: Vec<condenser.contract.Slot> = []
+                    if av.get_array("arg") is .Some(arg_arr) {
+                        let argi: u64 = 0u64
+                        while argi < arg_arr.len() {
+                            let ag = arg_arr[argi]
+                            let ag_id = (ag.get_str("id") ?? "").trim().clone()
+                            if !ag_id.is_empty() {
+                                let choices = toml_str_list(ag, "choices") ?? []
+                                if resolve_choices {
+                                    let ch_cmd = (ag.get_str("choices_cmd") ?? "").trim().clone()
+                                    if !ch_cmd.is_empty() {
+                                        let (rc, so, _) = run_sh_capture(ch_cmd)
+                                        if rc == 0 {
+                                            let clines = so.lines()
+                                            let ci: u64 = 0u64
+                                            while ci < clines.len() && choices.len() < 40u64 {
+                                                let item = clines[ci].trim()
+                                                if !item.is_empty() {
+                                                    let dup = false
+                                                    let di: u64 = 0u64
+                                                    while di < choices.len() {
+                                                        if choices[di] == item { dup = true; break }
+                                                        di += 1u64
+                                                    }
+                                                    if !dup { choices.push(item.clone()) }
+                                                }
+                                                ci += 1u64
+                                            }
+                                        }
+                                    }
+                                }
+                                let def_v = ag.get_str("default") ?? (if !choices.is_empty() { choices[0u64].clone() } else { "" })
+                                if choices.is_empty() { choices.push(def_v.clone()) }
+                                slots.push(condenser.contract.Slot {
+                                    id: move ag_id,
+                                    label: ag.get_str("label") ?? "",
+                                    value: move def_v,
+                                    choices: move choices,
+                                })
+                            }
+                            argi += 1u64
+                        }
+                    }
+                    let kws = toml_str_list(av, "keywords") ?? []
+                    let trs_raw = toml_str_list(av, "triggers") ?? []
+                    let trs: Vec<str> = []
+                    let ti: u64 = 0u64
+                    while ti < trs_raw.len() { trs.push(lower_ascii(trs_raw[ti])); ti += 1u64 }
+                    upsert_action(mut cfg.actions, ActionDef {
+                        id: move aid,
+                        title: move title,
+                        subtitle: av.get_str("subtitle") ?? "",
+                        keywords: move kws,
+                        triggers: move trs,
+                        mode: move mode,
+                        blast: move blast,
+                        runner: move runner_v,
+                        target: av.get_str("target") ?? "",
+                        cmd: move cmd,
+                        text: move text_v,
+                        cwd: av.get_str("cwd") ?? "",
+                        args: move slots,
+                        source: path.clone(),
+                    })
+                }
+                ai += 1u64
+            }
+        }
+        fi += 1u64
+    }
+
+    // Resolve runner overrides & validate action -> runner links
+    let final_acts: Vec<ActionDef> = []
+    let ai2: u64 = 0u64
+    while ai2 < cfg.actions.len() {
+        let a = ActionDef {
+            id: cfg.actions[ai2].id.clone(),
+            title: cfg.actions[ai2].title.clone(),
+            subtitle: cfg.actions[ai2].subtitle.clone(),
+            keywords: cfg.actions[ai2].keywords.clone(),
+            triggers: cfg.actions[ai2].triggers.clone(),
+            mode: cfg.actions[ai2].mode.clone(),
+            blast: cfg.actions[ai2].blast.clone(),
+            runner: cfg.actions[ai2].runner.clone(),
+            target: cfg.actions[ai2].target.clone(),
+            cmd: cfg.actions[ai2].cmd.clone(),
+            text: cfg.actions[ai2].text.clone(),
+            cwd: cfg.actions[ai2].cwd.clone(),
+            args: cfg.actions[ai2].args.clone(),
+            source: cfg.actions[ai2].source.clone(),
+        }
+        if !a.runner.is_empty() {
+            if find_runner(cfg.runners.view_of(), a.runner) is .Some(r) {
+                a.mode = r.mode.clone()
+                a.blast = max_blast(a.blast, r.blast)
+                final_acts.push(move a)
+            } else if is_valid_mode(a.runner) {
+                a.mode = a.runner.clone()
+                final_acts.push(move a)
+            } else {
+                cfg.errors.push("Unknown runner ${a.runner} for ${a.id}")
+            }
+        } else {
+            final_acts.push(move a)
+        }
+        ai2 += 1u64
+    }
+    cfg.actions = move final_acts
+
+    if cfg.desk.terminal.is_empty() || cfg.desk.terminal == "auto" {
+        cfg.desk.terminal = detect_default_terminal()
+    }
+    if cfg.desk.launcher_prefix == "auto" {
+        cfg.desk.launcher_prefix = if which_exists("uwsm-app") { "uwsm-app --" } else { "" }
+    }
+    if std.sys.Env.var_non_empty("CONDENSER_AGENT_PROVIDER") is .Some(v) { cfg.agent.provider = move v }
+    if std.sys.Env.var_non_empty("CONDENSER_AGENT_MODEL") is .Some(v) { cfg.agent.model = move v }
+    if std.sys.Env.var_non_empty("CONDENSER_AGENT_CMD") is .Some(v) { cfg.agent.cmd = move v }
+    move cfg
+}
+
+// ---------------------------------------------------------------------------
+// Unified Template Rendering & BlastRadius Execution
+// ---------------------------------------------------------------------------
+
+pub fn render_template(tmpl: str, values: Map<str, str>, quote_vals: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32u64)
+    let n = tmpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && tmpl.byte(i) == 123u8 && tmpl.byte(i + 1u64) == 123u8 {
+            let j = i + 2u64
+            let found_end = false
+            while j + 1u64 < n {
+                if tmpl.byte(j) == 125u8 && tmpl.byte(j + 1u64) == 125u8 {
+                    found_end = true
+                    break
+                }
+                j += 1u64
+            }
+            if found_end {
+                let key = tmpl[(i + 2u64)..j].trim()
+                let val = values.get(key) ?? ""
+                let rep = if quote_vals {
+                    if val.is_empty() { "" } else { shell_quote(val) }
+                } else {
+                    move val
+                }
+                let k: u64 = 0u64
+                while k < rep.len() { out.push_byte(rep.byte(k)); k += 1u64 }
+                i = j + 2u64
+                continue
+            }
+        }
+        out.push_byte(tmpl.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? tmpl.clone()
+}
+
+fn str_vec_contains(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn needs_confirmation(pol: PolicyConfig, action_id: str, blast: str) -> bool {
+    if str_vec_contains(pol.require_confirm.view_of(), action_id) { return true }
+    if blast == "irreversible" { return true }
+    if blast == "external" {
+        return !str_vec_contains(pol.auto_allow_external.view_of(), action_id)
+    }
+    false
+}
+
+pub fn all_route_exemplars(home: str, actions: [ActionDef]) -> Vec<condenser.contract.RouteExemplar> needs { std.sys.Fs } {
+    let out: Vec<condenser.contract.RouteExemplar> = []
+    let lr = load_learned_routes(home)
+    let i: u64 = 0u64
+    while i < lr.len() {
+        if lr[i].active {
+            out.push(condenser.contract.RouteExemplar { route_id: lr[i].route.clone(), phrase: lr[i].phrase.clone() })
+        }
+        i += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < actions.len() {
+        let ti: u64 = 0u64
+        while ti < actions[ai].triggers.len() {
+            out.push(condenser.contract.RouteExemplar {
+                route_id: "action:${actions[ai].id}",
+                phrase: actions[ai].triggers[ti].clone(),
+            })
+            ti += 1u64
+        }
+        ai += 1u64
+    }
+    move out
+}
+
+pub fn collect_provider_ndjson(cfg: MergedConfig) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < cfg.providers.len() {
+        let exe = cfg.providers[i].path
+        let pdir = parent_dir_of(exe)
+        let cmd = "cd ${shell_quote(pdir)} && timeout 1.2s ${shell_quote(exe)} < /dev/null"
+        let (rc, so, _) = run_sh_capture(cmd)
+        if rc == 0 {
+            let lines = so.lines()
+            let li: u64 = 0u64
+            while li < lines.len() {
+                let ln = lines[li].trim()
+                if ln.starts_with("{") {
+                    let cur = std.json.Cursor.new(std.bytes.of_str(ln).view_of())
+                    let id = (try { cur.str_or("id", "")? } catch { _ => "" }).trim().clone()
+                    let kind = (try { cur.str_or("kind", "")? } catch { _ => "" }).trim().clone()
+                    let title = (try { cur.str_or("title", "")? } catch { _ => "" }).trim().clone()
+                    let subtitle = (try { cur.str_or("subtitle", "")? } catch { _ => "" })
+                    let meta_right = (try { cur.str_or("meta_right", "")? } catch { _ => "" })
+                    let runner = (try { cur.str_or("runner", "")? } catch { _ => "" })
+                    let target = (try { cur.str_or("target", "")? } catch { _ => "" })
+                    let cmd_v = (try { cur.str_or("cmd", "")? } catch { _ => "" })
+                    let blast = (try { cur.str_or("blast", "reversible")? } catch { _ => "reversible" })
+                    let kws = (try { cur.str_or("keywords", "")? } catch { _ => "" })
+                    if kws.is_empty() {
+                        if (try { cur.opt_field("keywords")? } catch { _ => .None }) is .Some(kcur) {
+                            let kc = kcur
+                            while true {
+                                let ke = try { kc.next_elem()? }
+                                let .Ok(.Some(el)) = move ke else { break }
+                                let ks = (try { el.as_str()? } catch { _ => "" })
+                                if !ks.is_empty() {
+                                    kws = if kws.is_empty() { move ks } else { "$kws $ks" }
+                                }
+                            }
+                        }
+                    }
+                    if (try { cur.opt_field("action")? } catch { _ => .None }) is .Some(ac) {
+                        let ar = (try { ac.str_or("runner", "")? } catch { _ => "" })
+                        if !ar.is_empty() { runner = move ar }
+                        let at = (try { ac.str_or("target", "")? } catch { _ => "" })
+                        if !at.is_empty() { target = move at }
+                        let acmd = (try { ac.str_or("cmd", "")? } catch { _ => "" })
+                        if !acmd.is_empty() { cmd_v = move acmd }
+                        let abl = (try { ac.str_or("blast", "")? } catch { _ => "" })
+                        if !abl.is_empty() { blast = move abl }
+                    }
+                    if !id.is_empty() && !kind.is_empty() && !title.is_empty() && !runner.is_empty() && (!target.is_empty() || !cmd_v.is_empty()) && blast_rank(blast) >= 0 {
+                        out.push("{\"id\":\"${json_esc(id)}\",\"kind\":\"${json_esc(kind)}\",\"title\":\"${json_esc(title)}\",\"subtitle\":\"${json_esc(subtitle)}\",\"meta_right\":\"${json_esc(meta_right)}\",\"keywords\":\"${json_esc(kws)}\",\"runner\":\"${json_esc(runner)}\",\"target\":\"${json_esc(target)}\",\"cmd\":\"${json_esc(cmd_v)}\",\"blast\":\"${json_esc(blast)}\"}")
+                    }
+                }
+                li += 1u64
+            }
+        }
+        i += 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// CLI Subcommand Runner (`condenser actions <subcmd> ...`)
+// ---------------------------------------------------------------------------
+
+fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? }
+}
+
+pub fn cli_main(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() {
+        println("usage: condenser actions <dump-tsv|list|validate|run|learn|forget|aliases|routes|learn-route|forget-route|providers|init-user-config>")
+        return 1u8
+    }
+    let repo_root = resolve_repo_root(home)
+    let sub = args[0u64]
+
+    if sub == "init-user-config" {
+        let udir = "$home/.config/condenser"
+        ensure_dir("$udir/actions.d")
+        let dst = "$udir/actions.toml"
+        let tmpl = "$repo_root/actions/user-template.toml"
+        if !(std.sys.Fs.exists(dst) ?? false) && (std.sys.Fs.exists(tmpl) ?? false) {
+            let _ = try { std.sys.Fs.copy_file(tmpl, dst)? }
+        }
+        println("{\"ok\":true,\"path\":\"${json_esc(dst)}\"}")
+        return 0u8
+    }
+
+    if sub == "learn" {
+        let src = "explicit"
+        let pos: Vec<str> = []
+        let past_dd = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if !past_dd && a == "--" { past_dd = true; i += 1u64; continue }
+            if !past_dd && a == "--source" && i + 1u64 < args.len() { src = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--source=") { src = a[9u64..a.len()].clone(); i += 1u64; continue }
+            pos.push(a.clone())
+            i += 1u64
+        }
+        if pos.len() < 2u64 { println("{\"ok\":false,\"error\":\"usage: learn <spoken> <target> [--source ...]\"}"); return 1u8 }
+        let (ok, rec) = learn_alias(home, pos[0u64], pos[1u64], src)
+        if !ok { println("{\"ok\":false,\"error\":\"invalid spoken/target pair\"}"); return 1u8 }
+        let act_s = if rec.source == "explicit" || rec.source == "agent" || rec.hits >= 2 { "true" } else { "false" }
+        println("{\"ok\":true,\"spoken\":\"${json_esc(rec.spoken)}\",\"target\":\"${json_esc(rec.target)}\",\"hits\":${rec.hits},\"source\":\"${json_esc(rec.source)}\",\"active\":$act_s}")
+        return 0u8
+    }
+
+    if sub == "forget" {
+        if args.len() < 2u64 { return 1u8 }
+        let (rem, sp) = forget_alias(home, args[1u64])
+        let rs = if rem { "true" } else { "false" }
+        println("{\"ok\":true,\"spoken\":\"${json_esc(sp)}\",\"removed\":$rs}")
+        return 0u8
+    }
+
+    if sub == "aliases-widget" {
+        let cfg = load_all(home, repo_root, false)
+        let lr = load_learned_aliases(home)
+        println("{\"op\":\"header\",\"title\":\"Voice Aliases\",\"subtitle\":\"${cfg.aliases.len()} active · ${lr.len()} learned\",\"badge\":\"\",\"tone\":\"accent\"}")
+        println("{\"op\":\"row\",\"head\":\"1\",\"cols\":\"SPOKEN|TARGET|SOURCE\"}")
+        let seen: Set<str> = Set.new()
+        let j: u64 = 0u64
+        while j < lr.len() {
+            let _ = seen.insert(lr[j].spoken.clone())
+            println("{\"op\":\"row\",\"cols\":\"${json_esc(lr[j].spoken)}|${json_esc(lr[j].target)}|${json_esc(lr[j].source)} (${lr[j].hits}x)\"}")
+            j += 1u64
+        }
+        let i: u64 = 0u64
+        while i < cfg.aliases.len() {
+            if !seen.contains(cfg.aliases[i].0) {
+                println("{\"op\":\"row\",\"cols\":\"${json_esc(cfg.aliases[i].0)}|${json_esc(cfg.aliases[i].1)}|config\"}")
+            }
+            i += 1u64
+        }
+        println("{\"op\":\"done\",\"toast\":\"\"}")
+        return 0u8
+    }
+
+    if sub == "logs-widget" {
+        let svc = if args.len() >= 2u64 { args[1u64].clone() } else { "condenserd.service" }
+        let jargs: Vec<str> = ["--user", "-u", svc.clone(), "-n", "18", "--no-pager", "-o", "short-iso"]
+        let (_, so, _) = run_cmd_capture("journalctl", jargs.view_of())
+        let body = if so.trim().is_empty() { "(no log entries)" } else { so.trim().clone() }
+        println("{\"op\":\"header\",\"title\":\"Logs · ${json_esc(svc)}\",\"subtitle\":\"Last 18 lines\",\"badge\":\"\",\"tone\":\"accent\"}")
+        println("{\"op\":\"code\",\"lang\":\"log\",\"text\":\"${json_esc(body)}\"}")
+        println("{\"op\":\"action\",\"key\":\"C\",\"label\":\"Copy logs\",\"kind\":\"copy\",\"text\":\"${json_esc(body)}\"}")
+        println("{\"op\":\"done\",\"toast\":\"\"}")
+        return 0u8
+    }
+
+    if sub == "voice-cmd" {
+        let cfg = load_all(home, repo_root, false)
+        let key = if args.len() >= 2u64 { args[1u64] } else { "record_cmd" }
+        let wav = if args.len() >= 3u64 { args[2u64] } else { "" }
+        let vocab = if args.len() >= 4u64 { args[3u64] } else { "" }
+        let raw = if key == "record_cmd" {
+            if cfg.voice_record_cmd.trim().is_empty() { "pw-record --rate 16000 --channels 1 --format s16 {wav}" } else { cfg.voice_record_cmd.clone() }
+        } else {
+            cfg.voice_transcribe_cmd.clone()
+        }
+        let out = raw
+            .replace("{wav}", shell_quote(wav))
+            .replace("{file}", shell_quote(wav))
+            .replace("{mime}", shell_quote("audio/wav"))
+            .replace("{vocab}", shell_quote(vocab))
+        println(out)
+        return 0u8
+    }
+
+    if sub == "aliases" {
+        let cfg = load_all(home, repo_root, false)
+        let lr = load_learned_aliases(home)
+        let a_s = "{"
+        let i: u64 = 0u64
+        while i < cfg.aliases.len() {
+            if i > 0u64 { a_s = "${a_s}," }
+            a_s = "${a_s}\"${json_esc(cfg.aliases[i].0)}\":\"${json_esc(cfg.aliases[i].1)}\""
+            i += 1u64
+        }
+        a_s = "${a_s}}"
+        let l_s = "{"
+        let j: u64 = 0u64
+        while j < lr.len() {
+            if j > 0u64 { l_s = "${l_s}," }
+            l_s = "${l_s}\"${json_esc(lr[j].spoken)}\":{\"target\":\"${json_esc(lr[j].target)}\",\"hits\":${lr[j].hits},\"source\":\"${json_esc(lr[j].source)}\"}"
+            j += 1u64
+        }
+        l_s = "${l_s}}"
+        println("{\"active_aliases\":$a_s,\"learned\":$l_s}")
+        return 0u8
+    }
+
+    if sub == "routes" {
+        let cfg = load_all(home, repo_root, false)
+        let exs = all_route_exemplars(home, cfg.actions.view_of())
+        let out = "["
+        let i: u64 = 0u64
+        while i < exs.len() {
+            if i > 0u64 { out = "${out}," }
+            out = "${out}{\"phrase\":\"${json_esc(exs[i].phrase)}\",\"route\":\"${json_esc(exs[i].route_id)}\",\"active\":true}"
+            i += 1u64
+        }
+        out = "${out}]"
+        println(out)
+        return 0u8
+    }
+
+    if sub == "learn-route" || sub == "forget-route" {
+        let is_f = sub == "forget-route"
+        let src = "explicit"
+        let pos: Vec<str> = []
+        let past_dd = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if !past_dd && a == "--" { past_dd = true; i += 1u64; continue }
+            if !past_dd && a == "--source" && i + 1u64 < args.len() { src = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--source=") { src = a[9u64..a.len()].clone(); i += 1u64; continue }
+            pos.push(a.clone())
+            i += 1u64
+        }
+        if pos.len() < (if is_f { 1u64 } else { 2u64 }) { return 1u8 }
+        let phrase = pos[0u64]
+        let route = if is_f { "" } else { pos[1u64] }
+        let (ok, rec) = learn_or_forget_route(home, phrase, route, src, is_f)
+        if !ok { return 1u8 }
+        let act_s = if rec.active { "true" } else { "false" }
+        println("{\"ok\":true,\"phrase\":\"${json_esc(rec.phrase)}\",\"route\":\"${json_esc(rec.route)}\",\"active\":$act_s}")
+        return 0u8
+    }
+
+    if sub == "validate" {
+        let cfg = load_all(home, repo_root, false)
+        let ok_s = if cfg.errors.is_empty() { "true" } else { "false" }
+        let fs = "["
+        let i: u64 = 0u64
+        while i < cfg.files.len() {
+            if i > 0u64 { fs = "${fs}," }
+            fs = "${fs}\"${json_esc(cfg.files[i])}\""
+            i += 1u64
+        }
+        fs = "${fs}]"
+        let es = "["
+        let j: u64 = 0u64
+        while j < cfg.errors.len() {
+            if j > 0u64 { es = "${es}," }
+            es = "${es}\"${json_esc(cfg.errors[j])}\""
+            j += 1u64
+        }
+        es = "${es}]"
+        println("{\"ok\":$ok_s,\"files\":$fs,\"actions\":${cfg.actions.len()},\"aliases\":${cfg.aliases.len()},\"errors\":$es}")
+        return if cfg.errors.is_empty() { 0u8 } else { 1u8 }
+    }
+
+    if sub == "list" {
+        let cfg = load_all(home, repo_root, false)
+        let acts = "["
+        let i: u64 = 0u64
+        while i < cfg.actions.len() {
+            let a = cfg.actions[i]
+            if i > 0u64 { acts = "${acts}," }
+            acts = "${acts}{\"id\":\"${json_esc(a.id)}\",\"title\":\"${json_esc(a.title)}\",\"subtitle\":\"${json_esc(a.subtitle)}\",\"mode\":\"${json_esc(a.mode)}\",\"runner\":\"${json_esc(a.runner)}\",\"blast\":\"${json_esc(a.blast)}\",\"source\":\"${json_esc(a.source)}\"}"
+            i += 1u64
+        }
+        acts = "${acts}]"
+        println("{\"count\":${cfg.actions.len()},\"actions\":$acts}")
+        return 0u8
+    }
+
+    if sub == "providers" {
+        let cfg = load_all(home, repo_root, false)
+        let is_list = args.len() >= 2u64 && args[1u64] == "--list"
+        if is_list {
+            let ps = "["
+            let i: u64 = 0u64
+            while i < cfg.providers.len() {
+                if i > 0u64 { ps = "${ps}," }
+                ps = "${ps}{\"name\":\"${json_esc(cfg.providers[i].name)}\",\"path\":\"${json_esc(cfg.providers[i].path)}\"}"
+                i += 1u64
+            }
+            ps = "${ps}]"
+            let rs = "{"
+            let j: u64 = 0u64
+            while j < cfg.runners.len() {
+                if j > 0u64 { rs = "${rs}," }
+                rs = "${rs}\"${json_esc(cfg.runners[j].name)}\":{\"mode\":\"${json_esc(cfg.runners[j].mode)}\",\"blast\":\"${json_esc(cfg.runners[j].blast)}\"}"
+                j += 1u64
+            }
+            rs = "${rs}}"
+            println("{\"providers\":$ps,\"runners\":$rs}")
+            return 0u8
+        }
+        let lines = collect_provider_ndjson(cfg)
+        let li: u64 = 0u64
+        while li < lines.len() { println(lines[li]); li += 1u64 }
+        return 0u8
+    }
+
+    if sub == "dump-tsv" {
+        let cfg = load_all(home, repo_root, true)
+        println("DESKTOP\tterminal\t${tsv_esc(cfg.desk.terminal)}")
+        println("DESKTOP\tlauncher_prefix\t${tsv_esc(cfg.desk.launcher_prefix)}")
+        println("DESKTOP\tfile_manager\t${tsv_esc(cfg.desk.file_manager)}")
+        println("DESKTOP\tmedia_player\t${tsv_esc(cfg.desk.media_player)}")
+        println("DESKTOP\tclipboard_adapter\t${tsv_esc(cfg.desk.clipboard_adapter)}")
+        println("WINDOW\tposition\t${tsv_esc(cfg.win.position)}")
+        println("WINDOW\tmargin_top\t${cfg.win.margin_top}")
+        println("WINDOW\tmargin_bottom\t${cfg.win.margin_bottom}")
+        println("WINDOW\tlayer\t${tsv_esc(cfg.win.layer)}")
+        println("WINDOW\twidth\t${cfg.win.width.to_i64()}")
+        println("WINDOW\theight\t${cfg.win.height.to_i64()}")
+        println("PILL\tposition\t${tsv_esc(cfg.pill.position)}")
+        println("PILL\tmargin_top\t${cfg.pill.margin_top}")
+        println("PILL\tmargin_bottom\t${cfg.pill.margin_bottom}")
+        println("PILL\texclusive_zone\t${cfg.pill.exclusive_zone}")
+        println("PILL\tkeyboard\t${tsv_esc(cfg.pill.keyboard)}")
+        println("VOICE\tmode\t${tsv_esc(cfg.voice.mode)}")
+        println("VOICE\tsilence_ms\t${cfg.voice.silence_ms}")
+        println("UI\tstart_mode\t${tsv_esc(cfg.ui.start_mode)}")
+        println("UI\tbento_home\t${if cfg.ui.bento_home { "1" } else { "0" }}")
+        let gi: u64 = 0u64
+        while gi < cfg.grammars.len() {
+            let g = cfg.grammars[gi]
+            let vs = ""
+            let vi: u64 = 0u64
+            while vi < g.verbs.len() {
+                if vi > 0u64 { vs = "$vs," }
+                vs = "${vs}${tsv_esc(g.verbs[vi])}"
+                vi += 1u64
+            }
+            println("GRAMMAR\t${tsv_esc(g.id)}\t$vs\t${tsv_esc(g.target_kind)}\t${tsv_esc(g.runner)}\t${tsv_esc(g.blast)}\t${g.auto_threshold}")
+            gi += 1u64
+        }
+        let ai: u64 = 0u64
+        while ai < cfg.aliases.len() {
+            println("ALIAS\t${tsv_esc(cfg.aliases[ai].0)}\t${tsv_esc(cfg.aliases[ai].1)}")
+            ai += 1u64
+        }
+        let exs = all_route_exemplars(home, cfg.actions.view_of())
+        let ri: u64 = 0u64
+        while ri < exs.len() {
+            println("ROUTE\t${tsv_esc(exs[ri].route_id)}\t${tsv_esc(exs[ri].phrase)}")
+            ri += 1u64
+        }
+        return 0u8
+    }
+
+    if sub == "run" {
+        let aid = ""
+        let kind = "action"
+        let target = ""
+        let query = ""
+        let stream_p = ""
+        let confirm = false
+        let arg_pairs: Vec<(str, str)> = []
+        let past_dd = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if !past_dd && a == "--" { past_dd = true; i += 1u64; continue }
+            if !past_dd && a == "--confirm" { confirm = true; i += 1u64; continue }
+            if !past_dd && a == "--kind" && i + 1u64 < args.len() { kind = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--kind=") { kind = a[7u64..a.len()].clone(); i += 1u64; continue }
+            if !past_dd && a == "--target" && i + 1u64 < args.len() { target = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--target=") { target = a[9u64..a.len()].clone(); i += 1u64; continue }
+            if !past_dd && a == "--query" && i + 1u64 < args.len() { query = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--query=") { query = a[8u64..a.len()].clone(); i += 1u64; continue }
+            if !past_dd && a == "--stream" && i + 1u64 < args.len() { stream_p = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--stream=") { stream_p = a[9u64..a.len()].clone(); i += 1u64; continue }
+            if !past_dd && a == "--arg" && i + 1u64 < args.len() {
+                let pair = args[i + 1u64]
+                if (try { pair.find("=")? }) is .Ok(eq) {
+                    arg_pairs.push((pair[0u64..eq].trim().clone(), pair[(eq + 1u64)..pair.len()].clone()))
+                }
+                i += 2u64
+                continue
+            }
+            if !past_dd && a.starts_with("--arg=") {
+                let pair = a[6u64..a.len()]
+                if (try { pair.find("=")? }) is .Ok(eq) {
+                    arg_pairs.push((pair[0u64..eq].trim().clone(), pair[(eq + 1u64)..pair.len()].clone()))
+                }
+                i += 1u64
+                continue
+            }
+            if aid.is_empty() { aid = a.clone() }
+            i += 1u64
+        }
+        if aid.is_empty() { println("{\"ok\":false,\"error\":\"missing action id\"}"); return 1u8 }
+
+        let cfg = load_all(home, repo_root, false)
+        let act_opt: Option<ActionDef> = .None
+        if kind == "runner" {
+            if find_runner(cfg.runners.view_of(), aid) is .Some(r) {
+                act_opt = .Some(ActionDef { id: r.name.clone(), title: r.name.clone(), runner: r.name.clone(), mode: r.mode.clone(), blast: r.blast.clone() })
+            }
+        } else if kind != "action" {
+            act_opt = .Some(ActionDef { id: kind.clone(), title: kind.clone(), blast: "reversible" })
+        } else {
+            let ai: u64 = 0u64
+            while ai < cfg.actions.len() {
+                if cfg.actions[ai].id == aid {
+                    act_opt = .Some(ActionDef {
+                        id: cfg.actions[ai].id.clone(), title: cfg.actions[ai].title.clone(),
+                        subtitle: cfg.actions[ai].subtitle.clone(), keywords: cfg.actions[ai].keywords.clone(),
+                        triggers: cfg.actions[ai].triggers.clone(), mode: cfg.actions[ai].mode.clone(),
+                        blast: cfg.actions[ai].blast.clone(), runner: cfg.actions[ai].runner.clone(),
+                        target: cfg.actions[ai].target.clone(), cmd: cfg.actions[ai].cmd.clone(),
+                        text: cfg.actions[ai].text.clone(), cwd: cfg.actions[ai].cwd.clone(),
+                        args: cfg.actions[ai].args.clone(), source: cfg.actions[ai].source.clone(),
+                    })
+                    break
+                }
+                ai += 1u64
+            }
+        }
+        let .Some(act) = move act_opt else {
+            println("{\"ok\":false,\"error\":\"Unknown action id '${json_esc(aid)}'\"}")
+            return 1u8
+        }
+
+        if needs_confirmation(cfg.policy, act.id, act.blast) && !confirm {
+            println("{\"ok\":false,\"needs_confirm\":true,\"id\":\"${json_esc(act.id)}\",\"title\":\"${json_esc(act.title)}\",\"blast\":\"${json_esc(act.blast)}\",\"error\":\"Action '${json_esc(act.id)}' has blast='${json_esc(act.blast)}' and requires --confirm.\"}")
+            return 2u8
+        }
+
+        if kind == "focus" || kind == "open" || kind == "play" {
+            let exe_opt: Option<str> = try { std.sys.Fs.read_link("/proc/self/exe")? }
+            let (rc, so, _) = match exe_opt {
+                .Some(exe) => if exe.starts_with("/") {
+                    let targs: Vec<str> = ["tool", kind.clone(), "--", target.clone()]
+                    run_cmd_capture(exe, targs.view_of())
+                } else {
+                    let targs: Vec<str> = [kind.clone(), "--", target.clone()]
+                    run_cmd_capture("$home/.local/bin/condenser-tool", targs.view_of())
+                }
+                .None => {
+                    let targs: Vec<str> = [kind.clone(), "--", target.clone()]
+                    run_cmd_capture("$home/.local/bin/condenser-tool", targs.view_of())
+                }
+            }
+            if !so.is_empty() { println(so.trim()) }
+            return if rc == 0 { 0u8 } else { 1u8 }
+        }
+
+        let vals: Map<str, str> = Map.new()
+        let si: u64 = 0u64
+        while si < act.args.len() {
+            let _ = vals.insert(act.args[si].id.clone(), act.args[si].value.clone())
+            si += 1u64
+        }
+        // Merge CLI --arg overrides
+        let pi: u64 = 0u64
+        while pi < arg_pairs.len() {
+            let _ = vals.insert(arg_pairs[pi].0.clone(), arg_pairs[pi].1.clone())
+            pi += 1u64
+        }
+        let _ = vals.insert("query", query.trim().clone())
+        let _ = vals.insert("args_json", "{}")
+        let cmd_tmpl = act.cmd.clone()
+        let text_tmpl = act.text.clone()
+        if !act.runner.is_empty() {
+            if find_runner(cfg.runners.view_of(), act.runner) is .Some(r) {
+                let rendered_a = render_template(act.cmd, vals, true)
+                let tgt_src = if !act.target.is_empty() { act.target.clone() } else if !act.cmd.is_empty() { act.cmd.clone() } else { act.text.clone() }
+                let tgt_val = if !target.is_empty() { target.clone() } else { render_template(tgt_src, vals, false) }
+                let _ = vals.insert("target", if !tgt_val.is_empty() { tgt_val.clone() } else { query.trim().clone() })
+                let _ = vals.insert("cmd", if !rendered_a.is_empty() { move rendered_a } else { move tgt_val })
+                cmd_tmpl = r.cmd.clone()
+                text_tmpl = ""
+            }
+        }
+
+        let mode = act.mode
+        if mode == "copy" && !text_tmpl.is_empty() {
+            let txt = render_template(text_tmpl, vals, false)
+            let _ = run_sh_capture("printf '%s' ${shell_quote(txt)} | wl-copy")
+            println("{\"ok\":true,\"id\":\"${json_esc(act.id)}\",\"mode\":\"copy\",\"chars\":${txt.len()}}")
+            return 0u8
+        }
+
+        let rendered = render_template(cmd_tmpl, vals, mode != "agent" && mode != "open")
+        if mode == "widget" || mode == "agent" {
+            let cdir = "$home/.cache/condenser"
+            ensure_dir(cdir)
+            let sp = if !stream_p.is_empty() { move stream_p } else { "$cdir/action_${std.sys.Clock.wall().ns}.jsonl" }
+            if mode == "agent" || rendered.starts_with("WIZARD:") {
+                let exe_opt: Option<str> = try { std.sys.Fs.read_link("/proc/self/exe")? }
+                let (rc, _, _) = match exe_opt {
+                    .Some(exe) => if exe.starts_with("/") {
+                        let aargs: Vec<str> = ["agent", rendered.clone(), sp.clone(), ""]
+                        run_cmd_capture(exe, aargs.view_of())
+                    } else {
+                        let aargs: Vec<str> = [rendered.clone(), sp.clone(), ""]
+                        run_cmd_capture("$home/.local/bin/condenser-agent", aargs.view_of())
+                    }
+                    .None => {
+                        let aargs: Vec<str> = [rendered.clone(), sp.clone(), ""]
+                        run_cmd_capture("$home/.local/bin/condenser-agent", aargs.view_of())
+                    }
+                }
+                let ok_s = if rc == 0 { "true" } else { "false" }
+                println("{\"ok\":$ok_s,\"id\":\"${json_esc(act.id)}\",\"mode\":\"${json_esc(mode)}\",\"stream\":\"${json_esc(sp)}\"}")
+                return 0u8
+            }
+            let (rc, so, se) = run_sh_capture(rendered)
+            let body = if !so.trim().is_empty() { so.trim().clone() } else { se.trim().clone() }
+            let out_s = ""
+            let blines = body.lines()
+            let bi: u64 = 0u64
+            let has_done = false
+            while bi < blines.len() {
+                let ln = blines[bi].trim()
+                if ln.starts_with("{") && ln.ends_with("}") {
+                    if ln.contains("\"done\"") { has_done = true }
+                    out_s = "${out_s}${ln}\n"
+                } else if !ln.is_empty() {
+                    out_s = "${out_s}{\"op\":\"text\",\"body\":\"${json_esc(ln)}\"}\n"
+                }
+                bi += 1u64
+            }
+            if out_s.is_empty() {
+                let tone = if rc == 0 { "accent" } else { "warn" }
+                out_s = "{\"op\":\"header\",\"title\":\"${json_esc(act.title)}\",\"subtitle\":\"\",\"badge\":\"\",\"tone\":\"$tone\"}\n{\"op\":\"code\",\"lang\":\"output\",\"text\":\"${json_esc(if body.is_empty() { "(no output)" } else { body })}\"}\n"
+            }
+            if !has_done { out_s = "${out_s}{\"op\":\"done\",\"toast\":\"\"}\n" }
+            let _ = try { std.sys.Fs.write_atomic(sp, std.bytes.of_str(out_s).view_of())? }
+            let ok_s = if rc == 0 { "true" } else { "false" }
+            println("{\"ok\":$ok_s,\"id\":\"${json_esc(act.id)}\",\"mode\":\"widget\",\"stream\":\"${json_esc(sp)}\"}")
+            return 0u8
+        }
+
+        if mode == "copy" {
+            let (rc, so, _) = run_sh_capture(rendered)
+            if rc == 0 { let _ = run_sh_capture("printf '%s' ${shell_quote(so.trim())} | wl-copy") }
+            let ok_s = if rc == 0 { "true" } else { "false" }
+            println("{\"ok\":$ok_s,\"id\":\"${json_esc(act.id)}\",\"mode\":\"copy\",\"chars\":${so.trim().len()}}")
+            return if rc == 0 { 0u8 } else { 1u8 }
+        }
+
+        if mode == "open" {
+            let tgt = rendered.trim()
+            let exp = if tgt.starts_with("~/") { "$home/${tgt[2u64..tgt.len()]}" } else { tgt.clone() }
+            let _ = run_sh_capture("nohup xdg-open ${shell_quote(exp)} >/dev/null 2>&1 &")
+            println("{\"ok\":true,\"id\":\"${json_esc(act.id)}\",\"mode\":\"open\",\"target\":\"${json_esc(exp)}\"}")
+            return 0u8
+        }
+
+        if mode == "terminal" {
+            let term = cfg.desk.terminal
+            let pref = cfg.desk.launcher_prefix
+            let launch = if pref.is_empty() { "$term -e bash -lc ${shell_quote("$rendered; exec bash")}" } else { "$pref $term -e bash -lc ${shell_quote("$rendered; exec bash")}" }
+            let _ = run_sh_capture("nohup $launch >/dev/null 2>&1 &")
+            println("{\"ok\":true,\"id\":\"${json_esc(act.id)}\",\"mode\":\"terminal\"}")
+            return 0u8
+        }
+
+        let (rc, so, se) = run_sh_capture(rendered)
+        let ok_s = if rc == 0 { "true" } else { "false" }
+        let so_s = if so.trim().len() > 300u64 { so.trim()[0u64..300u64].clone() } else { so.trim().clone() }
+        let se_s = if se.trim().len() > 300u64 { se.trim()[0u64..300u64].clone() } else { se.trim().clone() }
+        println("{\"ok\":$ok_s,\"id\":\"${json_esc(act.id)}\",\"mode\":\"silent\",\"out\":\"${json_esc(so_s)}\",\"err\":\"${json_esc(se_s)}\"}")
+        return if rc == 0 { 0u8 } else { 1u8 }
+    }
+
+    println("{\"ok\":false,\"error\":\"unknown subcommand '${json_esc(sub)}'\"}")
+    1u8
+}

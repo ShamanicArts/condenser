@@ -200,7 +200,7 @@ fn looks_like_spoken_intent(clean: str, is_q: bool) -> bool {
         || lo == "quota" || lo == "quotas" || lo == "fleet" || lo == "disks" || lo == "ports" || lo == "repos"
 }
 
-fn open_folder_into_state(mut s: condenser.views.AppState, dir_path: str) needs { std.sys.Process } {
+fn open_folder_into_state(mut s: condenser.views.AppState, dir_path: str) needs { std.sys.Fs, std.sys.Clock } {
     let items = condenser.adapters.list_directory(dir_path, s.home, s.folder_sort)
     let idx = condenser.index.build(items.view_of())
     s.folder_path = dir_path.clone()
@@ -236,7 +236,7 @@ fn build_router_with_routes(blink: condenser.semantic.BlinkModel, routes: [conde
     move r
 }
 
-fn reload_state_snapshot(mut s: condenser.views.AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn reload_state_snapshot(mut s: condenser.views.AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let themes = condenser.theme.load_catalog(s.home)
     let snap = condenser.adapters.load_live_snapshot(s.home)
     let sem_router = build_router_with_routes(s.blink, snap.routes.view_of())
@@ -257,7 +257,7 @@ fn reload_state_snapshot(mut s: condenser.views.AppState) needs { std.sys.Fs, st
 
 /// Fast (~15ms, ZERO RSS leak!) refresh of open desktop windows AND live Wayland clipboard
 /// whenever the resident daemon opens, reusing all precomputed static entries & blink-8M vectors!
-fn refresh_windows_fast(mut s: condenser.views.AppState) needs { std.sys.Process, std.sys.Clock } {
+fn refresh_windows_fast(mut s: condenser.views.AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let prev_prefix_n = s.snap.window_count + s.snap.clip_count
     let fresh_wins = condenser.adapters.read_desktop_windows(s.home)
     let fresh_clips = condenser.adapters.read_clipboard_history(s.home)
@@ -357,13 +357,77 @@ fn poll_control_cmd(listener: view Option<std.os.Fd>) -> Option<str> needs { std
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let home = env_or("HOME", "")
+        let argv = std.os.args()
+        let cli_daemon = false
+        let cli_show = false
+        if !argv.is_empty() {
+            let sub = argv[0u64]
+            let rest: Vec<str> = []
+            let ai: u64 = 1u64
+            while ai < argv.len() { rest.push(argv[ai].clone()); ai += 1u64 }
+            if sub == "actions" {
+                return condenser.config.cli_main(home, rest.view_of())
+            } else if sub == "preview" {
+                return condenser.media.preview_cli(rest.view_of())
+            } else if sub == "gif" {
+                return condenser.media.gif_cli(home, rest.view_of())
+            } else if sub == "emoji" {
+                return condenser.media.emoji_cli(home, rest.view_of())
+            } else if sub == "tool" {
+                return condenser.tools.tool_cli(home, rest.view_of())
+            } else if sub == "agent" {
+                return condenser.tools.agent_cli(home, rest.view_of())
+            } else if sub == "mcp" {
+                return condenser.tools.mcp_cli(home)
+            } else if sub == "cua-bg" {
+                return condenser.tools.cua_cli(home, rest.view_of())
+            } else if sub == "version" || sub == "--version" || sub == "-V" {
+                let _ = try { std.sys.Stdio.write_out("condenser 0.0.2 (pure-blood)\n")? }
+                return 0u8
+            } else if sub == "help" || sub == "--help" || sub == "-h" {
+                let _ = try { std.sys.Stdio.write_out("usage: condenser [--daemon|--show|--version|actions|preview|gif|emoji|tool|agent|mcp|cua-bg <cmd>]\n")? }
+                return 0u8
+            } else if sub == "--daemon" {
+                cli_daemon = true
+            } else if sub == "--show" {
+                cli_show = true
+            } else {
+                // Fail closed on unknown subcommands/flags so helper mismatches can NEVER spawn a daemon.
+                let _ = try { std.sys.Stdio.write_err_bytes("condenser: unknown command '$sub'\n")? }
+                return 2u8
+            }
+        }
         let sock_path = default_sock_path()
         let ctl_cmd = env_or("CONDENSER_CTL", "")
         if !ctl_cmd.is_empty() {
             return run_ctl_client(sock_path, ctl_cmd)
         }
+        let bench_q = env_or("CONDENSER_BENCH_QUERY", "")
+        let rec_test = env_or("CONDENSER_RECORD_TEST", "")
+        let is_non_gui_probe = !bench_q.is_empty() || !rec_test.is_empty()
 
-        let home = env_or("HOME", "")
+        // Hard recursion guard: child helpers/plugins inherit CONDENSER_IN_HOST=1 and must NEVER boot another host.
+        if !is_non_gui_probe && env_or("CONDENSER_IN_HOST", "") == "1" {
+            let _ = try { std.sys.Stdio.write_err_bytes("condenser: refusing recursive host launch (CONDENSER_IN_HOST=1)\n")? }
+            return 3u8
+        }
+
+        let exit_after_draw_str = env_or("CONDENSER_EXIT_AFTER_DRAW", "0")
+        let exit_after_draw = try { std.num.parse_u64(exit_after_draw_str)? } catch { _ => 0u64 }
+        let is_daemon = if exit_after_draw > 0u64 || is_non_gui_probe { false } else { cli_daemon || env_or("CONDENSER_DAEMON", "0") == "1" }
+        let start_visible = if is_daemon { cli_show || env_or("CONDENSER_START_VISIBLE", "0") == "1" } else { true }
+
+        // Fast single-instance probe BEFORE loading Blink-8M or spawning any snapshot helpers!
+        if is_daemon && (std.sys.Fs.exists(sock_path) ?? false) {
+            let probe = try { std.sys.Unix.connect(sock_path)? }
+            if move probe is .Ok(pfd) {
+                let _ = try { std.sys.Net.close(move pfd)? }
+                let _ = try { std.sys.Stdio.write_err_bytes("condenserd: already running on $sock_path\n")? }
+                return 0u8
+            }
+        }
+
         let themes = condenser.theme.load_catalog(home)
         let blink = condenser.semantic.load_blink_model(home)
         let now_ts = condenser.adapters.unix_now_secs()
@@ -372,7 +436,6 @@ pub fn main() -> u8 {
         let idx = condenser.index.build_with_semantic(snap.items.view_of(), blink)
         let (brain_g, brain_q) = condenser.adapters.load_brain_boosts(home)
 
-        let rec_test = env_or("CONDENSER_RECORD_TEST", "")
         if !rec_test.is_empty() {
             let parts = rec_test.split("|")
             if parts.len() >= 2u64 {
@@ -382,7 +445,6 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        let bench_q = env_or("CONDENSER_BENCH_QUERY", "")
         if !bench_q.is_empty() {
             let _ = try { std.sys.Stdio.write_out("Blink-8M loaded=${blink.loaded} vocab=${blink.vocab.len()} corpus=${idx.corpus.count} router_protos=${sem_router.protos.len()} dyn_routes=${sem_router.dyn_protos.len()}\n")? }
             let qs = bench_q.split("|")
@@ -413,13 +475,15 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        let exit_after_draw_str = env_or("CONDENSER_EXIT_AFTER_DRAW", "0")
-        let exit_after_draw = try { std.num.parse_u64(exit_after_draw_str)? } catch { _ => 0u64 }
-        let is_daemon = if exit_after_draw > 0u64 { false } else { env_or("CONDENSER_DAEMON", "0") == "1" }
-        let start_visible = if is_daemon { env_or("CONDENSER_START_VISIBLE", "0") == "1" } else { true }
-
         let (ctrl_listener, ctrl_raw_fd) = if is_daemon {
-            open_control_listener(sock_path)
+            let (l_opt, l_raw) = open_control_listener(sock_path)
+            match move l_opt {
+                .Some(lfd) => (Option<std.os.Fd>.Some(move lfd), l_raw)
+                .None => {
+                    let _ = try { std.sys.Stdio.write_err_bytes("condenserd: already running on $sock_path\n")? }
+                    return 0u8
+                }
+            }
         } else {
             (Option<std.os.Fd>.None, -1i32)
         }

@@ -1,18 +1,18 @@
-#!/usr/bin/env python3
-"""Adapt an editor's JSON array of open file paths to one Item per line."""
-import json
-from pathlib import Path
-import subprocess
+#!/usr/bin/env bash
+# Adapt an editor's JSON array of open file paths to one NDJSON Item per line (zero Python).
+set -euo pipefail
+command -v editor-ctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || exit 0
 
-# Replace this call with the buffer list from your editor socket.
-paths = subprocess.check_output(["editor-ctl", "buffers", "--json"], text=True)
-for name in json.loads(paths):
-    if not name:  # Skip unnamed buffers.
-        continue
-    path = Path(name)
-    print(json.dumps({
-        "id": f"editor:buf:{path}", "kind": "buffer",
-        "title": path.name, "subtitle": str(path.parent),
-        "keywords": ["editor", "buffer"],
-        "action": {"runner": "editor-rpc", "target": str(path)},
-    }))
+editor-ctl buffers --json | jq -c '
+  .[] | select(type == "string" and length > 0) |
+  (split("/") | last) as $base |
+  (split("/") | .[0:-1] | join("/")) as $dir |
+  {
+    id: ("editor:buf:" + .),
+    kind: "buffer",
+    title: $base,
+    subtitle: (if $dir == "" then "." else $dir end),
+    keywords: ["editor", "buffer"],
+    action: { runner: "editor-rpc", target: . }
+  }
+'

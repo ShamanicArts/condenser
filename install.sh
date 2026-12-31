@@ -1,11 +1,47 @@
 #!/usr/bin/env bash
-# Symlink Condenser helper CLIs into ~/.local/bin and optionally install the systemd user daemon.
+# Stage a matched, immutable Condenser release under ~/.local/opt/condenser/releases/<rev>,
+# smoke-check it before activation, atomically swap the `current` symlink, and link ~/.local/bin/*.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+OPT_DIR="${HOME}/.local/opt/condenser"
 BIN_DIR="${HOME}/.local/bin"
-mkdir -p "$BIN_DIR"
 
+if [ ! -x "$ROOT/target/condenser" ]; then
+  echo "install.sh: missing built binary at $ROOT/target/condenser — build first." >&2
+  exit 1
+fi
+
+REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d-%H%M%S)"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+REL_DIR="$OPT_DIR/releases/${REV}-${STAMP}"
+STAGE_DIR="$OPT_DIR/releases/.staging-${REV}-${STAMP}"
+
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/target" "$STAGE_DIR/scripts" "$STAGE_DIR/actions" "$STAGE_DIR/themes" "$STAGE_DIR/plugins"
+
+cp -a "$ROOT/target/condenser" "$STAGE_DIR/target/condenser"
+chmod 755 "$STAGE_DIR/target/condenser"
+cp -a "$ROOT/scripts/." "$STAGE_DIR/scripts/"
+chmod +x "$STAGE_DIR/scripts/"* 2>/dev/null || true
+cp -a "$ROOT/actions/." "$STAGE_DIR/actions/"
+cp -a "$ROOT/themes/." "$STAGE_DIR/themes/"
+cp -a "$ROOT/plugins/." "$STAGE_DIR/plugins/"
+
+# Pre-activation safety check: binary must answer --version cleanly and fail closed on unknown args.
+export LD_LIBRARY_PATH="${HOME}/.local/opt/wgpu-29/lib:${LD_LIBRARY_PATH:-}"
+"$STAGE_DIR/target/condenser" --version >/dev/null
+if "$STAGE_DIR/target/condenser" __invalid_smoke_subcommand__ >/dev/null 2>&1; then
+  echo "install.sh: refusing to install binary that does not fail closed on unknown subcommands!" >&2
+  rm -rf "$STAGE_DIR"
+  exit 1
+fi
+"$STAGE_DIR/scripts/condenser-actions" validate >/dev/null
+
+mv "$STAGE_DIR" "$REL_DIR"
+ln -sfn "$REL_DIR" "$OPT_DIR/current"
+
+mkdir -p "$BIN_DIR"
 SCRIPTS=(
   condenserctl
   condenser-actions
@@ -21,19 +57,18 @@ SCRIPTS=(
 )
 
 for s in "${SCRIPTS[@]}"; do
-  if [ -f "$ROOT/scripts/$s" ]; then
-    chmod +x "$ROOT/scripts/$s"
-    ln -sf "$ROOT/scripts/$s" "$BIN_DIR/$s"
+  if [ -f "$OPT_DIR/current/scripts/$s" ]; then
+    ln -sf "$OPT_DIR/current/scripts/$s" "$BIN_DIR/$s"
   fi
 done
 
-echo "Linked ${#SCRIPTS[@]} Condenser CLIs into $BIN_DIR"
+echo "Installed immutable Condenser release $REL_DIR -> $OPT_DIR/current (${#SCRIPTS[@]} CLIs in $BIN_DIR)"
 
 if [ "${1:-}" = "--systemd" ]; then
   UNIT_DIR="${HOME}/.config/systemd/user"
   mkdir -p "$UNIT_DIR"
-  sed "s|@CONDENSER_ROOT@|$ROOT|g" "$ROOT/contrib/condenserd.service" > "$UNIT_DIR/condenserd.service"
+  sed "s|@CONDENSER_RELEASE@|$OPT_DIR/current|g" "$ROOT/contrib/condenserd.service" > "$UNIT_DIR/condenserd.service"
   systemctl --user daemon-reload
   systemctl --user enable --now condenserd.service
-  echo "Installed and started condenserd.service"
+  echo "Installed and started condenserd.service (bound to $OPT_DIR/current)"
 fi

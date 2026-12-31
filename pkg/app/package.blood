@@ -7,7 +7,10 @@ Package {
         Dep { name: "condenser.semantic" }
         Dep { name: "condenser.index" }
         Dep { name: "condenser.decision" }
-        Dep { name: "condenser.adapters", caps: [.Clock, .Fs, .Process, .Stdio] }
+        Dep { name: "condenser.config", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "condenser.media", caps: [.Clock, .Env, .Fs, .Process, .Stdio] }
+        Dep { name: "condenser.tools", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "condenser.adapters", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "condenser.views" }
         Dep { name: "ui", allow_ffi: true }
         Dep { name: "ui.app", allow_ffi: true }

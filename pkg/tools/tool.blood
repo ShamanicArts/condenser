@@ -1,0 +1,914 @@
+namespace condenser.tools
+
+// ---------------------------------------------------------------------------
+// Condenser Pure-Blood Machine Toolkit (Zero Python)
+// Replaces condenser-tool: fast whole-machine discovery + WM/desktop actuators.
+// ---------------------------------------------------------------------------
+
+pub fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("$s\n")? }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 { b.push_byte(92u8); b.push_byte(34u8) }
+        else if c == 92u8 { b.push_byte(92u8); b.push_byte(92u8) }
+        else if c == 10u8 { b.push_byte(92u8); b.push_byte(110u8) }
+        else if c == 13u8 { b.push_byte(92u8); b.push_byte(114u8) }
+        else if c == 9u8 { b.push_byte(92u8); b.push_byte(116u8) }
+        else if c >= 32u8 { b.push_byte(c) }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let esc = s.replace("'", "'\\''")
+    "'$esc'"
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let opt: Option<str> = try { std.sys.Fs.read_text(path)? }
+    move opt
+}
+
+pub fn read_bytes_opt(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_regular_bounded(path, max_bytes)? }) is .Ok(b) {
+        return .Some(b.view_of().to_vec())
+    }
+    .None
+}
+
+pub fn run_cmd(bin: str, args: [str], timeout_ms: u64) -> (i32, str, str) needs { std.sys.Process } {
+    let argv: Vec<str> = ["CONDENSER_IN_HOST=1", bin.clone()]
+    let i: u64 = 0u64
+    while i < args.len() {
+        argv.push(args[i].clone())
+        i += 1u64
+    }
+    let c = std.sys.Command {
+        program: "env",
+        args: move argv,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+pub fn run_sh(cmd: str, timeout_ms: u64) -> (i32, str, str) needs { std.sys.Process } {
+    let wrapped = "export CONDENSER_IN_HOST=1; $cmd"
+    let args: Vec<str> = ["-lc", move wrapped]
+    let c = std.sys.Command {
+        program: "bash",
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1_000_000u64,
+    }
+    if (try { std.sys.Process.run_status(c)? }) is .Ok(out) {
+        let rc: i32 = match out.status { .Code { code } => code.to_i32(), _ => 1 }
+        return (rc, move out.stdout, move out.stderr)
+    }
+    (1, "", "")
+}
+
+pub fn spawn_detached_sh(cmd: str) needs { std.sys.Process } {
+    let wrapped = "export CONDENSER_IN_HOST=1; nohup bash -lc ${shell_quote(cmd)} >/dev/null 2>&1 </dev/null &"
+    let _ = run_sh(wrapped, 2000u64)
+}
+
+pub fn which_exists(bin: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [bin.clone()]
+    let (rc, _, _) = run_cmd("which", args.view_of(), 1500u64)
+    rc == 0
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(path)? }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return path[0u64..(i - 1u64)].clone()
+        }
+        i -= 1u64
+    }
+    "."
+}
+
+pub fn basename(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        if path.byte(i - 1u64) == 47u8 {
+            return path[i..path.len()].clone()
+        }
+        i -= 1u64
+    }
+    path.clone()
+}
+
+pub fn ext_lower(path: str) -> str {
+    let bn = basename(path)
+    let i = bn.len()
+    while i > 0u64 {
+        if bn.byte(i - 1u64) == 46u8 {
+            let sub = bn[(i - 1u64)..bn.len()].clone()
+            return lower_ascii(sub)
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+pub fn self_bin_or(home: str, fallback_script: str) -> str needs { std.sys.Fs } {
+    if (try { std.sys.Fs.read_link("/proc/self/exe")? }) is .Ok(exe) {
+        if !exe.is_empty() && exe.starts_with("/") { return move exe }
+    }
+    "$home/.local/bin/$fallback_script"
+}
+
+pub fn contains_word_boundary(hay_lo: str, word_lo: str) -> bool {
+    if word_lo.is_empty() || word_lo.len() > hay_lo.len() { return false }
+    let n = hay_lo.len()
+    let m = word_lo.len()
+    let i: u64 = 0u64
+    while i + m <= n {
+        if hay_lo[i..(i + m)] == word_lo {
+            let left_ok = i == 0u64 || !is_alnum(hay_lo.byte(i - 1u64))
+            let right_ok = (i + m) == n || !is_alnum(hay_lo.byte(i + m))
+            if left_ok && right_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Authoritative shared destructive-goal policy (used identically by MCP and background CUA).
+pub fn is_dangerous_goal(goal: str) -> bool {
+    let lo = lower_ascii(goal)
+    let verbs: Vec<str> = [
+        "delete", "remove", "rm", "shred", "mkfs", "dd", "wipe", "wipefs",
+        "format", "nuke", "kill", "pkill", "sudo", "reboot", "shutdown",
+        "poweroff", "uninstall", "purge",
+    ]
+    let i: u64 = 0u64
+    while i < verbs.len() {
+        if contains_word_boundary(lo, verbs[i]) { return true }
+        i += 1u64
+    }
+    let phrases: Vec<str> = [
+        "force push", "reset --hard", "reset -hard",
+        "transfer money", "send payment", "submit order",
+    ]
+    let pi: u64 = 0u64
+    while pi < phrases.len() {
+        if lo.contains(phrases[pi]) { return true }
+        pi += 1u64
+    }
+    false
+}
+
+fn is_stopword(w: str) -> bool {
+    match w {
+        "find" | "search" | "look" | "for" | "me" | "a" | "an" | "the" | "of" | "in" | "on" | "at"
+        | "to" | "with" | "from" | "by" | "my" | "our" | "some" | "any" | "show" | "get" | "open"
+        | "play" | "watch" | "please" | "can" | "you" | "where" | "is" | "are" | "that" | "this"
+        | "one" | "ones" | "something" | "about" | "into"
+        | "video" | "videos" | "clip" | "clips" | "file" | "files" | "image" | "images" | "photo"
+        | "audio" | "recording" | "recordings" | "log" | "development" | "testing" | "recent"
+        | "latest" | "newest" | "last" | "today" | "yesterday" => true
+        _ => false
+    }
+}
+
+fn is_ext_token(w: str) -> bool {
+    match w {
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "png" | "jpg" | "jpeg" | "webp"
+        | "wav" | "flac" | "mp3" | "ogg" | "m4a" | "pdf" | "md" | "txt" | "json" | "toml"
+        | "rs" | "py" | "ts" | "js" | "blood" => true
+        _ => false
+    }
+}
+
+fn is_valid_search_kind(k: str) -> bool {
+    k == "any" || k == "video" || k == "image" || k == "audio" || k == "doc" || k == "code"
+}
+
+fn ext_matches_kind(ext: str, kind: str) -> bool {
+    if kind == "any" { return true }
+    if kind == "video" { return ext == ".mp4" || ext == ".mkv" || ext == ".webm" || ext == ".mov" || ext == ".avi" || ext == ".m4v" }
+    if kind == "image" { return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif" || ext == ".svg" || ext == ".avif" }
+    if kind == "audio" { return ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".ogg" || ext == ".opus" || ext == ".m4a" }
+    if kind == "doc" { return ext == ".md" || ext == ".txt" || ext == ".pdf" || ext == ".org" || ext == ".rst" || ext == ".docx" || ext == ".html" }
+    if kind == "code" { return ext == ".rs" || ext == ".blood" || ext == ".ts" || ext == ".tsx" || ext == ".js" || ext == ".mjs" || ext == ".c" || ext == ".cpp" || ext == ".h" || ext == ".go" || ext == ".lua" || ext == ".sh" }
+    true
+}
+
+fn infer_kind(query: str, explicit_kind: str) -> str {
+    if !explicit_kind.is_empty() && explicit_kind != "any" { return explicit_kind.clone() }
+    let ql = lower_ascii(query)
+    if ql.contains("video") || ql.contains("mp4") || ql.contains("mkv") || ql.contains("webm") || ql.contains("clip") || ql.contains("film") || ql.contains("reel") || ql.contains("devlog") || ql.contains("recording") || ql.contains("trailer") || ql.contains("watch") {
+        return "video"
+    }
+    if ql.contains("screenshot") || ql.contains("image") || ql.contains("picture") || ql.contains("photo") || ql.contains("png") || ql.contains("jpg") || ql.contains("jpeg") {
+        return "image"
+    }
+    if ql.contains("wav") || ql.contains("flac") || ql.contains("mp3") || ql.contains("song") || ql.contains("track") || ql.contains("stem") || ql.contains("sound") {
+        return "audio"
+    }
+    if ql.contains("markdown") || ql.contains("doc") || ql.contains("pdf") || ql.contains("readme") || ql.contains("notes") {
+        return "doc"
+    }
+    "any"
+}
+
+fn fmt_size(sz: u64) -> str {
+    if sz >= 1_073_741_824u64 {
+        let t = (sz * 10u64) / 1_073_741_824u64
+        return "${t / 10u64}.${t % 10u64} GB"
+    }
+    if sz >= 1_048_576u64 {
+        let t = (sz * 10u64) / 1_048_576u64
+        return "${t / 10u64}.${t % 10u64} MB"
+    }
+    if sz >= 1024u64 { return "${sz / 1024u64} KB" }
+    "$sz B"
+}
+
+fn fmt_age(mtime_s: i64, now_s: i64) -> str {
+    let diff = if now_s > mtime_s { now_s - mtime_s } else { 0i64 }
+    if diff < 3600i64 {
+        let m = diff / 60i64
+        return "${if m < 1i64 { 1i64 } else { m }}m ago"
+    }
+    if diff < 172800i64 { return "${diff / 3600i64}h ago" }
+    "${diff / 86400i64}d ago"
+}
+
+fn tokenize_alnum_lower(s: str) -> Vec<str> {
+    let lo = lower_ascii(s)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lo.len() {
+        while i < lo.len() && !is_alnum(lo.byte(i)) { i += 1u64 }
+        let st = i
+        while i < lo.len() && is_alnum(lo.byte(i)) { i += 1u64 }
+        if i > st { out.push(lo[st..i].clone()) }
+    }
+    move out
+}
+
+fn push_unique_str(mut v: Vec<str>, s: str) {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == s { return }
+        i += 1u64
+    }
+    v.push(s.clone())
+}
+
+fn load_search_prefs(home: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let extra_roots: Vec<str> = []
+    let excludes: Vec<str> = [
+        "node_modules", "/target/", "__pycache__", "/.git/", "/.jj/", "/vendor/",
+        "/.cache/", "/.cargo/", "/.rustup/", "/.local/share/trash/", "/private/",
+    ]
+    let cfgs: Vec<str> = ["$home/.config/condenser/config.toml", "$home/.config/condenser/actions.toml"]
+    let ci: u64 = 0u64
+    while ci < cfgs.len() {
+        if read_text_opt(cfgs[ci]) is .Some(txt) {
+            if (try { toml.parse(txt)? }) is .Ok(doc) {
+                if doc.get_table("search") is .Some(sec) {
+                    if sec.get_array("extra_roots") is .Some(arr) {
+                        let ri: u64 = 0u64
+                        while ri < arr.len() {
+                            if arr[ri] is .Str { v } {
+                                let rp = v.trim().replace("~", home)
+                                if !rp.is_empty() && (std.sys.Fs.exists(rp) ?? false) { push_unique_str(mut extra_roots, rp) }
+                            }
+                            ri += 1u64
+                        }
+                    }
+                    if sec.get_array("exclude") is .Some(arr) {
+                        let ei: u64 = 0u64
+                        while ei < arr.len() {
+                            if arr[ei] is .Str { v } {
+                                let ex = lower_ascii(v.trim())
+                                if !ex.is_empty() { push_unique_str(mut excludes, ex) }
+                            }
+                            ei += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1u64
+    }
+    (move extra_roots, move excludes)
+}
+
+fn should_skip(path: str, excludes: [str]) -> bool {
+    let lo = lower_ascii(path)
+    let i: u64 = 0u64
+    while i < excludes.len() {
+        if lo.contains(excludes[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+struct SearchHit {
+    score_x10: i64
+    mtime: i64
+    size_bytes: u64
+    path: str
+    name: str
+    dir_disp: str
+    ext: str
+    size_str: str
+    age_str: str
+}
+
+pub fn search_json(home: str, query: str, explicit_kind: str, limit: u64) -> (u8, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0_ns = std.sys.Clock.wall().ns
+    let now_s = t0_ns / 1_000_000_000i64
+    if !is_valid_search_kind(explicit_kind) {
+        return (2u8, "{\"error\":\"invalid kind: ${json_esc(explicit_kind)}\",\"valid_kinds\":[\"any\",\"video\",\"image\",\"audio\",\"doc\",\"code\"]}")
+    }
+    let raw_words = tokenize_alnum_lower(query)
+    let core: Vec<str> = []
+    let wi: u64 = 0u64
+    while wi < raw_words.len() {
+        let w = raw_words[wi]
+        if w.len() >= 2u64 && !is_stopword(w) {
+            let stem = if w.len() > 4u64 && w.ends_with("s") && !w.ends_with("ss") { w[0u64..(w.len() - 1u64)].clone() } else { w.clone() }
+            push_unique_str(mut core, stem)
+        }
+        wi += 1u64
+    }
+    if core.is_empty() {
+        let ms = (std.sys.Clock.wall().ns - t0_ns) / 1_000_000i64
+        return (0u8, "{\"query\":\"${json_esc(query)}\",\"inferred_kind\":\"${json_esc(explicit_kind)}\",\"core_terms\":[],\"elapsed_ms\":$ms,\"files\":[],\"threads\":[]}")
+    }
+    let expanded: Vec<str> = []
+    let ci: u64 = 0u64
+    while ci < core.len() { push_unique_str(mut expanded, core[ci]); ci += 1u64 }
+    let wi2: u64 = 0u64
+    while wi2 < raw_words.len() {
+        let w = raw_words[wi2]
+        if w == "devlog" { for s in ["explainer", "demo", "trailer", "teaser", "tour", "film", "reel", "cut", "review"] { push_unique_str(mut expanded, s) } }
+        else if w == "development" { for s in ["devlog", "explainer", "demo", "engine", "film", "reel", "review", "tour"] { push_unique_str(mut expanded, s) } }
+        else if w == "screen" { for s in ["screenrecording", "screenshot", "screencast", "recording"] { push_unique_str(mut expanded, s) } }
+        else if w == "recording" { for s in ["screenrecording", "capture"] { push_unique_str(mut expanded, s) } }
+        else if w == "browser" { for s in ["vivaldi", "chromium", "firefox"] { push_unique_str(mut expanded, s) } }
+        else if w == "audio" { for s in ["sound", "music", "ost", "mix", "stem", "foley"] { push_unique_str(mut expanded, s) } }
+        wi2 += 1u64
+    }
+
+    let kind = infer_kind(query, explicit_kind)
+    let (extra_roots, excludes) = load_search_prefs(home)
+    let cands: Vec<str> = []
+
+    // 1. plocate fast queries
+    if which_exists("plocate") {
+        let ext_hint = if kind == "video" { ".mp4" } else if kind == "image" { ".png" } else if kind == "audio" { ".wav" } else { "" }
+        let pqs: Vec<Vec<str>> = []
+        if core.len() >= 2u64 {
+            let q1: Vec<str> = [core[0u64].clone(), core[1u64].clone()]
+            if !ext_hint.is_empty() { q1.push(ext_hint.clone()) }
+            pqs.push(move q1)
+        }
+        let k: u64 = 0u64
+        while k < core.len() && k < 3u64 {
+            let qk: Vec<str> = [core[k].clone()]
+            if !ext_hint.is_empty() { qk.push(ext_hint.clone()) }
+            pqs.push(move qk)
+            k += 1u64
+        }
+        let qi: u64 = 0u64
+        while qi < pqs.len() {
+            if (std.sys.Clock.wall().ns - t0_ns) > 1_800_000_000i64 { break }
+            let pargs: Vec<str> = ["-i", "-l", "60"]
+            let aj: u64 = 0u64
+            while aj < pqs[qi].len() { pargs.push(pqs[qi][aj].clone()); aj += 1u64 }
+            let (_, so, _) = run_cmd("plocate", pargs.view_of(), 700u64)
+            let lns = so.lines()
+            let li: u64 = 0u64
+            while li < lns.len() {
+                let p = lns[li].trim()
+                if !p.is_empty() && !should_skip(p, excludes.view_of()) && (p.starts_with(home) || p.starts_with("/mnt/")) {
+                    push_unique_str(mut cands, p)
+                }
+                li += 1u64
+            }
+            qi += 1u64
+        }
+    }
+
+    // 2. Bounded fd across user roots
+    if which_exists("fd") {
+        let roots: Vec<(str, str)> = [
+            ("$home/Downloads", "2"), ("$home/Videos", "3"), ("$home/Pictures", "3"),
+            ("$home/Documents", "3"), ("$home/Desktop", "2"), ("$home/dev", "3"), ("$home/Projects", "3"),
+        ]
+        let ri: u64 = 0u64
+        while ri < extra_roots.len() { roots.push((extra_roots[ri].clone(), "3")); ri += 1u64 }
+        let pat = ""
+        let ei: u64 = 0u64
+        let pat_n: u64 = 0u64
+        while ei < expanded.len() && pat_n < 12u64 {
+            if expanded[ei].len() >= 3u64 {
+                if !pat.is_empty() { pat = "$pat|" }
+                pat = "${pat}${expanded[ei]}"
+                pat_n += 1u64
+            }
+            ei += 1u64
+        }
+        let regex = if pat.is_empty() { "." } else { "($pat)" }
+        let rj: u64 = 0u64
+        while rj < roots.len() {
+            if (std.sys.Clock.wall().ns - t0_ns) > 2_200_000_000i64 { break }
+            let root_p = roots[rj].0
+            let depth_s = roots[rj].1
+            if std.sys.Fs.exists(root_p) ?? false {
+                let fargs: Vec<str> = ["--type", "f", "--max-depth", depth_s.clone(), "-i", "--max-results", "40"]
+                if kind == "video" { for e in ["mp4", "mkv", "webm", "mov"] { fargs.push("-e"); fargs.push(e.clone()) } }
+                else if kind == "image" { for e in ["png", "jpg", "jpeg", "webp", "gif", "svg"] { fargs.push("-e"); fargs.push(e.clone()) } }
+                else if kind == "audio" { for e in ["wav", "flac", "mp3", "ogg", "opus", "m4a"] { fargs.push("-e"); fargs.push(e.clone()) } }
+                else if kind == "doc" { for e in ["md", "txt", "pdf", "html"] { fargs.push("-e"); fargs.push(e.clone()) } }
+                fargs.push(regex.clone())
+                fargs.push(root_p.clone())
+                let (_, so, _) = run_cmd("fd", fargs.view_of(), 400u64)
+                let lns = so.lines()
+                let li: u64 = 0u64
+                while li < lns.len() {
+                    let p = lns[li].trim()
+                    if !p.is_empty() && !should_skip(p, excludes.view_of()) { push_unique_str(mut cands, p) }
+                    li += 1u64
+                }
+            }
+            rj += 1u64
+        }
+    }
+
+    let want_recent = false
+    let rwi: u64 = 0u64
+    while rwi < raw_words.len() {
+        let w = raw_words[rwi]
+        if w == "recent" || w == "latest" || w == "newest" || w == "today" || w == "yesterday" || w == "last" { want_recent = true; break }
+        rwi += 1u64
+    }
+    let name_core: Vec<str> = []
+    let nci: u64 = 0u64
+    while nci < core.len() {
+        if !is_ext_token(core[nci]) { name_core.push(core[nci].clone()) }
+        nci += 1u64
+    }
+    if name_core.is_empty() {
+        let ncj: u64 = 0u64
+        while ncj < core.len() { name_core.push(core[ncj].clone()); ncj += 1u64 }
+    }
+
+    let hits: Vec<SearchHit> = []
+    let ci2: u64 = 0u64
+    while ci2 < cands.len() {
+        let p = cands[ci2]
+        let ext = ext_lower(p)
+        if !ext_matches_kind(ext, kind) { ci2 += 1u64; continue }
+        let st = match (try { std.sys.Fs.stat(p)? }) {
+            .Ok(s) => s
+            .Err(_) => { ci2 += 1u64; continue }
+        }
+        if st.kind != .File || st.len < 1024u64 { ci2 += 1u64; continue }
+        let bn = basename(p)
+        let bn_lo = lower_ascii(bn)
+        let p_lo = lower_ascii(p)
+        let score: f64 = 0.0f64
+        let matched_core: u64 = 0u64
+        let k: u64 = 0u64
+        while k < name_core.len() {
+            if bn_lo.contains(name_core[k]) { score += 45.0f64; matched_core += 1u64 }
+            else if p_lo.contains(name_core[k]) { score += 24.0f64; matched_core += 1u64 }
+            k += 1u64
+        }
+        if matched_core < 1u64 || score < 24.0f64 { ci2 += 1u64; continue }
+        if matched_core >= 2u64 { score += 35.0f64 * (matched_core - 1u64).to_f64() }
+        if p.contains("/Downloads/") || p.contains("/Videos/") { score += 18.0f64 }
+        let mtime_s = st.modified.ns / 1_000_000_000i64
+        let age_days = if now_s > mtime_s { (now_s - mtime_s).to_f64() / 86400.0f64 } else { 0.0f64 }
+        let half_life = if want_recent { 7.0f64 } else { 21.0f64 }
+        let rec_bonus = (if want_recent { 48.0f64 } else { 20.0f64 }) / (1.0f64 + (age_days / half_life))
+        score += rec_bonus
+        let score_x10 = (score * 10.0f64).to_i64()
+
+        // Deduplicate by basename keeping highest score
+        let replaced = false
+        let skip_dup = false
+        let hi: u64 = 0u64
+        while hi < hits.len() {
+            if lower_ascii(hits[hi].name) == bn_lo {
+                if hits[hi].score_x10 >= score_x10 { skip_dup = true }
+                else {
+                    hits[hi] = SearchHit {
+                        score_x10, mtime: mtime_s, size_bytes: st.len, path: p.clone(), name: bn.clone(),
+                        dir_disp: parent_dir(p).replace(home, "~"),
+                        ext: if ext.len() > 1u64 { ext[1u64..ext.len()].clone() } else { "" },
+                        size_str: fmt_size(st.len), age_str: fmt_age(mtime_s, now_s),
+                    }
+                    replaced = true
+                }
+                break
+            }
+            hi += 1u64
+        }
+        if !skip_dup && !replaced {
+            hits.push(SearchHit {
+                score_x10, mtime: mtime_s, size_bytes: st.len, path: p.clone(), name: move bn,
+                dir_disp: parent_dir(p).replace(home, "~"),
+                ext: if ext.len() > 1u64 { ext[1u64..ext.len()].clone() } else { "" },
+                size_str: fmt_size(st.len), age_str: fmt_age(mtime_s, now_s),
+            })
+        }
+        ci2 += 1u64
+    }
+
+    // Sort descending by (score_x10, mtime)
+    let a: u64 = 1u64
+    while a < hits.len() {
+        let b = a
+        while b > 0u64 && (hits[b].score_x10 > hits[b - 1u64].score_x10 || (hits[b].score_x10 == hits[b - 1u64].score_x10 && hits[b].mtime > hits[b - 1u64].mtime)) {
+            let tmp = SearchHit {
+                score_x10: hits[b].score_x10, mtime: hits[b].mtime, size_bytes: hits[b].size_bytes,
+                path: hits[b].path.clone(), name: hits[b].name.clone(), dir_disp: hits[b].dir_disp.clone(),
+                ext: hits[b].ext.clone(), size_str: hits[b].size_str.clone(), age_str: hits[b].age_str.clone(),
+            }
+            hits[b] = SearchHit {
+                score_x10: hits[b - 1u64].score_x10, mtime: hits[b - 1u64].mtime, size_bytes: hits[b - 1u64].size_bytes,
+                path: hits[b - 1u64].path.clone(), name: hits[b - 1u64].name.clone(), dir_disp: hits[b - 1u64].dir_disp.clone(),
+                ext: hits[b - 1u64].ext.clone(), size_str: hits[b - 1u64].size_str.clone(), age_str: hits[b - 1u64].age_str.clone(),
+            }
+            hits[b - 1u64] = move tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+
+    let core_s = "["
+    let cti: u64 = 0u64
+    while cti < core.len() {
+        if cti > 0u64 { core_s = "$core_s," }
+        core_s = "${core_s}\"${json_esc(core[cti])}\""
+        cti += 1u64
+    }
+    core_s = "$core_s]"
+
+    let files_s = "["
+    let fi: u64 = 0u64
+    let lim = if hits.len() < limit { hits.len() } else { limit }
+    while fi < lim {
+        if fi > 0u64 { files_s = "$files_s," }
+        let h = hits[fi]
+        let sc_w = h.score_x10 / 10i64
+        let sc_f = (h.score_x10 % 10i64).abs()
+        files_s = "${files_s}{\"score\":${sc_w}.${sc_f},\"path\":\"${json_esc(h.path)}\",\"name\":\"${json_esc(h.name)}\",\"dir\":\"${json_esc(h.dir_disp)}\",\"ext\":\"${json_esc(h.ext)}\",\"size\":\"${json_esc(h.size_str)}\",\"size_bytes\":${h.size_bytes},\"age\":\"${json_esc(h.age_str)}\",\"mtime\":${h.mtime}}"
+        fi += 1u64
+    }
+    files_s = "$files_s]"
+    let ms = (std.sys.Clock.wall().ns - t0_ns) / 1_000_000i64
+    (0u8, "{\"query\":\"${json_esc(query)}\",\"inferred_kind\":\"${json_esc(kind)}\",\"core_terms\":$core_s,\"elapsed_ms\":$ms,\"files\":$files_s,\"threads\":[]}")
+}
+
+pub struct WindowInfo {
+    pub address: str
+    pub class_name: str
+    pub initial_class: str
+    pub title: str
+    pub workspace: str
+    pub focus_id: i64
+}
+
+pub fn list_windows(home: str) -> Vec<WindowInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let repo_root = condenser.config.resolve_repo_root(home)
+    let cfg = condenser.config.load_all(home, repo_root, false)
+    let adapter = cfg.wm_adapter.clone()
+    if adapter.is_empty() || adapter == "auto" {
+        if std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") is .Some(_) { adapter = "hyprland-lua" }
+        else if std.sys.Env.var_non_empty("SWAYSOCK") is .Some(_) { adapter = "sway" }
+        else if std.sys.Env.var_non_empty("NIRI_SOCKET") is .Some(_) { adapter = "niri" }
+        else { adapter = "hyprland" }
+    }
+    let raw = if !cfg.wm_list_cmd.is_empty() {
+        let (_, so, _) = run_sh(cfg.wm_list_cmd, 2000u64)
+        move so
+    } else if adapter == "niri" {
+        let args: Vec<str> = ["msg", "-j", "windows"]
+        let (_, so, _) = run_cmd("niri", args.view_of(), 2000u64)
+        move so
+    } else if adapter == "sway" {
+        let args: Vec<str> = ["-t", "get_tree"]
+        let (_, so, _) = run_cmd("swaymsg", args.view_of(), 2000u64)
+        move so
+    } else {
+        let args: Vec<str> = ["clients", "-j"]
+        let (_, so, _) = run_cmd("hyprctl", args.view_of(), 2000u64)
+        move so
+    }
+    let out: Vec<WindowInfo> = []
+    if raw.trim().is_empty() { return move out }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if (try { cur.index(i)? }) is .Ok(el) {
+            let hidden = (try { el.field("hidden")?.as_bool()? } catch { _ => false })
+            let mapped = (try { el.field("mapped")?.as_bool()? } catch { _ => true })
+            if !hidden && mapped {
+                let addr = (try { el.field("address")?.as_str()? } catch { _ => "" })
+                if addr.is_empty() {
+                    let aid_u = (try { el.field("id")?.as_u64()? } catch { _ => 0u64 })
+                    if aid_u > 0u64 { addr = "$aid_u" }
+                }
+                let cls = (try { el.field("class")?.as_str()? } catch { _ => "" })
+                if cls.is_empty() { cls = (try { el.field("app_id")?.as_str()? } catch { _ => "" }) }
+                let icls = (try { el.field("initialClass")?.as_str()? } catch { _ => "" })
+                if cls.is_empty() { cls = icls.clone() }
+                let ttl = (try { el.field("title")?.as_str()? } catch { _ => "" })
+                let ws = (try { el.field("workspace")?.field("name")?.as_str()? } catch { _ => "" })
+                if ws.is_empty() {
+                    let ws_u = (try { el.field("workspace")?.field("id")?.as_i64()? } catch { _ => -999i64 })
+                    if ws_u != -999i64 { ws = "$ws_u" }
+                }
+                if ws.is_empty() {
+                    let ws2 = (try { el.field("workspace_id")?.as_u64()? } catch { _ => 0u64 })
+                    if ws2 > 0u64 { ws = "$ws2" }
+                }
+                let fhid = (try { el.field("focusHistoryID")?.as_i64()? } catch { _ => 99i64 })
+                let is_foc = (try { el.field("is_focused")?.as_bool()? } catch { _ => false })
+                let fid = if is_foc { 0i64 } else { fhid }
+                if !addr.is_empty() {
+                    out.push(WindowInfo {
+                        address: move addr, class_name: move cls, initial_class: move icls,
+                        title: move ttl, workspace: move ws, focus_id: fid,
+                    })
+                }
+            }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    // Sort ascending by focus_id
+    let a: u64 = 1u64
+    while a < out.len() {
+        let b = a
+        while b > 0u64 && out[b].focus_id < out[b - 1u64].focus_id {
+            let tmp = WindowInfo {
+                address: out[b].address.clone(), class_name: out[b].class_name.clone(),
+                initial_class: out[b].initial_class.clone(), title: out[b].title.clone(),
+                workspace: out[b].workspace.clone(), focus_id: out[b].focus_id,
+            }
+            out[b] = WindowInfo {
+                address: out[b - 1u64].address.clone(), class_name: out[b - 1u64].class_name.clone(),
+                initial_class: out[b - 1u64].initial_class.clone(), title: out[b - 1u64].title.clone(),
+                workspace: out[b - 1u64].workspace.clone(), focus_id: out[b - 1u64].focus_id,
+            }
+            out[b - 1u64] = move tmp
+            b -= 1u64
+        }
+        a += 1u64
+    }
+    move out
+}
+
+pub fn windows_json(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wins = list_windows(home)
+    let out = "["
+    let i: u64 = 0u64
+    let lim = if wins.len() < 20u64 { wins.len() } else { 20u64 }
+    while i < lim {
+        if i > 0u64 { out = "$out," }
+        let w = wins[i]
+        out = "${out}{\"address\":\"${json_esc(w.address)}\",\"class\":\"${json_esc(w.class_name)}\",\"initialClass\":\"${json_esc(w.initial_class)}\",\"title\":\"${json_esc(w.title)}\",\"workspace\":\"${json_esc(w.workspace)}\",\"focusHistoryID\":${w.focus_id}}"
+        i += 1u64
+    }
+    "$out]"
+}
+
+pub fn context_json(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wins = list_windows(home)
+    let active_s = "{}"
+    if !wins.is_empty() && wins[0u64].focus_id == 0i64 {
+        let w0 = wins[0u64]
+        active_s = "{\"class\":\"${json_esc(w0.class_name)}\",\"title\":\"${json_esc(w0.title)}\",\"workspace\":\"${json_esc(w0.workspace)}\"}"
+    }
+    let open_s = "["
+    let i: u64 = 0u64
+    let lim = if wins.len() < 15u64 { wins.len() } else { 15u64 }
+    while i < lim {
+        if i > 0u64 { open_s = "$open_s," }
+        let w = wins[i]
+        let t = if w.title.len() > 60u64 { w.title[0u64..60u64].clone() } else { w.title.clone() }
+        open_s = "${open_s}\"${json_esc(w.class_name)} (${json_esc(w.workspace)}): ${json_esc(t)}\""
+        i += 1u64
+    }
+    open_s = "$open_s]"
+    let cargs: Vec<str> = ["--no-newline"]
+    let (_, clip_raw, _) = run_cmd("wl-paste", cargs.view_of(), 500u64)
+    let clip = if clip_raw.len() > 240u64 { clip_raw[0u64..240u64].clone() } else { move clip_raw }
+    "{\"active_window\":$active_s,\"open_windows\":$open_s,\"clipboard_preview\":\"${json_esc(clip)}\"}"
+}
+
+pub fn focus_window_json(home: str, target_raw: str) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let target = target_raw.trim()
+    let key = lower_ascii(target)
+    if key.starts_with("address:") { key = key[8u64..key.len()].clone() }
+    if key.is_empty() { return (1u8, "{\"ok\":false,\"error\":\"Missing window target\"}") }
+    let repo_root = condenser.config.resolve_repo_root(home)
+    let cfg = condenser.config.load_all(home, repo_root, false)
+    let adapter = cfg.wm_adapter.clone()
+    if adapter.is_empty() || adapter == "auto" {
+        if std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") is .Some(_) { adapter = "hyprland-lua" }
+        else if std.sys.Env.var_non_empty("SWAYSOCK") is .Some(_) { adapter = "sway" }
+        else if std.sys.Env.var_non_empty("NIRI_SOCKET") is .Some(_) { adapter = "niri" }
+        else { adapter = "hyprland" }
+    }
+    let wins = list_windows(home)
+    let found: Option<WindowInfo> = .None
+    let i: u64 = 0u64
+    while i < wins.len() {
+        let w = wins[i]
+        if lower_ascii(w.address) == key || lower_ascii(w.class_name) == key || lower_ascii(w.initial_class) == key {
+            found = .Some(WindowInfo {
+                address: w.address.clone(), class_name: w.class_name.clone(), initial_class: w.initial_class.clone(),
+                title: w.title.clone(), workspace: w.workspace.clone(), focus_id: w.focus_id,
+            })
+            break
+        }
+        i += 1u64
+    }
+    if found is .None {
+        let j: u64 = 0u64
+        while j < wins.len() {
+            let w = wins[j]
+            if lower_ascii(w.class_name).contains(key) || lower_ascii(w.title).contains(key) {
+                found = .Some(WindowInfo {
+                    address: w.address.clone(), class_name: w.class_name.clone(), initial_class: w.initial_class.clone(),
+                    title: w.title.clone(), workspace: w.workspace.clone(), focus_id: w.focus_id,
+                })
+                break
+            }
+            j += 1u64
+        }
+    }
+    let win = match move found {
+        .Some(w) => move w
+        .None => return (1u8, "{\"ok\":false,\"error\":\"No matching window for ${json_esc(target)}\"}")
+    }
+    let out_s = ""
+    let ok = false
+    if !cfg.wm_focus_cmd.is_empty() {
+        let sc = cfg.wm_focus_cmd
+            .replace("{address}", shell_quote(win.address))
+            .replace("{id}", shell_quote(win.address))
+            .replace("{target}", shell_quote(target))
+        let (rc, so, _) = run_sh(sc, 2000u64)
+        ok = rc == 0
+        out_s = so.trim().clone()
+    } else if adapter == "sway" {
+        let sargs: Vec<str> = ["[con_id=${win.address}]", "focus"]
+        let (rc, so, _) = run_cmd("swaymsg", sargs.view_of(), 2000u64)
+        ok = rc == 0; out_s = so.trim().clone()
+    } else if adapter == "niri" {
+        let nargs: Vec<str> = ["msg", "action", "focus-window", "--id", win.address.clone()]
+        let (rc, so, _) = run_cmd("niri", nargs.view_of(), 2000u64)
+        ok = rc == 0; out_s = so.trim().clone()
+    } else {
+        if adapter == "hyprland-lua" {
+            let lua = "hl.dsp.focus({ window = \"address:${win.address}\" })"
+            let hargs: Vec<str> = ["dispatch", move lua]
+            let (rc, so, se) = run_cmd("hyprctl", hargs.view_of(), 2000u64)
+            let comb = lower_ascii(if !so.trim().is_empty() { so.trim().clone() } else { se.trim().clone() })
+            if rc == 0 && (comb.is_empty() || comb == "ok") {
+                ok = true; out_s = so.trim().clone()
+            }
+        }
+        if !ok {
+            let hargs2: Vec<str> = ["dispatch", "focuswindow", "address:${win.address}"]
+            let (rc, so, _) = run_cmd("hyprctl", hargs2.view_of(), 2000u64)
+            let trimmed = so.trim().clone()
+            ok = rc == 0 && (trimmed.is_empty() || lower_ascii(trimmed) == "ok")
+            out_s = move trimmed
+        }
+    }
+    if !ok {
+        return (1u8, "{\"ok\":false,\"error\":\"${json_esc(out_s)}\"}")
+    }
+    (0u8, "{\"ok\":true,\"address\":\"${json_esc(win.address)}\",\"class\":\"${json_esc(win.class_name)}\",\"title\":\"${json_esc(win.title)}\",\"workspace\":\"${json_esc(win.workspace)}\",\"out\":\"${json_esc(out_s)}\"}")
+}
+
+pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() {
+        let _ = try { std.sys.Stdio.write_err_bytes("usage: condenser tool <search|context|windows|play|open|reveal|focus|copy|toast> ...\n")? }
+        return 2u8
+    }
+    let sub = args[0u64]
+    if sub == "search" {
+        let kind = "any"
+        let limit: u64 = 12u64
+        let query = ""
+        let past_dd = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if !past_dd && a == "--" { past_dd = true; i += 1u64; continue }
+            if !past_dd && a == "--kind" && i + 1u64 < args.len() { kind = args[i + 1u64].clone(); i += 2u64; continue }
+            if !past_dd && a.starts_with("--kind=") { kind = a[7u64..a.len()].clone(); i += 1u64; continue }
+            if !past_dd && a == "--limit" && i + 1u64 < args.len() { limit = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 12u64 }); i += 2u64; continue }
+            if !past_dd && a.starts_with("--limit=") { limit = (try { std.num.parse_u64(a[8u64..a.len()])? } catch { _ => 12u64 }); i += 1u64; continue }
+            if query.is_empty() { query = a.clone() } else { query = "$query $a" }
+            i += 1u64
+        }
+        let (rc, out) = search_json(home, query, kind, limit)
+        println(out)
+        return rc
+    }
+    if sub == "windows" {
+        println(windows_json(home))
+        return 0u8
+    }
+    if sub == "context" {
+        println(context_json(home))
+        return 0u8
+    }
+    if sub == "play" {
+        if args.len() < 2u64 { return 2u8 }
+        let p = args[1u64]
+        spawn_detached_sh("mpv --force-window=yes ${shell_quote(p)}")
+        println("{\"ok\":true,\"played\":\"${json_esc(p)}\"}")
+        return 0u8
+    }
+    if sub == "open" {
+        if args.len() < 2u64 { return 2u8 }
+        let p = args[1u64]
+        spawn_detached_sh("xdg-open ${shell_quote(p)}")
+        println("{\"ok\":true,\"opened\":\"${json_esc(p)}\"}")
+        return 0u8
+    }
+    if sub == "reveal" {
+        if args.len() < 2u64 { return 2u8 }
+        let p = args[1u64]
+        let is_dir = match (try { std.sys.Fs.stat(p)? }) { .Ok(st) => st.kind == .Dir, .Err(_) => false }
+        let d = if is_dir { p.clone() } else { parent_dir(p) }
+        spawn_detached_sh("xdg-open ${shell_quote(d)}")
+        println("{\"ok\":true,\"revealed\":\"${json_esc(d)}\"}")
+        return 0u8
+    }
+    if sub == "focus" {
+        if args.len() < 2u64 { return 2u8 }
+        let (rc, out) = focus_window_json(home, args[1u64])
+        println(out)
+        return rc
+    }
+    if sub == "copy" {
+        if args.len() < 2u64 { return 2u8 }
+        let txt = args[1u64]
+        let _ = run_sh("printf '%s' ${shell_quote(txt)} | wl-copy", 2000u64)
+        println("{\"ok\":true,\"chars\":${txt.len()}}")
+        return 0u8
+    }
+    if sub == "toast" {
+        if args.len() < 3u64 { return 2u8 }
+        let nargs: Vec<str> = ["-a", "Condenser", "-t", "3200", args[1u64].clone(), args[2u64].clone()]
+        let _ = run_cmd("notify-send", nargs.view_of(), 2000u64)
+        println("{\"ok\":true}")
+        return 0u8
+    }
+    2u8
+}

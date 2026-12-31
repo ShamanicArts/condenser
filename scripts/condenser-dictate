@@ -34,24 +34,20 @@ if [ -s "$VOCAB_FILE" ]; then
   VOCAB_TXT="$(cat "$VOCAB_FILE")"
 fi
 
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 voice_cmd() {
-  python3 - "$0" "$1" "$WAV_FILE" "$VOCAB_TXT" <<'PYTHON'
-from pathlib import Path
-import re, shlex, sys, tomllib
-
-script, key, wav, vocab = sys.argv[1:]
-cfg = Path.home() / ".config/condenser"
-command = "pw-record --rate 16000 --channels 1 --format s16 {wav}" if key == "record_cmd" else ""
-for path in (cfg / "config.toml", cfg / "actions.toml",
-             Path(script).resolve().parents[1] / "actions/default.toml"):
-    if path.is_file():
-        voice = tomllib.loads(path.read_text()).get("voice", {})
-        if key in voice:
-            command = voice[key]
-            break
-values = dict(file=wav, wav=wav, mime="audio/wav", vocab=vocab)
-print(re.sub(r"{(file|wav|mime|vocab)}", lambda m: shlex.quote(values[m[1]]), command))
-PYTHON
+  local bin="$ROOT/target/condenser"
+  if [ -x "$bin" ]; then
+    (
+      . "$ROOT/scripts/_lib_env.sh"
+      _condenser_setup_env "$ROOT"
+      "$bin" actions voice-cmd "$1" "$WAV_FILE" "$VOCAB_TXT"
+    )
+  elif [ "$1" = "record_cmd" ]; then
+    printf "pw-record --rate 16000 --channels 1 --format s16 '%s'\n" "${WAV_FILE//\'/\'\\\'\'}"
+  else
+    printf "auto\n"
+  fi
 }
 
 if [ "$ACTION" = "start" ]; then

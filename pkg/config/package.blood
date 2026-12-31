@@ -1,0 +1,7 @@
+Package {
+    name: "condenser.config"
+    deps: [
+        Dep { name: "condenser.contract" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}
