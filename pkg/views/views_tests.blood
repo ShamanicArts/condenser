@@ -344,9 +344,18 @@ test "Elephant prefix modes (:emoji, :gen, ;gif, >cmd, @web, $clip, .files, /mod
     assert sbar.query == ";"
     let _ = apply_msg(mut sbar, .CycleHomeDeck(1))
     assert command_bar_only(sbar)
-    // Down arrow on flat bar also expands Bento cleanly
+    // Down arrow AND Tab on flat bar both expand Bento Home cleanly (Clipboard right + Pinned strip bottom)
     let _ = apply_msg(mut sbar, .MoveSelection(1))
     assert bento_is_active(sbar)
+    let sbar_tab = sample_app_state(false)
+    sbar_tab.snap.ui.bento_home = true
+    assert command_bar_only(sbar_tab)
+    let _ = apply_msg(mut sbar_tab, .FocusNextSlot)
+    assert bento_is_active(sbar_tab) && sbar_tab.split_tab == 0u8 && sbar_tab.bento_zone == 0u8
+    let _ = apply_msg(mut sbar_tab, .FocusNextSlot)
+    assert sbar_tab.bento_zone == 1u8
+    let _ = apply_msg(mut sbar_tab, .FocusNextSlot)
+    assert sbar_tab.bento_zone == 2u8
 
     // Scrollable GIF grid: 12 items (3 rows x 4 cols) scrolls scroll_row to 1 on row 2
     sbar.gif_query = "scroll"

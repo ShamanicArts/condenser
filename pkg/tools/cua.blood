@@ -48,13 +48,10 @@ fn is_cua_killed(home: str, started_ns: i64) -> bool needs { std.sys.Fs } {
     false
 }
 
-fn check_app_grant(home: str, app_key: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
-    let gp = "$home/.cache/condenser/app-grants.json"
-    let raw = match read_text_opt(gp) { .Some(s) => move s, .None => return (false, "none") }
-    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
-    let k = lower_ascii(app_key)
-    let entry = match (try { cur.field(k)? }) { .Ok(e) => e, .Err(_) => return (false, "none") }
+fn check_grant_entry(cur: std.json.Cursor, key: str) -> (bool, str) needs { std.sys.Clock } {
+    let entry = match (try { cur.field(key)? }) { .Ok(e) => e, .Err(_) => return (false, "none") }
     let scope = (try { entry.field("scope")?.as_str()? } catch { _ => "" })
+    if scope == "unrestricted" { return (true, "unrestricted") }
     if scope == "always" { return (true, "always") }
     if scope == "session" {
         let exp = (try { entry.field("expires_at")?.as_f64()? } catch { _ => 0.0f64 })
@@ -71,6 +68,15 @@ fn check_app_grant(home: str, app_key: str) -> (bool, str) needs { std.sys.Fs, s
     (false, "none")
 }
 
+fn check_app_grant(home: str, app_key: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let gp = "$home/.cache/condenser/app-grants.json"
+    let raw = match read_text_opt(gp) { .Some(s) => move s, .None => return (false, "none") }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let (wild_ok, wild_scope) = check_grant_entry(cur, "*")
+    if wild_ok { return (true, move wild_scope) }
+    check_grant_entry(cur, lower_ascii(app_key))
+}
+
 fn set_app_grant(home: str, app_key: str, scope: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let cdir = "$home/.cache/condenser"
     ensure_dir(cdir)
@@ -82,6 +88,8 @@ fn set_app_grant(home: str, app_key: str, scope: str) needs { std.sys.Fs, std.sy
     let exp_s = now_s + 21_600i64
     let jq_prog = if scope == "deny" {
         "del(.[$$k])"
+    } else if scope == "unrestricted" {
+        ".[$$k] = {\"scope\":\"unrestricted\",\"granted_at\":$now_s}"
     } else if scope == "always" {
         ".[$$k] = {\"scope\":\"always\",\"granted_at\":$now_s}"
     } else if scope == "session" {
@@ -339,6 +347,7 @@ fn prompt_grant_card(home: str, win: CuaTargetWin, goal: str, max_steps: u64, ex
         "{\"op\":\"control\",\"label\":\"Allow once\",\"value\":\"Single task\",\"pct\":\"0\",\"active\":\"1\",\"muted\":\"0\",\"tone\":\"accent\",\"select\":\"${json_esc("$pfx --grant $sa once --resume $sj")}\"}",
         "{\"op\":\"control\",\"label\":\"Allow for 6 hours\",\"value\":\"${json_esc(win.app_name)}\",\"pct\":\"0\",\"active\":\"0\",\"muted\":\"0\",\"tone\":\"ok\",\"select\":\"${json_esc("$pfx --grant $sa session --resume $sj")}\"}",
         "{\"op\":\"control\",\"label\":\"Always allow ${json_esc(win.app_name)}\",\"value\":\"Saved locally\",\"pct\":\"0\",\"active\":\"0\",\"muted\":\"0\",\"tone\":\"warn\",\"select\":\"${json_esc("$pfx --grant $sa always --resume $sj")}\"}",
+        "{\"op\":\"control\",\"label\":\"Allow all apps (unrestricted)\",\"value\":\"Full CUA · no prompts\",\"pct\":\"0\",\"active\":\"0\",\"muted\":\"0\",\"tone\":\"danger\",\"select\":\"${json_esc("$pfx --grant '*' unrestricted --resume $sj")}\"}",
         "{\"op\":\"done\",\"toast\":\"\"}",
     ]
     push_cua_widget(home, ops.view_of())
@@ -367,7 +376,9 @@ fn append_trajectory(home: str, line: str) needs { std.sys.Fs } {
 
 fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
-    if is_dangerous_goal(goal) {
+    let (wild_ok, wild_scope) = check_app_grant(home, "*")
+    let is_unrestricted = wild_ok && wild_scope == "unrestricted"
+    if !is_unrestricted && is_dangerous_goal(goal) {
         cua_log(home, "BLOCKED_DANGEROUS goal=$goal")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
         let ops: Vec<str> = [
@@ -484,7 +495,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             if dry_run { println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}") }
             break
         }
-        if akind == "ask" || is_dangerous_goal("$akind $txt_a $reason") {
+        if akind == "ask" || (!is_unrestricted && is_dangerous_goal("$akind $txt_a $reason")) {
             let q = (try { acur.field("question")?.as_str()? } catch { _ => "" })
             let msg = if !q.is_empty() { move q } else { "Refused potentially destructive action: $act_raw" }
             let ops: Vec<str> = [

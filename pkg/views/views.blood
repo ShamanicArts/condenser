@@ -3715,6 +3715,14 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Ac
             .None
         }
         .FocusNextSlot => {
+            if command_bar_only(s) && s.snap.ui.bento_home {
+                s.home_expanded = true
+                s.bento_zone = 0u8
+                s.bento_ix = 0u64
+                s.scroll_row = 0u64
+                refresh_visible(mut s)
+                return .None
+            }
             if bento_is_active(s) {
                 let vis = visible_indices(s)
                 let (left, right, widgets) = bento_panes(s, vis.view_of())
