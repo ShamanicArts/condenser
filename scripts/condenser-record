@@ -7,6 +7,7 @@
 #
 # Usage: condenser-record <start|stop|status|cancel> [--no-audio]
 set -euo pipefail
+export PATH="$HOME/.local/bin:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:${PATH:-}"
 
 ACTION="${1:-status}"
 shift || true
@@ -64,8 +65,36 @@ json_esc() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'
 }
 
+refresh_bar_indicator() {
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    omarchy-shell -q omarchy.indicators refresh >/dev/null 2>&1 || true
+  fi
+}
+
+play_chime() {
+  local freq="$1"
+  if command -v ffmpeg >/dev/null 2>&1 && command -v pw-play >/dev/null 2>&1; then
+    nohup bash -c "ffmpeg -v error -f lavfi -i 'sine=frequency=${freq}:duration=0.08' -af 'afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.03' -f wav - 2>/dev/null | pw-play --volume 0.22 - >/dev/null 2>&1" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
 notify_user() {
-  command -v notify-send >/dev/null 2>&1 && notify-send -a "Condenser" -t 3200 "$1" "$2" >/dev/null 2>&1 || true
+  local title="$1"
+  local body="$2"
+  local img="${3:-}"
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    if [ -n "$img" ] && [ -s "$img" ]; then
+      omarchy-notification-send "$title" "$body" -t 6000 --image "$img" >/dev/null 2>&1 || true
+    else
+      omarchy-notification-send "$title" "$body" -t 4500 >/dev/null 2>&1 || true
+    fi
+  elif command -v notify-send >/dev/null 2>&1; then
+    if [ -n "$img" ] && [ -s "$img" ]; then
+      notify-send -a "Condenser" -t 6000 -i "$img" "$title" "$body" >/dev/null 2>&1 || true
+    else
+      notify-send -a "Condenser" -t 4500 "$title" "$body" >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 start_focus_watcher() {
@@ -77,34 +106,35 @@ start_focus_watcher() {
 
   local sig="${HYPRLAND_INSTANCE_SIGNATURE:-}"
   local sock2="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/${sig}/.socket2.sock"
-  (
-    if [ -n "$sig" ] && [ -S "$sock2" ] && command -v socat >/dev/null 2>&1; then
+  setsid bash -c '
+    start_ms="$1"; out_tsv="$2"; state_f="$3"; sock2="$4"; focused_init="$5"
+    if [ -n "$sock2" ] && [ -S "$sock2" ] && command -v socat >/dev/null 2>&1; then
       socat -U - "UNIX-CONNECT:$sock2" 2>/dev/null | while IFS= read -r ev; do
+        [ -f "$state_f" ] || exit 0
         case "$ev" in
           focusedmon\>\>*)
-            local rest="${ev#focusedmon>>}"
-            local mon="${rest%%,*}"
-            local now_ms=$(( $(date +%s%3N) - start_ms ))
+            rest="${ev#focusedmon>>}"
+            mon="${rest%%,*}"
+            now_ms=$(( $(date +%s%3N) - start_ms ))
             [ "$now_ms" -lt 0 ] && now_ms=0
-            printf '%d\t%s\n' "$now_ms" "$mon" >> "$out_tsv"
+            printf "%d\t%s\n" "$now_ms" "$mon" >> "$out_tsv"
             ;;
         esac
       done
     else
-      local prev="$focused_init"
-      while true; do
+      prev="$focused_init"
+      while [ -f "$state_f" ]; do
         sleep 0.25
-        local cur
-        cur="$(hyprctl monitors -j 2>/dev/null | jq -r 'first(.[] | select(.focused == true) | .name) // ""' 2>/dev/null || true)"
+        cur="$(hyprctl monitors -j 2>/dev/null | jq -r "first(.[] | select(.focused == true) | .name) // \"\"" 2>/dev/null || true)"
         if [ -n "$cur" ] && [ "$cur" != "$prev" ]; then
-          local now_ms=$(( $(date +%s%3N) - start_ms ))
+          now_ms=$(( $(date +%s%3N) - start_ms ))
           [ "$now_ms" -lt 0 ] && now_ms=0
-          printf '%d\t%s\n' "$now_ms" "$cur" >> "$out_tsv"
+          printf "%d\t%s\n" "$now_ms" "$cur" >> "$out_tsv"
           prev="$cur"
         fi
       done
     fi
-  ) </dev/null >/dev/null 2>&1 &
+  ' _ "$start_ms" "$out_tsv" "$STATE_FILE" "$sock2" "$focused_init" </dev/null >/dev/null 2>&1 &
   echo "$!"
 }
 
@@ -169,18 +199,20 @@ do_start() {
     ticks=$((ticks + 1))
   done
 
-  local watch_pid
-  watch_pid="$(start_focus_watcher "$start_ms" "$TIMELINE_FILE")"
-
   cat > "$STATE_FILE" <<EOF
 START_MS=$start_ms
 RAW_DIR='$raw_dir'
 FINAL_MP4='$final_mp4'
-WATCH_PID=$watch_pid
+WATCH_PID=0
 MON_COUNT=$idx
 EOF
+  local watch_pid
+  watch_pid="$(start_focus_watcher "$start_ms" "$TIMELINE_FILE")"
+  sed -i "s/^WATCH_PID=0$/WATCH_PID=$watch_pid/" "$STATE_FILE"
 
-  notify_user "Condenser Demo Recording" "Recording $idx monitor(s) with automatic focus cuts..."
+  refresh_bar_indicator
+  play_chime 880
+  notify_user "● Recording Demo ($idx monitors)" "Following focus across monitors + capturing voice & desktop audio. Say \"Stop recording\" when done."
   printf '{"ok":true,"recording":true,"monitors":[%s],"output":"%s"}\n' "$mon_json" "$(json_esc "$final_mp4")"
 }
 
@@ -192,7 +224,8 @@ do_stop() {
   # shellcheck disable=SC1090
   . "$STATE_FILE"
 
-  if [ -n "${WATCH_PID:-}" ]; then
+  if [ -n "${WATCH_PID:-}" ] && [ "${WATCH_PID:-0}" -gt 1 ]; then
+    kill -TERM -- "-$WATCH_PID" 2>/dev/null || true
     kill -TERM "$WATCH_PID" 2>/dev/null || true
     pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
   fi
@@ -212,6 +245,9 @@ do_stop() {
     done < "$PIDS_FILE"
   fi
   rm -f "$PIDS_FILE"
+  refresh_bar_indicator
+  play_chime 587
+  notify_user "Finalizing Demo…" "Cutting monitors following focus and normalizing audio."
 
   local raw0="$RAW_DIR/mon_0.mp4"
   if [ ! -s "$raw0" ]; then
@@ -338,10 +374,12 @@ do_stop() {
   local final_dur
   final_dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$FINAL_MP4" 2>/dev/null || echo "$dur")"
   local cuts=$(( seg_count > 0 ? seg_count - 1 : 0 ))
+  local thumb="$CACHE_DIR/last-thumb.png"
+  ffmpeg -y -loglevel error -ss 0.2 -i "$FINAL_MP4" -vframes 1 -vf "scale='min(320,iw)':-2" "$thumb" 2>/dev/null || rm -f "$thumb"
   local res_json
   res_json="$(printf '{"ok":true,"path":"%s","duration_s":%.1f,"cuts":%d,"copied_to_clipboard":true}\n' "$(json_esc "$FINAL_MP4")" "${final_dur:-0}" "$cuts")"
   printf '%s\n' "$res_json" > "$LAST_FILE"
-  notify_user "Demo Saved & Copied" "$(printf '%.1fs · %d focus cut(s) — Ctrl+V to paste in chat' "${final_dur:-0}" "$cuts")"
+  notify_user "Demo Saved & Copied to Clipboard" "$(printf '%.1fs · %d focus cut(s) — press Ctrl+V in chat to attach' "${final_dur:-0}" "$cuts")" "$thumb"
   printf '%s\n' "$res_json"
 }
 
@@ -349,13 +387,17 @@ do_cancel() {
   if [ -f "$STATE_FILE" ]; then
     # shellcheck disable=SC1090
     . "$STATE_FILE"
-    [ -n "${WATCH_PID:-}" ] && kill -TERM "$WATCH_PID" 2>/dev/null || true
+    if [ -n "${WATCH_PID:-}" ] && [ "${WATCH_PID:-0}" -gt 1 ]; then
+      kill -TERM -- "-$WATCH_PID" 2>/dev/null || true
+      kill -TERM "$WATCH_PID" 2>/dev/null || true
+    fi
     if [ -f "$PIDS_FILE" ]; then
       while read -r pid; do
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
       done < "$PIDS_FILE"
     fi
     rm -rf "${RAW_DIR:-}" "$STATE_FILE" "$PIDS_FILE"
+    refresh_bar_indicator
   fi
   printf '{"ok":true,"cancelled":true}\n'
 }
