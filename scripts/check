@@ -61,6 +61,7 @@ bash -n \
   "$ROOT/scripts/condenser-mcp" \
   "$ROOT/scripts/condenser-preview" \
   "$ROOT/scripts/condenser-tool" \
+  "$ROOT/scripts/condenser-voice-call" \
   "$ROOT/scripts/condenserctl" \
   "$ROOT/scripts/run-condenser" \
   "$ROOT/scripts/sync-ui.sh" \

@@ -22,6 +22,10 @@ mkdir -p "$STAGE_DIR/target" "$STAGE_DIR/scripts" "$STAGE_DIR/actions" "$STAGE_D
 
 cp -a "$ROOT/target/condenser" "$STAGE_DIR/target/condenser"
 chmod 755 "$STAGE_DIR/target/condenser"
+if [ -x "$ROOT/target/condenser-rtc" ]; then
+  cp -a "$ROOT/target/condenser-rtc" "$STAGE_DIR/target/condenser-rtc"
+  chmod 755 "$STAGE_DIR/target/condenser-rtc"
+fi
 cp -a "$ROOT/scripts/." "$STAGE_DIR/scripts/"
 chmod +x "$STAGE_DIR/scripts/"* 2>/dev/null || true
 cp -a "$ROOT/actions/." "$STAGE_DIR/actions/"
@@ -53,6 +57,7 @@ SCRIPTS=(
   condenser-mcp
   condenser-preview
   condenser-tool
+  condenser-voice-call
   run-condenser
 )
 

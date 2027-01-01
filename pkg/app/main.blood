@@ -464,6 +464,8 @@ pub fn main() -> u8 {
                 return condenser.tools.mcp_cli(home)
             } else if sub == "cua-bg" {
                 return condenser.tools.cua_cli(home, rest.view_of())
+            } else if sub == "voice-call" {
+                return condenser.tools.voice_call_cli(home, rest.view_of())
             } else if sub == "reflect" {
                 return condenser.tools.reflect_cli(home, rest.view_of())
             } else if sub == "voice-eval" {
@@ -1106,7 +1108,15 @@ pub fn main() -> u8 {
                                         visible = false
                                     } else if cmd == "voice" || cmd == "voice-live" {
                                         let want_live = cmd == "voice-live" || s.snap.voice.mode == "continuous"
-                                        if s.voice_state == 1u8 {
+                                        if s.voice_force_mode == 4u8 && visible {
+                                            // Hang up live Codex Realtime call on second hotkey press
+                                            condenser.adapters.stop_voice_call(s.home)
+                                            s.voice_continuous = false
+                                            s.voice_force_mode = 0u8
+                                            s.voice_state = 0u8
+                                            s.toast = ""
+                                            if is_daemon { visible = false; s.layout = .Minimal }
+                                        } else if s.voice_state == 1u8 {
                                             if s.voice_continuous {
                                                 // Dismiss persistent continuous pill cleanly on 2nd press
                                                 s.voice_continuous = false
@@ -1244,7 +1254,23 @@ pub fn main() -> u8 {
                                     s.toast = if fm == 1u8 { "Copy…" } else if fm == 4u8 { "Live · Talk…" } else if fm == 2u8 { "Live · Act…" } else { "" }
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)
                                     s.voice_state = 2u8
-                                } else if fm == 2u8 || fm == 4u8 {
+                                } else if fm == 4u8 {
+                                    if s.voice_force_mode == 4u8 {
+                                        condenser.adapters.stop_voice_call(s.home)
+                                        s.voice_force_mode = 0u8
+                                        s.voice_continuous = false
+                                        s.voice_state = 0u8
+                                        s.toast = ""
+                                        if is_daemon { visible = false; s.layout = .Minimal }
+                                    } else {
+                                        let _ = condenser.adapters.cancel_voice_dictation(s.home)
+                                        s.voice_force_mode = 4u8
+                                        s.voice_continuous = true
+                                        s.voice_state = 1u8
+                                        s.toast = "Connecting realtime voice…"
+                                        condenser.adapters.start_voice_call(s.home, "")
+                                    }
+                                } else if fm == 2u8 {
                                     if s.voice_force_mode == fm && s.voice_continuous {
                                         s.voice_force_mode = 0u8
                                         s.voice_continuous = false
@@ -1252,7 +1278,7 @@ pub fn main() -> u8 {
                                     } else {
                                         s.voice_force_mode = fm
                                         s.voice_continuous = true
-                                        s.toast = if fm == 4u8 { "Live · Talk — speak naturally" } else { "Live · speak commands" }
+                                        s.toast = "Live · speak commands"
                                     }
                                 } else {
                                     s.voice_force_mode = if s.voice_force_mode == fm { 0u8 } else { fm }
@@ -1260,25 +1286,37 @@ pub fn main() -> u8 {
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .TickVoiceWave {
-                                // Half-duplex echo gate: while Condenser TTS is speaking, pause mic capture so we NEVER transcribe our own voice!
-                                if s.voice_continuous && s.layout == .VoicePill && condenser.adapters.is_tts_speaking(s.home) {
-                                    if s.voice_state == 1u8 {
-                                        let _ = condenser.adapters.cancel_voice_dictation(s.home)
-                                        s.voice_state = 0u8
-                                        s.voice_heard_speech = false
-                                        s.voice_speech_ticks = 0u64
-                                        s.voice_silence_ticks = 0u64
+                                // Full-duplex Codex Realtime v3 call mode: animate waveform + live captions directly from condenser-rtc!
+                                if s.voice_force_mode == 4u8 && s.layout == .VoicePill && visible {
+                                    let (c_act, c_conn, c_st, c_lvl, c_cap) = condenser.adapters.read_voice_call_state(s.home)
+                                    let next_bars: Vec<u64> = []
+                                    let bi: u64 = 1u64
+                                    while bi < s.voice_bars.len() {
+                                        next_bars.push(s.voice_bars[bi])
+                                        bi += 1u64
                                     }
-                                    if s.toast != "Speaking…" { s.toast = "Speaking…" }
-                                    if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
-                                } else if s.voice_continuous && s.layout == .VoicePill && visible && s.voice_state == 0u8 && !condenser.adapters.is_tts_speaking(s.home) {
-                                    // TTS finished -> re-arm mic cleanly for the next spoken turn!
-                                    s.voice_heard_speech = false
-                                    s.voice_speech_ticks = 0u64
-                                    s.voice_silence_ticks = 0u64
-                                    let _ = condenser.adapters.start_voice_dictation(s.home)
-                                    s.voice_state = 1u8
-                                    if s.toast == "Speaking…" { s.toast = "" }
+                                    while next_bars.len() < 27u64 { next_bars.push(8u64) }
+                                    next_bars.push(c_lvl)
+                                    s.voice_bars = move next_bars
+                                    if !c_cap.is_empty() {
+                                        s.toast = if c_cap.len() > 68u64 { "${c_cap[0u64..c_cap.floor_char_boundary(68u64)]}…" } else { c_cap.clone() }
+                                    } else if c_st == "working" {
+                                        s.toast = "Working on desktop…"
+                                    } else if c_st == "speaking" {
+                                        s.toast = "Speaking…"
+                                    } else if c_st == "listening" {
+                                        s.toast = "Listening…"
+                                    } else if c_conn {
+                                        s.toast = "Live · Codex Realtime"
+                                    } else if c_act {
+                                        s.toast = "Connecting realtime voice…"
+                                    } else if c_st == "closed" && s.toast != "Connecting realtime voice…" {
+                                        s.voice_force_mode = 0u8
+                                        s.voice_continuous = false
+                                        s.voice_state = 0u8
+                                        s.toast = ""
+                                        if is_daemon { visible = false; s.layout = .Minimal }
+                                    }
                                     if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                                 } else if s.voice_state == 1u8 {
                                     let lvl = condenser.adapters.sample_voice_level(s.home)
@@ -1392,15 +1430,17 @@ pub fn main() -> u8 {
                                             let want_enter_talk = norm_stop == "talk to me" || norm_stop == "chat mode"
                                                 || norm_stop == "talk mode" || norm_stop == "voice chat"
                                                 || norm_stop == "conversation mode" || norm_stop == "lets talk"
-                                                || norm_stop == "let us talk"
+                                                || norm_stop == "let us talk" || norm_stop == "start a call"
+                                                || norm_stop == "voice call" || norm_stop == "call mode"
+                                                || norm_stop == "enter call" || norm_stop == "start call"
                                             let want_enter_act = norm_stop == "act mode" || norm_stop == "command mode"
                                                 || norm_stop == "control mode" || norm_stop == "condenser mode"
                                                 || norm_stop == "open command mode" || norm_stop == "start command mode"
                                                 || norm_stop == "computer mode" || norm_stop == "enter command mode"
                                                 || norm_stop == "turn on command mode" || norm_stop == "live act"
-                                            let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode"
+                                            let want_enter_call = norm_stop == "live mode"
                                                 || norm_stop == "open live mode" || norm_stop == "start live mode"
-                                                || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
+                                                || norm_stop == "continuous mode" || norm_stop == "stay open"
                                                 || norm_stop == "auto mode"
                                             let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up"
                                                 || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop"
@@ -1409,10 +1449,12 @@ pub fn main() -> u8 {
                                                 || norm_stop == "exit" || norm_stop == "cancel" || norm_stop == "exit command mode"
                                                 || norm_stop == "turn off command mode")
                                             if want_enter_talk {
+                                                let _ = condenser.adapters.cancel_voice_dictation(s.home)
                                                 s.voice_continuous = true
                                                 s.voice_force_mode = 4u8
-                                                s.toast = "Live · Talk — I'm listening"
-                                                condenser.adapters.speak_confirm_prompt("I'm listening.")
+                                                s.voice_state = 1u8
+                                                s.toast = "Connecting realtime voice…"
+                                                condenser.adapters.start_voice_call(s.home, "")
                                             } else if want_enter_act {
                                                 s.voice_continuous = true
                                                 s.voice_force_mode = 2u8
@@ -1422,36 +1464,11 @@ pub fn main() -> u8 {
                                                 if norm_stop == "auto mode" { s.voice_force_mode = 0u8 }
                                                 s.toast = "Live command mode"
                                             } else if want_exit_call {
+                                                if s.voice_force_mode == 4u8 { condenser.adapters.stop_voice_call(s.home) }
                                                 s.voice_continuous = false
                                                 s.voice_force_mode = 0u8
                                                 s.toast = ""
                                                 if is_daemon { visible = false; s.layout = .Minimal }
-                                            } else if force_mode == 4u8 {
-                                                // Conversational Talk Mode: fast Gear-0 focus runs silently, everything else speaks back through unified AgentPort + MCP!
-                                                let talk_dec = condenser.decision.decide_voice(
-                                                    clean_txt, is_q, 0u8, s.index, s.blink, s.sem_router,
-                                                    s.snap.items.view_of(), s.snap.aliases.view_of(),
-                                                    s.snap.configured_actions.view_of(), s.snap.grammars.view_of(),
-                                                    s.now_ts, s.brain_global, s.brain_query,
-                                                )
-                                                if talk_dec.verdict == .AutoExecute && (talk_dec.matched_action is .Some(tmact)) && tmact.kind == .FocusWindow {
-                                                    let foc_app = if talk_dec.matched_item_ix is .Some(bix) && bix < s.snap.items.len() {
-                                                        s.snap.items[bix].subtitle.clone()
-                                                    } else {
-                                                        talk_dec.target_text.clone()
-                                                    }
-                                                    condenser.adapters.record_cua_last_target(s.home, foc_app, talk_dec.target_text)
-                                                    condenser.adapters.record_voice_outcome(s.home, clean_txt, foc_app, true)
-                                                    let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, tmact, s.slot_bar.slots.view_of())
-                                                    s.toast = "Focused $foc_app"
-                                                } else {
-                                                    let cands_t = collect_top_candidates(s, clean_txt)
-                                                    let _ = condenser.adapters.write_handoff_packet(
-                                                        s.home, "voice_talk", clean_txt, "Talk", "reversible", 100u64, "talk_mode", cands_t.view_of(),
-                                                    )
-                                                    condenser.adapters.start_talk_turn(s.home, clean_txt)
-                                                    s.toast = "Thinking…"
-                                                }
                                             } else {
                                             let eff_fmode = if force_mode == 2u8 && s.voice_continuous { 3u8 } else { force_mode }
                                             let dec = condenser.decision.decide_voice(
@@ -1961,7 +1978,9 @@ pub fn main() -> u8 {
                                 } else {
                                     s.last_esc_ns = esc_now
                                 }
-                                if s.voice_state == 1u8 {
+                                if s.voice_force_mode == 4u8 {
+                                    condenser.adapters.stop_voice_call(s.home)
+                                } else if s.voice_state == 1u8 {
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)
                                 }
                                 s.voice_state = 0u8

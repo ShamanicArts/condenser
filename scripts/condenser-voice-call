@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+. "$ROOT/scripts/_lib_env.sh"
+_condenser_setup_env "$ROOT"
+exec "$ROOT/target/condenser" voice-call "$@"

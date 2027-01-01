@@ -2688,27 +2688,46 @@ pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs,
     let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
 }
 
-/// Dispatches a conversational Talk-mode turn (`condenser cua-bg --talk`) through the unified warm AgentPort.
-pub fn start_talk_turn(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
-    let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
-    let su = utterance.replace("'", "'\\''")
-    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --talk '$su'")
+/// Starts a native full-duplex Codex Realtime v3 voice call (`condenser voice-call start`).
+pub fn start_voice_call(home: str, initial_say: str) needs { std.sys.Fs, std.sys.Process } {
+    let pfx = self_sub_cmd(home, "voice-call", "condenser-voice-call")
+    let clean = initial_say.replace("'", "'\\''")
+    if clean.is_empty() {
+        let _ = run_detached("CONDENSER_IN_HOST=1 $pfx start")
+    } else {
+        let _ = run_detached("CONDENSER_IN_HOST=1 $pfx start --say '$clean'")
+    }
 }
 
-/// Returns true while Condenser TTS is actively speaking (with a 20s stale-lock guard) so live mic VAD never hears itself!
-pub fn is_tts_speaking(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let p = "$home/.cache/condenser/tts-speaking.lock"
-    let raw = match (try { std.sys.Fs.read_regular_bounded(p, 128u64)? }) {
+/// Stops any active Codex Realtime v3 voice call cleanly.
+pub fn stop_voice_call(home: str) needs { std.sys.Fs, std.sys.Process } {
+    let pfx = self_sub_cmd(home, "voice-call", "condenser-voice-call")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx stop")
+}
+
+/// Reads live Codex Realtime v3 call telemetry from `~/.cache/condenser/voice-call-state.json`.
+/// Returns `(active, connected, state, level, caption)`.
+pub fn read_voice_call_state(home: str) -> (bool, bool, str, u64, str) needs { std.sys.Fs, std.sys.Clock } {
+    let p = "$home/.cache/condenser/voice-call-state.json"
+    let raw = match (try { std.sys.Fs.read_regular_bounded(p, 8192u64)? }) {
         .Ok(b) => (b.to_str() ?? "").trim().clone()
-        .Err(_) => return false
+        .Err(_) => return (false, false, "closed", 6u64, "")
     }
-    let ts = (try { std.num.parse_i64(raw)? } catch { _ => 0i64 })
+    if raw.is_empty() { return (false, false, "closed", 6u64, "") }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let active = (try { cur.field("active")?.as_bool()? } catch { _ => false })
+    let connected = (try { cur.field("connected")?.as_bool()? } catch { _ => false })
+    let st = (try { cur.field("state")?.as_str()? } catch { _ => "closed" }).trim().clone()
+    let lin = (try { cur.field("level_in")?.as_u64()? } catch { _ => 6u64 })
+    let lout = (try { cur.field("level_out")?.as_u64()? } catch { _ => 6u64 })
+    let cap = (try { cur.field("caption")?.as_str()? } catch { _ => "" }).trim().clone()
+    let ts = (try { cur.field("ts")?.as_i64()? } catch { _ => 0i64 })
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
-    if ts > 0i64 && (now_s - ts) > 20i64 {
-        let _ = try { std.sys.Fs.remove(p)? }
-        return false
+    if active && ts > 0i64 && (now_s - ts) > 15i64 {
+        return (false, false, "closed", 6u64, "")
     }
-    true
+    let lvl = if lout > lin { lout } else { lin }
+    (active, connected, st, if lvl < 6u64 { 6u64 } else if lvl > 100u64 { 100u64 } else { lvl }, cap)
 }
 
 /// Reads the live 1-line CUA progress status (`~/.cache/condenser/cua-status.txt`) if updated within 12s.
@@ -2880,7 +2899,7 @@ pub fn learn_confirm_word(home: str, phrase: str) -> str needs { std.sys.Fs, std
     move w
 }
 
-/// Quiet non-blocking spoken confirmation prompt via local Kokoro TTS if running (silent no-op otherwise).
+/// Non-blocking spoken prompt routed through Condenser's VoiceCallPort (Codex Realtime v3 / optional user speak_cmd).
 pub fn speak_confirm_prompt(phrase: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
     let pfx = self_sub_cmd(home, "tool", "condenser-tool")

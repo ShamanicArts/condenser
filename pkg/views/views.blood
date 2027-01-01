@@ -2517,12 +2517,12 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
         if has_confirm {
             "Confirm?"
         } else if s.voice_continuous {
-            if s.voice_force_mode == 4u8 { "Live · Talk" }
+            if s.voice_force_mode == 4u8 { "Live · Call" }
             else if s.voice_force_mode == 2u8 { "Live · Act" }
             else if s.voice_force_mode == 1u8 { "Live · Copy" }
             else { "Live" }
         } else if s.voice_force_mode == 4u8 {
-            "Talk"
+            "Call"
         } else if s.voice_force_mode == 2u8 {
             "Act"
         } else if s.voice_force_mode == 1u8 {
@@ -2569,14 +2569,14 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
                 "Say \"yes\" · \"no\""
             } else if s.voice_continuous {
                 if s.voice_force_mode == 4u8 {
-                    "Talk · speak naturally · \"done\""
+                    "Call · speak naturally · \"hang up\""
                 } else if s.voice_force_mode == 2u8 {
                     "Speak commands · \"done\" or ^Super+M"
                 } else {
                     "Live · \"done\" or ^Super+M"
                 }
             } else if s.voice_force_mode == 4u8 {
-                "Talk · stays open · ↵"
+                "Call · V or Esc to hang up"
             } else if s.voice_force_mode == 2u8 {
                 "Act · stays open · ↵"
             } else if s.voice_force_mode == 1u8 {

@@ -655,13 +655,16 @@ fn clear_slow_voice_watchdog(home: str, started_ns: i64) needs { std.sys.Fs } {
 
 /// Unified Gear-2 & Conversational Talk dispatcher: hands complete live desktop context + handoff.json
 /// to ONE warm AgentPort session equipped with `condenser` MCP (deterministic tools + GUI + `condenser_speak`).
-fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider_arg: str, model_arg: str, dry_run: bool, force_danger: bool, talk_mode: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider_arg: str, model_arg: str, dry_run: bool, force_danger: bool, talk_mode: bool, from_call: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     if !force_danger && is_dangerous_goal(goal) {
         cua_log(home, "BLOCKED_DANGEROUS goal=$goal")
         cua_write_status(home, "Blocked destructive request")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
-        if !dry_run { speak_text(home, "Blocked destructive request. Please confirm first.") }
+        if !dry_run {
+            if from_call { let _ = voice_call_context(home, "Blocked destructive request: $goal. Ask the user to confirm.") }
+            speak_text(home, "Blocked destructive request. Please confirm first.")
+        }
         if dry_run { println("{\"ok\":false,\"blocked\":\"destructive\",\"goal\":\"${json_esc(goal)}\"}") }
         return
     }
@@ -769,7 +772,10 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
 
     if job_ok {
         cua_write_status(home, if talk_mode { summary.clone() } else { "Done: $summary" })
-        if !speak_out.is_empty() {
+        if from_call {
+            let _ = voice_call_context(home, "Desktop task completed for '$goal': $summary")
+            speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { summary.clone() })
+        } else if !speak_out.is_empty() {
             speak_text(home, speak_out)
         } else if talk_mode {
             speak_text(home, summary)
@@ -777,6 +783,9 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         cua_toast("Condenser", summary, "2800")
     } else {
         cua_write_status(home, "Failed: $summary")
+        if from_call {
+            let _ = voice_call_context(home, "Desktop task failed for '$goal': $summary")
+        }
         speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { "Hit a snag: $summary" })
         cua_toast("Condenser (Failed)", summary, "3400")
         fire_dev_fail_hook(home, goal, summary, "provider=${turn.provider} model=${turn.model} elapsed_ms=$elapsed_ms\nraw=${clean}\nerr=${turn.error}")
@@ -792,6 +801,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let dry_run = false
     let force_danger = false
     let talk_mode = false
+    let from_call = false
     let kill_flag = false
     let i: u64 = 0u64
     while i < args.len() {
@@ -800,6 +810,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         else if a == "--dry-run" { dry_run = true; i += 1u64 }
         else if a == "--force" { force_danger = true; i += 1u64 }
         else if a == "--talk" { talk_mode = true; i += 1u64 }
+        else if a == "--from-call" { from_call = true; i += 1u64 }
         else if a == "--window" && i + 1u64 < args.len() { explicit_win = args[i + 1u64].clone(); i += 2u64 }
         else if a == "--max-steps" && i + 1u64 < args.len() { max_steps = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 8u64 }); i += 2u64 }
         else if a == "--provider" && i + 1u64 < args.len() { provider_arg = args[i + 1u64].clone(); i += 2u64 }
@@ -817,6 +828,6 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         return 0u8
     }
     if goal.trim().is_empty() { return 0u8 }
-    run_cua_job(home, goal.trim(), explicit_win, max_steps, provider_arg, model_arg, dry_run, force_danger, talk_mode)
+    run_cua_job(home, goal.trim(), explicit_win, max_steps, provider_arg, model_arg, dry_run, force_danger, talk_mode, from_call)
     0u8
 }
