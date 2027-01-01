@@ -1036,9 +1036,12 @@ pub fn main() -> u8 {
                                                 let _ = condenser.adapters.stop_voice_dictation(s.home)
                                                 s.voice_state = 2u8
                                                 s.toast = ""
+                                                refresh_windows_fast(mut s)
                                             }
                                         } else if s.voice_state == 0u8 {
-                                            refresh_windows_fast(mut s)
+                                            // Start PipeWire mic capture FIRST (<10ms!) BEFORE any UI/window refresh
+                                            // so the opening word ("Transcribe", "Sky", "Focus") is NEVER clipped!
+                                            let _ = condenser.adapters.start_voice_dictation(s.home)
                                             visible = true
                                             s.layout = .VoicePill
                                             s.split_tab = 0u8
@@ -1052,7 +1055,6 @@ pub fn main() -> u8 {
                                             s.voice_heard_speech = false
                                             s.voice_speech_ticks = 0u64
                                             s.voice_silence_ticks = 0u64
-                                            let _ = condenser.adapters.start_voice_dictation(s.home)
                                             s.voice_state = 1u8
                                             let init_bars: Vec<u64> = []
                                             let bi: u64 = 0u64

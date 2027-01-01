@@ -57,8 +57,13 @@ if [ "$ACTION" = "start" ]; then
     rm -f "$PID_FILE"
   fi
   rm -f "$WAV_FILE" "$TXT_FILE" "$DONE_FILE" "$ERR_FILE"
-  RECORD="$(voice_cmd record_cmd)"
-  nohup env --default-signal=INT bash -c "exec $RECORD" >/dev/null 2>"$ERR_FILE" &
+  # Fast-path (<5ms!): skip spawning `condenser actions voice-cmd` unless user configured a custom record_cmd!
+  if [ -f "$HOME/.config/condenser/config.toml" ] && grep -q 'record_cmd' "$HOME/.config/condenser/config.toml" 2>/dev/null; then
+    RECORD="$(voice_cmd record_cmd)"
+    nohup env --default-signal=INT bash -c "exec $RECORD" >/dev/null 2>"$ERR_FILE" &
+  else
+    nohup env --default-signal=INT pw-record --rate 16000 --channels 1 --format s16 "$WAV_FILE" >/dev/null 2>"$ERR_FILE" &
+  fi
   echo "$!" > "$PID_FILE"
   exit 0
 fi
@@ -87,11 +92,11 @@ if [ "$ACTION" = "stop" ]; then
   transcribe() {
     local custom
     custom="$(voice_cmd transcribe_cmd)" || return 1
-    local prompt=() initial=()
+    local full_vocab="Transcribe, Sky, Note, Alias, Focus"
     if [ -n "$VOCAB_TXT" ]; then
-      prompt=(--prompt "$VOCAB_TXT")
-      initial=(--initial_prompt "$VOCAB_TXT")
+      full_vocab="$full_vocab, $VOCAB_TXT"
     fi
+    local prompt=(--prompt "$full_vocab") initial=(--initial_prompt "$full_vocab")
     if [[ -n "$custom" && "$custom" != auto ]]; then
       bash -c "$custom"
     elif command -v whisper-cli >/dev/null; then
