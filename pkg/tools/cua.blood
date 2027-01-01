@@ -347,6 +347,49 @@ fn cua_fuzzy_word_match(cand: str, target: str) -> u64 {
     0u64
 }
 
+fn extract_command_words_without_payload(words: [str]) -> Vec<str> {
+    // Strip free-form text payload after typing verbs ("type hello from condenser")
+    // so words inside the message body NEVER hijack window targeting!
+    // Keep any trailing "in <app>" / "into <app>" / "on <app>" target clause if present.
+    let out: Vec<str> = []
+    let cut: u64 = words.len()
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i]
+        if w == "type" || w == "typing" || w == "write" || w == "say" || w == "reply" || w == "dictate" {
+            cut = i
+            break
+        }
+        out.push(w.clone())
+        i += 1u64
+    }
+    // If the user appended "... in <app>" after the typed payload ("type hello in rustcord"),
+    // preserve only the 1-2 words right after the last "in"/"into"/"on" preposition.
+    if cut < words.len() {
+        let last_prep: Option<u64> = .None
+        let j: u64 = cut + 1u64
+        while j + 1u64 < words.len() {
+            let wj = words[j]
+            if wj == "in" || wj == "into" || wj == "on" {
+                last_prep = .Some(j)
+            }
+            j += 1u64
+        }
+        if last_prep is .Some(lp) {
+            let k: u64 = lp + 1u64
+            let taken: u64 = 0u64
+            while k < words.len() && taken < 2u64 {
+                if !is_generic_cua_noun(words[k]) {
+                    out.push(words[k].clone())
+                    taken += 1u64
+                }
+                k += 1u64
+            }
+        }
+    }
+    move out
+}
+
 fn is_generic_cua_noun(w: str) -> bool {
     w == "the" || w == "a" || w == "an" || w == "my" || w == "this" || w == "that"
         || w == "window" || w == "app" || w == "screen" || w == "desktop" || w == "button"
@@ -354,6 +397,8 @@ fn is_generic_cua_noun(w: str) -> bool {
         || w == "message" || w == "chat" || w == "search" || w == "composer" || w == "field"
         || w == "top" || w == "bottom" || w == "left" || w == "right" || w == "first"
         || w == "second" || w == "next" || w == "back" || w == "it" || w == "here" || w == "there"
+        || w == "condenser" || w == "click" || w == "scroll" || w == "focus" || w == "open"
+        || w == "send" || w == "press" || w == "enter" || w == "down" || w == "up"
 }
 
 fn extract_named_app_hint(gwords: [str]) -> str {
@@ -423,10 +468,18 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
         return .None
     }
 
-    // Pass 2: rank ALL open windows by exact, stem, learned-alias, fuzzy Levenshtein/phonetic,
-    // AND adjacent 2-word squished matches ("rust code" -> "rustcode" -> "rustcord", "russcord" -> "rustcord")!
+    // Pass 2: rank ALL open windows using ONLY command/target words (NEVER typed message payloads!)
+    // via exact, stem, learned-alias, fuzzy Levenshtein/phonetic, and adjacent 2-word squished matches.
     let gl = lower_ascii(goal)
-    let base_words = split_ascii_words(gl)
+    let all_words = split_ascii_words(gl)
+    let base_words = extract_command_words_without_payload(all_words.view_of())
+    let cmd_gl = ""
+    let cwi: u64 = 0u64
+    while cwi < base_words.len() {
+        if cwi > 0u64 { cmd_gl = "$cmd_gl " }
+        cmd_gl = "$cmd_gl${base_words[cwi]}"
+        cwi += 1u64
+    }
     let gwords: Vec<str> = []
     let bwi: u64 = 0u64
     while bwi < base_words.len() { gwords.push(base_words[bwi].clone()); bwi += 1u64 }
@@ -444,7 +497,7 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
         }
         gi += 1u64
     }
-    // Also build adjacent 2-word squished compounds from the spoken goal ("rust"+"code" -> "rustcode")
+    // Also build adjacent 2-word squished compounds from the command words ("rust"+"code" -> "rustcode")
     let pairs: Vec<str> = []
     let pi: u64 = 0u64
     while pi + 1u64 < base_words.len() {
@@ -454,6 +507,7 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
         pi += 1u64
     }
 
+    let named_hint = extract_named_app_hint(all_words.view_of())
     let best_ix2: Option<u64> = .None
     let best_sc2: u64 = 0u64
     let j2: u64 = 0u64
@@ -462,7 +516,7 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
         let al_squish = al.replace("-", "").replace("_", "").replace(".", "")
         let app_toks = split_ascii_words(al)
         let sc: u64 = 0u64
-        if al.len() >= 3u64 && gl.contains(al) { sc = 100u64 }
+        if al.len() >= 3u64 && !cmd_gl.is_empty() && cmd_gl.contains(al) { sc = 100u64 }
         let wi: u64 = 0u64
         while wi < gwords.len() {
             let gw = gwords[wi]
@@ -497,23 +551,26 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
             }
             pki += 1u64
         }
-        // Window title exact/fuzzy check (slightly lower weight than app_name so app_name wins ties)
-        let title_toks = split_ascii_words(lower_ascii(wins[j2].title))
-        let tti: u64 = 0u64
-        while tti < title_toks.len() {
-            let tt = title_toks[tti]
-            if tt.len() >= 4u64 && !is_generic_cua_noun(tt) {
-                let wi2: u64 = 0u64
-                while wi2 < gwords.len() {
-                    if !is_generic_cua_noun(gwords[wi2]) {
-                        let fm_t = cua_fuzzy_word_match(gwords[wi2], tt)
-                        let capped = if fm_t > 90u64 { 90u64 } else { fm_t }
-                        if capped > sc { sc = capped }
+        // Only match window titles when the user gave an explicit targeting verb ("focus/open/switch to ...")
+        // so unrelated words in a multi-window desktop never hijack the currently focused window!
+        if !named_hint.is_empty() {
+            let title_toks = split_ascii_words(lower_ascii(wins[j2].title))
+            let tti: u64 = 0u64
+            while tti < title_toks.len() {
+                let tt = title_toks[tti]
+                if tt.len() >= 4u64 && !is_generic_cua_noun(tt) {
+                    let wi2: u64 = 0u64
+                    while wi2 < gwords.len() {
+                        if !is_generic_cua_noun(gwords[wi2]) {
+                            let fm_t = cua_fuzzy_word_match(gwords[wi2], tt)
+                            let capped = if fm_t > 90u64 { 90u64 } else { fm_t }
+                            if capped > sc { sc = capped }
+                        }
+                        wi2 += 1u64
                     }
-                    wi2 += 1u64
                 }
+                tti += 1u64
             }
-            tti += 1u64
         }
         if sc > best_sc2 {
             best_sc2 = sc
@@ -529,14 +586,29 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
     }
 
     // FAIL CLOSED: if the user explicitly named an app ("Focus Zorgblax...") and NO window matched,
-    // NEVER silently click around inside the currently active window (like bb-desktop)!
-    let named_hint = extract_named_app_hint(base_words.view_of())
+    // NEVER silently click around inside the currently active window!
     if !named_hint.is_empty() {
         return .None
     }
 
-    // Pass 2.5 (Context Continuity): if the goal didn't name a new app, stay locked to the window
-    // Condenser most recently focused or acted on (within 120s), even across dual monitors!
+    // Pass 2.5: trust the ACTUALLY FOCUSED Hyprland window first (the user's live focus!),
+    // before falling back to cua-last-target.txt when no active window is present!
+    let apid = active_hypr_pid()
+    if apid > 0i64 {
+        let j3: u64 = 0u64
+        while j3 < wins.len() {
+            if wins[j3].pid == apid {
+                return .Some(CuaTargetWin {
+                    app_name: wins[j3].app_name.clone(), title: wins[j3].title.clone(),
+                    pid: wins[j3].pid, window_id: wins[j3].window_id, has_wid: wins[j3].has_wid,
+                })
+            }
+            j3 += 1u64
+        }
+    }
+
+    // Pass 3 (Context Continuity fallback): if Hyprland reported no active client (e.g. empty workspace),
+    // fall back to the window Condenser most recently focused or acted on (within 120s).
     let (last_app, last_ttl) = cua_load_last_target(home)
     if !last_app.is_empty() || !last_ttl.is_empty() {
         let la_lo = lower_ascii(last_app)
@@ -554,21 +626,6 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
                 })
             }
             j25 += 1u64
-        }
-    }
-
-    // Pass 3: no specific window was named and no recent focus target -> target the currently active Hyprland window
-    let apid = active_hypr_pid()
-    if apid > 0i64 {
-        let j3: u64 = 0u64
-        while j3 < wins.len() {
-            if wins[j3].pid == apid {
-                return .Some(CuaTargetWin {
-                    app_name: wins[j3].app_name.clone(), title: wins[j3].title.clone(),
-                    pid: wins[j3].pid, window_id: wins[j3].window_id, has_wid: wins[j3].has_wid,
-                })
-            }
-            j3 += 1u64
         }
     }
     .None
