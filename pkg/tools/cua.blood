@@ -635,12 +635,18 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if b64.is_empty() { b64 = (try { st_cur.field("screenshot_base64")?.as_str()? } catch { _ => "" }) }
         let tree_raw = (try { st_cur.field("tree_markdown")?.as_str()? } catch { _ => "" })
         let snap_id = (try { st_cur.field("snapshot_id")?.as_str()? } catch { _ => "" })
-        if snap_id.is_empty() { snap_id = (try { st_cur.field("capture_id")?.as_str()? } catch { _ => "" }) }
+        let cap_id = (try { st_cur.field("capture_id")?.as_str()? } catch { _ => "" })
+        let tokens_ok = !snap_id.is_empty() && snap_id.starts_with("s")
         let tree = if tree_raw.len() > 5500u64 { tree_raw[0u64..5500u64].clone() } else { move tree_raw }
         let sw = (try { st_cur.field("screenshot_width")?.as_u64()? } catch { _ => 1280u64 })
         let sh = (try { st_cur.field("screenshot_height")?.as_u64()? } catch { _ => 720u64 })
         let jpg_b64 = if !b64.is_empty() { encode_png_b64_to_jpeg_b64(b64) } else { "" }
-        let utxt = "Goal: $goal\nAttached Target Window (ALREADY FOCUSED): app=${win.app_name} title=${win.title} size=${sw}x${sh} seat=background\n$hist\nAT-SPI elements:\n$tree\nReturn ONLY the JSON action object."
+        let mode_note = if tokens_ok {
+            "AT-SPI element_token clicks are available for this window."
+        } else {
+            "IMPORTANT: AT-SPI element_token clicks are UNAVAILABLE for this window (degraded=true). You MUST use normalized [0, 1000] screenshot coordinates {\"action\":\"click\",\"x\":...,\"y\":...,\"reason\":\"...\"} or {\"action\":\"type\",\"text\":\"...\",\"x\":...,\"y\":...,\"enter\":false} — DO NOT emit click_token!"
+        }
+        let utxt = "Goal: $goal\nAttached Target Window (ALREADY FOCUSED): app=${win.app_name} title=${win.title} size=${sw}x${sh} seat=background\n$mode_note\n$hist\nAT-SPI elements:\n$tree\nReturn ONLY the JSON action object."
         let content_json = if !jpg_b64.is_empty() {
             "[{\"type\":\"text\",\"text\":\"${json_esc(utxt)}\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$jpg_b64\"}}]"
         } else {
@@ -726,24 +732,35 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             repeat_cnt = 0u64
         }
         let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"background\"${wid_kv}"
+        let cap_kv = if !cap_id.is_empty() { ",\"capture_id\":\"${json_esc(cap_id)}\"" } else { "" }
         let ex = if akind == "click_token" {
-            let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
-            let tok = if !tok_raw.is_empty() && !tok_raw.contains(":") && !snap_id.is_empty() {
-                "${snap_id}:${tok_raw}"
+            if !tokens_ok {
+                "{\"status\":\"refused\",\"refusal\":{\"message\":\"element_token unavailable on degraded window; use click with normalized x,y [0,1000] coordinates instead\"}}"
             } else {
-                move tok_raw
+                let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
+                let tok = if !tok_raw.is_empty() && !tok_raw.contains(":") {
+                    "${snap_id}:${tok_raw}"
+                } else {
+                    move tok_raw
+                }
+                cua_call(sock, "click", "{$base_kv,\"element_token\":\"${json_esc(tok)}\"}")
             }
-            cua_call(sock, "click", "{$base_kv,\"element_token\":\"${json_esc(tok)}\"}")
         } else if akind == "click" || akind == "double_click" || akind == "right_click" {
             let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
             let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
-            let xpx = ((xf * sw.to_f64()) / 1000.0f64).to_u64()
-            let ypx = ((yf * sh.to_f64()) / 1000.0f64).to_u64()
-            let tool_nm = if akind == "double_click" { "double_click" } else { "click" }
+            let cnt_kv = if akind == "double_click" { ",\"count\":2" } else { "" }
             let btn_kv = if akind == "right_click" { ",\"button\":\"right\"" } else { "" }
-            cua_call(sock, tool_nm, "{$base_kv,\"x\":$xpx,\"y\":$ypx$btn_kv}")
+            cua_call(sock, "click", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000}$cap_kv$cnt_kv$btn_kv}")
         } else if akind == "type" {
-            let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"}")
+            let has_xy = (try { acur.field("x")?.as_f64()? } is .Ok(_)) && (try { acur.field("y")?.as_f64()? } is .Ok(_))
+            let xy_kv = if has_xy {
+                let txf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
+                let tyf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
+                ",\"x\":$txf,\"y\":$tyf,\"coordinate_space\":{\"width\":1000,\"height\":1000}"
+            } else {
+                ""
+            }
+            let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"$xy_kv}")
             let do_ent = (try { acur.field("enter")?.as_bool()? } catch { _ => false })
             if do_ent && !is_cua_killed(home, started_ns) {
                 let _ = cua_call(sock, "press_key", "{$base_kv,\"key\":\"Return\"}")
@@ -761,9 +778,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
             let dx = (try { acur.field("dx")?.as_i64()? } catch { _ => 0i64 })
             let dy = (try { acur.field("dy")?.as_i64()? } catch { _ => -3i64 })
-            let xpx = ((xf * sw.to_f64()) / 1000.0f64).to_u64()
-            let ypx = ((yf * sh.to_f64()) / 1000.0f64).to_u64()
-            cua_call(sock, "scroll", "{$base_kv,\"x\":$xpx,\"y\":$ypx,\"dx\":$dx,\"dy\":$dy}")
+            cua_call(sock, "scroll", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000},\"dx\":$dx,\"dy\":$dy}")
         } else {
             "{\"blocked_unsupported_action\":\"${json_esc(akind)}\"}"
         }
@@ -773,6 +788,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if ex_err.is_empty() {
             ex_err = (try { ex_cur.field("message")?.as_str()? } catch { _ => "" })
         }
+        let ex_refusal = (try { ex_cur.field("refusal")?.field("message")?.as_str()? } catch { _ => "" })
         let ex_ok = (try { ex_cur.field("ok")?.as_bool()? } catch { _ => true })
         if !ex_ok || !ex_err.is_empty() {
             let emsg = if !ex_err.is_empty() { move ex_err } else { ex.clone() }
@@ -786,7 +802,9 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             push_cua_widget(home, ops.view_of())
             break
         }
-        if repeat_cnt >= 1u64 {
+        if !ex_refusal.is_empty() {
+            hist = "${hist}step $step: $act_raw -> REFUSED: $ex_refusal\nUse normalized [0,1000] click/type coordinates instead.\n"
+        } else if repeat_cnt >= 1u64 {
             hist = "${hist}step $step: $act_raw -> $ex\nWARNING: That exact action already ran with no change — pick a DIFFERENT element_token, click normalized x,y coordinates directly, or emit done/ask!\n"
         } else {
             hist = "${hist}step $step: $act_raw -> $ex\n"

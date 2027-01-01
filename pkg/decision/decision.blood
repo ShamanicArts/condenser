@@ -1022,10 +1022,23 @@ pub fn looks_like_plain_dictation(raw_utterance: str, is_question: bool) -> bool
     false
 }
 
+fn looks_like_live_gui_command(lo: str) -> bool {
+    has_word(lo, "click") || has_word(lo, "type") || has_word(lo, "press") || has_word(lo, "scroll")
+        || has_word(lo, "open") || has_word(lo, "focus") || has_word(lo, "switch") || has_word(lo, "send")
+        || has_word(lo, "write") || has_word(lo, "reply") || has_word(lo, "select") || has_word(lo, "close")
+        || has_word(lo, "refresh") || has_word(lo, "reload") || has_word(lo, "submit") || has_word(lo, "search")
+        || has_word(lo, "copy") || has_word(lo, "paste") || has_word(lo, "play") || has_word(lo, "pause")
+        || has_word(lo, "mute") || has_word(lo, "unmute") || has_word(lo, "back") || has_word(lo, "next")
+        || has_word(lo, "tab") || has_word(lo, "button") || has_word(lo, "message") || has_word(lo, "box")
+        || has_word(lo, "channel") || has_word(lo, "window") || has_word(lo, "enter") || has_word(lo, "escape")
+}
+
 /// Authoritative Voice Decision Entry Point:
 ///   force_mode = 0 (auto): commands / multi-step GUI / wizards / plain dictation classifier
 ///   force_mode = 1 (Copy keybind `C`): ALWAYS CopyTranscript (keybind strictly wins)
-///   force_mode = 2 (Sky keybind `U`): ALWAYS RunBackgroundCua (unless destructive -> BlockIrreversible)
+///   force_mode = 2 (One-shot Sky keybind `U`): deterministic focus/open/widgets run natively; else RunBackgroundCua
+///   force_mode = 3 (Continuous Live Sky): deterministic focus/open/widgets run natively; real GUI commands run CUA;
+///                  ambient non-command muttering ("uh, it failed again") is safely ignored (`live_ignored`)!
 pub fn decide_voice(
     raw_utterance: str,
     is_question: bool,
@@ -1045,7 +1058,7 @@ pub fn decide_voice(
     if trimmed.is_empty() {
         return DecisionResult { verdict: .ShowMatches, reason: "empty" }
     }
-    // 1. Keybind ALWAYS wins!
+    // 1. Copy keybind ALWAYS wins!
     if force_mode == 1u8 {
         return DecisionResult {
             verdict: .CopyTranscript,
@@ -1055,8 +1068,30 @@ pub fn decide_voice(
             target_text: move trimmed,
         }
     }
+    // 2. Run core decision engine first so deterministic commands ("Focus Rust cord", "Open Kitty",
+    //    wizards, aliases, notes, destructive guard) ALWAYS run through their native fast owners!
+    let dec = decide(
+        trimmed,
+        is_question,
+        idx,
+        model,
+        router,
+        items,
+        aliases,
+        cfg_actions,
+        grammars,
+        now_ts,
+        brain_g,
+        brain_q,
+    )
     let lo_all = condenser.index.normalize_words(trimmed)
     if force_mode == 2u8 {
+        if dec.verdict == .BlockIrreversible || dec.verdict == .AutoExecute || dec.verdict == .OpenWidget
+            || dec.verdict == .LearnAlias || dec.verdict == .SaveVoiceNote || dec.verdict == .CopyTranscript
+            || dec.verdict == .RunBackgroundCua
+        {
+            return move dec
+        }
         if is_destructive_phrase(lo_all) {
             return DecisionResult {
                 verdict: .BlockIrreversible,
@@ -1074,21 +1109,41 @@ pub fn decide_voice(
             target_text: move trimmed,
         }
     }
-    // 2. Normal decision engine (handles explicit prefixes, multi-step GUI commands, fuzzy focus/open, wizards, grammars)
-    let dec = decide(
-        trimmed,
-        is_question,
-        idx,
-        model,
-        router,
-        items,
-        aliases,
-        cfg_actions,
-        grammars,
-        now_ts,
-        brain_g,
-        brain_q,
-    )
+    if force_mode == 3u8 {
+        if dec.verdict == .BlockIrreversible || dec.verdict == .AutoExecute || dec.verdict == .OpenWidget
+            || dec.verdict == .LearnAlias || dec.verdict == .SaveVoiceNote || dec.verdict == .CopyTranscript
+            || dec.verdict == .RunBackgroundCua
+        {
+            return move dec
+        }
+        if is_destructive_phrase(lo_all) {
+            return DecisionResult {
+                verdict: .BlockIrreversible,
+                blast: .Irreversible,
+                confidence: 96u64,
+                reason: "live_sky_confirm",
+                target_text: move trimmed,
+            }
+        }
+        // In persistent Live Sky, ONLY send to CUA if the utterance actually looks like a desktop/GUI command;
+        // ignore muttered commentary ("Uh, it failed again") instead of clicking random buttons!
+        if looks_like_live_gui_command(lo_all) {
+            return DecisionResult {
+                verdict: .RunBackgroundCua,
+                blast: .SideEffect,
+                confidence: 94u64,
+                reason: "live_sky",
+                target_text: move trimmed,
+            }
+        }
+        return DecisionResult {
+            verdict: .ShowMatches,
+            blast: .ReadOnly,
+            confidence: 0u64,
+            reason: "live_ignored",
+            target_text: move trimmed,
+        }
+    }
     // 3. Plain-dictation classifier only applies when auto-routing fell through to generic Agent/ShowMatches
     if (dec.verdict == .EscalateAgent || dec.verdict == .ShowMatches)
         && dec.reason != "question"

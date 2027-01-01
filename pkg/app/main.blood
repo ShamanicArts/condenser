@@ -471,7 +471,7 @@ pub fn main() -> u8 {
                 while ri < rest.len() {
                     if rest[ri] == "--force" && ri + 1u64 < rest.len() {
                         let fv = rest[ri + 1u64]
-                        fmode = if fv == "1" || fv == "copy" { 1u8 } else if fv == "2" || fv == "sky" { 2u8 } else { 0u8 }
+                        fmode = if fv == "1" || fv == "copy" { 1u8 } else if fv == "2" || fv == "sky" { 2u8 } else if fv == "3" || fv == "live-sky" { 3u8 } else { 0u8 }
                         ri += 2u64
                     } else {
                         parts.push(rest[ri].clone())
@@ -1366,15 +1366,24 @@ pub fn main() -> u8 {
                                                     s.layout = .Minimal
                                                 }
                                             } else {
-                                            let want_enter_sky = norm_stop == "sky mode" || norm_stop == "computer mode" || norm_stop == "enter sky" || norm_stop == "live sky"
-                                            let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode" || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
-                                            let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up" || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close" || norm_stop == "goodbye")
+                                            let want_enter_sky = norm_stop == "sky mode" || norm_stop == "sky mode sky mode"
+                                                || norm_stop == "computer mode" || norm_stop == "enter sky" || norm_stop == "enter sky mode"
+                                                || norm_stop == "turn on sky mode" || norm_stop == "live sky" || norm_stop == "sky"
+                                            let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode"
+                                                || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
+                                                || norm_stop == "auto mode"
+                                            let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up"
+                                                || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop"
+                                                || norm_stop == "done" || norm_stop == "close" || norm_stop == "goodbye"
+                                                || norm_stop == "exit" || norm_stop == "cancel" || norm_stop == "exit sky mode"
+                                                || norm_stop == "turn off sky mode")
                                             if want_enter_sky {
                                                 s.voice_continuous = true
                                                 s.voice_force_mode = 2u8
                                                 s.toast = "Live Sky · speak commands"
                                             } else if want_enter_call {
                                                 s.voice_continuous = true
+                                                if norm_stop == "auto mode" { s.voice_force_mode = 0u8 }
                                                 s.toast = "Live command mode"
                                             } else if want_exit_call {
                                                 s.voice_continuous = false
@@ -1382,10 +1391,11 @@ pub fn main() -> u8 {
                                                 s.toast = ""
                                                 if is_daemon { visible = false; s.layout = .Minimal }
                                             } else {
+                                            let eff_fmode = if force_mode == 2u8 && s.voice_continuous { 3u8 } else { force_mode }
                                             let dec = condenser.decision.decide_voice(
                                                 clean_txt,
                                                 is_q,
-                                                force_mode,
+                                                eff_fmode,
                                                 s.index,
                                                 s.blink,
                                                 s.sem_router,
@@ -1399,6 +1409,9 @@ pub fn main() -> u8 {
                                             )
                                             let eff_verdict = dec.verdict
                                             let keep_live = s.voice_continuous && from_pill
+                                            if keep_live && dec.reason == "live_ignored" {
+                                                s.toast = "Ignored: ${clean_txt}"
+                                            } else {
                                             condenser.adapters.archive_voice_transcript(s.home, clean_txt, "${eff_verdict}")
                                             condenser.adapters.log_interaction(
                                                 s.home,
@@ -1619,6 +1632,7 @@ pub fn main() -> u8 {
                                                 s.split_tab = 0u8
                                                 s.query = ""
                                                 s.toast = if eff_verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
                                             }
                                             }
                                             }

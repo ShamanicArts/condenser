@@ -332,4 +332,19 @@ test "voice command vs plain dictation classifier, fuzzy STT focus, and strict k
     // Sky keybind (force_mode=2) overrides even a long conversational-looking instruction
     let kb_sky = run_decide_voice("Listen, go click the second tab and scroll down to the bottom of the page please", false, 2u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert kb_sky.verdict == .RunBackgroundCua
+
+    // Continuous Live Sky (force_mode=3):
+    // 1. "Focus Rust cord" MUST still run native FocusWindow AutoExecute (actually bringing RustCord into focus!)
+    let live_foc = run_decide_voice("Focus Rust cord", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert live_foc.verdict == .AutoExecute
+    let .Some(lfa) = live_foc.matched_action else { std.test.fail_msg("expected native FocusWindow in Live Sky"); return }
+    assert lfa.kind == .FocusWindow && lfa.target == "0x9999"
+
+    // 2. Ambient muttering ("Uh, it failed again") MUST be ignored instead of clicking random UI buttons!
+    let live_ign = run_decide_voice("Uh, it failed again", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert live_ign.reason == "live_ignored"
+
+    // 3. Real GUI command in Live Sky still runs CUA!
+    let live_cua = run_decide_voice("Click the channel list and type hello", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert live_cua.verdict == .RunBackgroundCua
 }
