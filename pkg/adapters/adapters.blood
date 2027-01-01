@@ -2688,6 +2688,29 @@ pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs,
     let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
 }
 
+/// Dispatches a conversational Talk-mode turn (`condenser cua-bg --talk`) through the unified warm AgentPort.
+pub fn start_talk_turn(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
+    let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
+    let su = utterance.replace("'", "'\\''")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --talk '$su'")
+}
+
+/// Returns true while Condenser TTS is actively speaking (with a 20s stale-lock guard) so live mic VAD never hears itself!
+pub fn is_tts_speaking(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let p = "$home/.cache/condenser/tts-speaking.lock"
+    let raw = match (try { std.sys.Fs.read_regular_bounded(p, 128u64)? }) {
+        .Ok(b) => (b.to_str() ?? "").trim().clone()
+        .Err(_) => return false
+    }
+    let ts = (try { std.num.parse_i64(raw)? } catch { _ => 0i64 })
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if ts > 0i64 && (now_s - ts) > 20i64 {
+        let _ = try { std.sys.Fs.remove(p)? }
+        return false
+    }
+    true
+}
+
 /// Reads the live 1-line CUA progress status (`~/.cache/condenser/cua-status.txt`) if updated within 12s.
 pub fn read_cua_live_status(home: str, now_ts: i64) -> str needs { std.sys.Fs } {
     let p = "$home/.cache/condenser/cua-status.txt"
@@ -2858,9 +2881,11 @@ pub fn learn_confirm_word(home: str, phrase: str) -> str needs { std.sys.Fs, std
 }
 
 /// Quiet non-blocking spoken confirmation prompt via local Kokoro TTS if running (silent no-op otherwise).
-pub fn speak_confirm_prompt(phrase: str) needs { std.sys.Process } {
-    let safe = phrase.replace("\"", "").replace("'", "")
-    let _ = run_detached("curl -sS --max-time 3 -X POST http://localhost:8880/v1/audio/speech -H 'Content-Type: application/json' -d '{\"model\":\"kokoro\",\"input\":\"${safe}\",\"voice\":\"af_heart\",\"response_format\":\"wav\",\"speed\":1.15}' 2>/dev/null | pw-play --volume 0.45 - 2>/dev/null")
+pub fn speak_confirm_prompt(phrase: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    let pfx = self_sub_cmd(home, "tool", "condenser-tool")
+    let sp = phrase.replace("'", "'\\''")
+    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx speak '$sp'")
 }
 
 /// Starts a non-blocking request-scoped Condenser agent/wizard NDJSON stream in the background.
@@ -2997,6 +3022,13 @@ pub fn stop_voice_dictation(home: str) -> bool needs { std.sys.Fs, std.sys.Proce
     let script = resolve_dictate_script(home).replace("'", "'\\''")
     let state_dir = "$home/.cache/condenser/voice".replace("'", "'\\''")
     run_detached("'$script' stop '$state_dir'")
+}
+
+/// Cancels an active PipeWire mic recording without transcribing (used by the half-duplex TTS echo gate).
+pub fn cancel_voice_dictation(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let script = resolve_dictate_script(home).replace("'", "'\\''")
+    let state_dir = "$home/.cache/condenser/voice".replace("'", "'\\''")
+    run_detached("'$script' cancel '$state_dir'")
 }
 
 /// Samples live PCM s16 amplitude (0..=100) from the tail of `~/.cache/condenser/voice/rec.wav`

@@ -63,11 +63,28 @@ fn load_section_field(home: str, section: str, key: str) -> str needs { std.sys.
             let rest = ln[key.len()..ln.len()].trim()
             if rest.starts_with("=") {
                 let rhs = rest[1u64..rest.len()].trim()
-                if rhs.len() >= 2u64 && (rhs.byte(0u64) == 34u8 || rhs.byte(0u64) == 39u8) {
-                    let q = rhs.byte(0u64)
+                if rhs.len() >= 2u64 && rhs.byte(0u64) == 39u8 {
                     let end: u64 = 1u64
-                    while end < rhs.len() && rhs.byte(end) != q { end += 1u64 }
+                    while end < rhs.len() && rhs.byte(end) != 39u8 { end += 1u64 }
                     if end < rhs.len() { return rhs[1u64..end].clone() }
+                } else if rhs.len() >= 2u64 && rhs.byte(0u64) == 34u8 {
+                    let p: u64 = 1u64
+                    while p < rhs.len() {
+                        let b = rhs.byte(p)
+                        if b == 92u8 && p + 1u64 < rhs.len() {
+                            p += 2u64
+                            continue
+                        }
+                        if b == 34u8 {
+                            let s0 = rhs[1u64..p].clone()
+                            return s0.replace("\\\"", "\"").replace("\\n", "\n").replace("\\\\", "\\")
+                        }
+                        p += 1u64
+                    }
+                } else if !rhs.is_empty() {
+                    let end: u64 = 0u64
+                    while end < rhs.len() && rhs.byte(end) != 35u8 { end += 1u64 }
+                    return rhs[0u64..end].trim().clone()
                 }
             }
         }
@@ -610,19 +627,47 @@ fn load_cua_cmd_override(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     load_section_field(home, "[cua]", "cmd")
 }
 
-/// Unified Gear-2 dispatcher: hands complete live desktop context + handoff.json to ONE warm
-/// AgentPort session equipped with `condenser` MCP (deterministic tools + `condenser_gui_*`).
-fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider_arg: str, model_arg: str, dry_run: bool, force_danger: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+fn start_slow_voice_watchdog(home: str, started_ns: i64, talk_mode: bool) needs { std.sys.Fs, std.sys.Process } {
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let run_p = "$cdir/cua-job-running"
+    let ts_p = "$cdir/last-tts-ts"
+    let _ = try { std.sys.Fs.write_atomic(run_p, std.bytes.of_str("$started_ns\n").view_of())? }
+    let after_s = load_section_field(home, "[voice]", "speak_after_ms")
+    let after_ms = if !after_s.is_empty() { (try { std.num.parse_u64(after_s)? } catch { _ => 9000u64 }) } else { 9000u64 }
+    if after_ms == 0u64 { return }
+    let wait_sec = if after_ms < 2000u64 { 2u64 } else { after_ms / 1000u64 }
+    let started_s = started_ns / 1_000_000_000i64
+    let phrase = if talk_mode { "Hold on, checking that for you." } else { "Still working on that, bear with me a second." }
+    let bin = self_bin_or(home, "condenser")
+    let sh = "sleep $wait_sec; cur=$$(cat ${shell_quote(run_p)} 2>/dev/null || true); [ \"$$cur\" = \"$started_ns\" ] || exit 0; lts=$$(cat ${shell_quote(ts_p)} 2>/dev/null || echo 0); [ \"$$lts\" -ge \"$started_s\" ] && exit 0; ${shell_quote(bin)} tool speak ${shell_quote(phrase)} >/dev/null 2>&1"
+    spawn_detached_sh(sh)
+}
+
+fn clear_slow_voice_watchdog(home: str, started_ns: i64) needs { std.sys.Fs } {
+    let run_p = "$home/.cache/condenser/cua-job-running"
+    if read_text_opt(run_p) is .Some(cur) {
+        if cur.trim() == "$started_ns" {
+            let _ = try { std.sys.Fs.remove(run_p)? }
+        }
+    }
+}
+
+/// Unified Gear-2 & Conversational Talk dispatcher: hands complete live desktop context + handoff.json
+/// to ONE warm AgentPort session equipped with `condenser` MCP (deterministic tools + GUI + `condenser_speak`).
+fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider_arg: str, model_arg: str, dry_run: bool, force_danger: bool, talk_mode: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     if !force_danger && is_dangerous_goal(goal) {
         cua_log(home, "BLOCKED_DANGEROUS goal=$goal")
         cua_write_status(home, "Blocked destructive request")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
+        if !dry_run { speak_text(home, "Blocked destructive request. Please confirm first.") }
         if dry_run { println("{\"ok\":false,\"blocked\":\"destructive\",\"goal\":\"${json_esc(goal)}\"}") }
         return
     }
     if !dry_run {
         claim_active_cua_job(home, started_ns)
+        start_slow_voice_watchdog(home, started_ns, talk_mode)
     }
 
     let prov_ov = if !provider_arg.trim().is_empty() { provider_arg.trim().clone() } else { load_cua_provider_override(home) }
@@ -637,8 +682,10 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
     let win_hint = if !explicit_win.is_empty() { "\nExplicit target window hint: $explicit_win" } else { "" }
     let mode_line = if dry_run {
         "DRY RUN MODE: Inspect the target window via condenser_gui_state (DO NOT call condenser_gui_act/steps or mutate anything). Reply with ONLY one JSON object: {\"ok\":true,\"dry_run\":true,\"app\":\"<app>\",\"pid\":<pid>,\"summary\":\"<planned step>\"}."
+    } else if talk_mode {
+        "CONVERSATIONAL TALK MODE: The user is talking directly with you (Condenser). Answer conversationally AND use any condenser MCP tools (search, context, focus, copy, audio, GUI) if they asked you to inspect or do something on their computer. Reply with ONLY one JSON object: {\"ok\":true,\"speak\":\"<1-3 natural spoken sentences, plain English, no markdown/code fences>\",\"summary\":\"<short status>\",\"learn\":{\"spoken\":\"...\",\"target\":\"...\"},\"papercuts\":[...]} (omit learn/papercuts if none)."
     } else {
-        "LIVE EXECUTION MODE: Complete the user's request end-to-end as fast as possible using condenser MCP tools. Prefer `condenser_gui_steps` (with `observe_after: true`) to batch known multi-step GUI actions in ONE call (or `condenser_gui_act` with `observe_after: true` for a single action). Reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\",\"learn\":{\"spoken\":\"...\",\"target\":\"...\"},\"papercuts\":[{\"kind\":\"alias_candidate|tool_friction|route_miss\",\"msg\":\"...\"}]} (omit learn/papercuts if none) or {\"ok\":false,\"error\":\"<exact reason>\"}."
+        "LIVE EXECUTION MODE: Complete the user's request end-to-end as fast as possible using condenser MCP tools. Prefer `condenser_gui_steps` (with `observe_after: true`) to batch known multi-step GUI actions in ONE call. If you hit trouble, need retries, or fall back to copying to clipboard instead of typing, call `condenser_speak` briefly to keep the user informed. Reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\",\"speak\":\"<optional brief spoken line ONLY if user needs to hear a fallback/answer>\",\"learn\":{\"spoken\":\"...\",\"target\":\"...\"},\"papercuts\":[{\"kind\":\"alias_candidate|tool_friction|route_miss\",\"msg\":\"...\"}]} (omit speak/learn/papercuts if none) or {\"ok\":false,\"error\":\"<exact reason>\"}."
     }
 
     let ev_blk = if !rec_ev.is_empty() { "\nRECENT GEAR-0 EVENTS:\n$rec_ev" } else { "" }
@@ -646,16 +693,17 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         "FOLLOW-UP TURN ($mode_line)$win_hint\nNote: Each turn starts a fresh MCP session, so call `condenser_gui_state` before using new element_tokens or verify `observed_state` actually changed before returning ok:true.\nLIVE GUI WINDOWS:\n$gui_wins$ev_blk\nUSER GOAL: $goal"
     } else {
         let ho_blk = if !handoff.is_empty() { "\nLATEST HANDOFF:\n$handoff\n" } else { "" }
-        "You ARE Condenser (unified desktop launcher + ambient computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`).\n- For in-app GUI actions, use `condenser_gui_state(pid, query?, since?, include_screenshot?)`, `condenser_gui_steps(pid, steps, observe_after?)` (preferred for 2+ known steps!), and `condenser_gui_act(pid, action, ..., observe_after?)`.\n- TARGETING & SPEED RULES:\n  1. Trust the currently focused window (`focused: true`) unless the user explicitly asked to act in a DIFFERENT open app.\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name.\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window.\n  4. Batch known actions with `condenser_gui_steps` + `observe_after: true` (or `observe_after: true` on `condenser_gui_act`). For `type`, ALWAYS pass `element_token` directly inside the `type` step (e.g. {\"action\":\"type\",\"element_token\":\"s...:6\",\"text\":\"...\",\"enter\":false}) — NEVER do `click_token` on an entry followed by a bare `type` without `element_token`! Use `hotkey`/`key` for Return/End/PageDown.\n  5. Verify in `observed_state` or `value_readback` that the UI actually changed (text appeared or content scrolled) before returning `ok: true`.\n  6. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  7. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS:\n$gui_wins\n$ev_blk$ho_blk\nUSER GOAL: $goal"
+        "You ARE Condenser (unified desktop launcher + ambient voice & computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`, `condenser_speak`).\n- For in-app GUI actions, use `condenser_gui_state(pid, query?, since?, include_screenshot?)`, `condenser_gui_steps(pid, steps, observe_after?)` (preferred for 2+ known steps!), and `condenser_gui_act(pid, action, ..., observe_after?)`.\n- TARGETING, VOICE & SPEED RULES:\n  1. Trust the currently focused window (`focused: true`) unless the user explicitly asked to act in a DIFFERENT open app.\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name.\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window.\n  4. Batch known actions with `condenser_gui_steps` + `observe_after: true` (or `observe_after: true` on `condenser_gui_act`). For `type`, ALWAYS pass `element_token` directly inside the `type` step — NEVER do `click_token` on an entry followed by a bare `type` without `element_token`. Use `hotkey`/`key` for Return/End/PageDown.\n  5. Verify in `observed_state` or `value_readback` that the UI actually changed before returning `ok: true`.\n  6. If you hit an issue and can't complete a GUI step directly (e.g. can't reach an input box), degrade gracefully when helpful (e.g. copy text via `condenser_copy`) and speak briefly via `condenser_speak` or the `speak` field.\n  7. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  8. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS:\n$gui_wins\n$ev_blk$ho_blk\nUSER GOAL: $goal"
     }
 
-    cua_log(home, "START unified dry_run=$dry_run prov=$prov_ov model=$model_ov goal=$goal")
-    cua_write_status(home, "Condenser: $goal")
-    if !dry_run { cua_toast("Condenser", goal, "1800") }
+    cua_log(home, "START unified talk=$talk_mode dry_run=$dry_run prov=$prov_ov model=$model_ov goal=$goal")
+    cua_write_status(home, if talk_mode { "Thinking…" } else { "Condenser: $goal" })
+    if !dry_run && !talk_mode { cua_toast("Condenser", goal, "1800") }
 
     let t0 = std.sys.Clock.wall().ns
     let turn = invoke_agent_turn(home, prov_ov, model_ov, cmd_ov, prompt, !dry_run, 110_000u64)
     let elapsed_ms = (std.sys.Clock.wall().ns - t0) / 1_000_000i64
+    if !dry_run { clear_slow_voice_watchdog(home, started_ns) }
 
     if !dry_run && is_cua_superseded(home, started_ns) {
         cua_log(home, "SUPERSEDED elapsed=${elapsed_ms}ms goal=$goal")
@@ -678,13 +726,18 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
 
     let job_ok = turn.ok
     let summary = clean.clone()
+    let speak_out = ""
     if clean.starts_with("{") {
         let cur = std.json.Cursor.new(std.bytes.of_str(clean).view_of())
         job_ok = (try { cur.field("ok")?.as_bool()? } catch { _ => turn.ok })
+        let st_s = (try { cur.field("status")?.as_str()? } catch { _ => "" }).trim().clone()
+        if lower_ascii(st_s) == "error" || lower_ascii(st_s) == "failed" { job_ok = false }
         let s1 = (try { cur.field("summary")?.as_str()? } catch { _ => "" }).trim().clone()
         let e1 = (try { cur.field("error")?.as_str()? } catch { _ => "" }).trim().clone()
+        speak_out = (try { cur.field("speak")?.as_str()? } catch { _ => "" }).trim().clone()
         if !s1.is_empty() { summary = move s1 }
         else if !e1.is_empty() { summary = move e1 }
+        else if !speak_out.is_empty() { summary = speak_out.clone() }
         // Self-learning inline capture: record optional `learn` alias & `papercuts` emitted by the agent
         if (try { cur.field("learn")? }) is .Ok(lobj) {
             let lsp = (try { lobj.field("spoken")?.as_str()? } catch { _ => "" }).trim().clone()
@@ -715,10 +768,16 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
     }
 
     if job_ok {
-        cua_write_status(home, "Done: $summary")
+        cua_write_status(home, if talk_mode { summary.clone() } else { "Done: $summary" })
+        if !speak_out.is_empty() {
+            speak_text(home, speak_out)
+        } else if talk_mode {
+            speak_text(home, summary)
+        }
         cua_toast("Condenser", summary, "2800")
     } else {
         cua_write_status(home, "Failed: $summary")
+        speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { "Hit a snag: $summary" })
         cua_toast("Condenser (Failed)", summary, "3400")
         fire_dev_fail_hook(home, goal, summary, "provider=${turn.provider} model=${turn.model} elapsed_ms=$elapsed_ms\nraw=${clean}\nerr=${turn.error}")
     }
@@ -732,6 +791,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     let model_arg = ""
     let dry_run = false
     let force_danger = false
+    let talk_mode = false
     let kill_flag = false
     let i: u64 = 0u64
     while i < args.len() {
@@ -739,6 +799,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         if a == "--kill" { kill_flag = true; i += 1u64 }
         else if a == "--dry-run" { dry_run = true; i += 1u64 }
         else if a == "--force" { force_danger = true; i += 1u64 }
+        else if a == "--talk" { talk_mode = true; i += 1u64 }
         else if a == "--window" && i + 1u64 < args.len() { explicit_win = args[i + 1u64].clone(); i += 2u64 }
         else if a == "--max-steps" && i + 1u64 < args.len() { max_steps = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 8u64 }); i += 2u64 }
         else if a == "--provider" && i + 1u64 < args.len() { provider_arg = args[i + 1u64].clone(); i += 2u64 }
@@ -756,6 +817,6 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         return 0u8
     }
     if goal.trim().is_empty() { return 0u8 }
-    run_cua_job(home, goal.trim(), explicit_win, max_steps, provider_arg, model_arg, dry_run, force_danger)
+    run_cua_job(home, goal.trim(), explicit_win, max_steps, provider_arg, model_arg, dry_run, force_danger, talk_mode)
     0u8
 }

@@ -864,6 +864,40 @@ pub fn focus_window_json(home: str, target_raw: str) -> (u8, str) needs { std.sy
     (0u8, "{\"ok\":true,\"address\":\"${json_esc(win.address)}\",\"class\":\"${json_esc(win.class_name)}\",\"title\":\"${json_esc(win.title)}\",\"workspace\":\"${json_esc(win.workspace)}\",\"out\":\"${json_esc(out_s)}\"}")
 }
 
+pub fn speak_text(home: str, phrase: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let clean = phrase.replace("\n", " ").replace("\r", " ").replace("\"", "").replace("'", "").trim().clone()
+    if clean.is_empty() { return }
+    if clean.len() > 420u64 {
+        clean = clean[0u64..clean.floor_char_boundary(420u64)].clone()
+    }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let lock_p = "$cdir/tts-speaking.lock"
+    let pid_p = "$cdir/tts-play.pid"
+    let ts_p = "$cdir/last-tts-ts"
+    let _ = try { std.sys.Fs.write_atomic(ts_p, std.bytes.of_str("$now_s\n").view_of())? }
+    let _ = try { std.sys.Fs.write_atomic(lock_p, std.bytes.of_str("$now_s\n").view_of())? }
+
+    let custom_cmd = std.sys.Env.var_non_empty("CONDENSER_VOICE_SPEAK_CMD") ?? ""
+    if custom_cmd.is_empty() { custom_cmd = load_section_field(home, "[voice]", "speak_cmd") }
+    let tts_url = load_section_field(home, "[voice]", "tts_url")
+    if tts_url.is_empty() { tts_url = "http://127.0.0.1:8880/v1/audio/speech" }
+    let tts_voice = load_section_field(home, "[voice]", "tts_voice")
+    if tts_voice.is_empty() { tts_voice = "af_heart" }
+    let tts_speed = load_section_field(home, "[voice]", "tts_speed")
+    if tts_speed.is_empty() { tts_speed = "1.12" }
+
+    let play_body = if !custom_cmd.is_empty() {
+        custom_cmd.replace("{{text}}", shell_quote(clean))
+    } else {
+        let payload = "{\"model\":\"kokoro\",\"input\":\"${json_esc(clean)}\",\"voice\":\"${json_esc(tts_voice)}\",\"response_format\":\"wav\",\"speed\":$tts_speed}"
+        "curl -sS --max-time 6 -X POST ${shell_quote(tts_url)} -H 'Content-Type: application/json' -d ${shell_quote(payload)} 2>/dev/null | pw-play --volume 0.55 - 2>/dev/null"
+    }
+    let sh = "if [ -f ${shell_quote(pid_p)} ]; then old=$$(cat ${shell_quote(pid_p)} 2>/dev/null || true); [ -n \"$$old\" ] && pkill -TERM -P \"$$old\" 2>/dev/null || true; [ -n \"$$old\" ] && kill -TERM \"$$old\" 2>/dev/null || true; fi; echo $$$$ > ${shell_quote(pid_p)}; trap 'sleep 0.35; cur=$$(cat ${shell_quote(pid_p)} 2>/dev/null || true); if [ \"$$cur\" = \"$$$$\" ]; then rm -f ${shell_quote(lock_p)} ${shell_quote(pid_p)}; fi' EXIT; $play_body"
+    spawn_detached_sh(sh)
+}
+
 pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.is_empty() {
         let _ = try { std.sys.Stdio.write_err_bytes("usage: condenser tool <search|context|windows|play|open|reveal|focus|copy|toast> ...\n")? }
@@ -939,6 +973,12 @@ pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
         let nargs: Vec<str> = ["-a", "Condenser", "-t", "3200", args[1u64].clone(), args[2u64].clone()]
         let _ = run_cmd("notify-send", nargs.view_of(), 2000u64)
         println("{\"ok\":true}")
+        return 0u8
+    }
+    if sub == "speak" {
+        if args.len() < 2u64 { return 2u8 }
+        speak_text(home, args[1u64])
+        println("{\"ok\":true,\"spoken\":true}")
         return 0u8
     }
     if sub == "paste-queue" {

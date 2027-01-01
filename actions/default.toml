@@ -214,6 +214,15 @@ record_cmd = "pw-record --rate 16000 --channels 1 --format s16 {wav}"
 transcribe_cmd = ""
 mode = "toggle"        # "toggle" | "continuous" (persistent silence-VAD)
 silence_ms = 800
+# Graduated voice escalation & Talk mode (pluggable TTS):
+# If an agent/GUI task takes longer than speak_after_ms without already speaking,
+# Condenser checks in aloud; snags, clipboard fallbacks, errors and Talk mode use the same speaker.
+speak_after_ms = 9000
+tts_url = "http://127.0.0.1:8880/v1/audio/speech"
+tts_voice = "af_heart"
+tts_speed = "1.12"
+# Optional custom TTS shell command (replaces {{text}} with shell-quoted phrase):
+# speak_cmd = "espeak-ng {{text}}"
 
 [window]
 position = "top"       # "top" | "center" | "bottom"

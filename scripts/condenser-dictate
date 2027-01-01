@@ -131,5 +131,18 @@ if [ "$ACTION" = "stop" ]; then
   exit 0
 fi
 
-echo "Usage: condenser-dictate start|stop <state_dir>" >&2
+if [ "$ACTION" = "cancel" ]; then
+  if [ -f "$PID_FILE" ]; then
+    REC_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$REC_PID" ]; then
+      kill -INT "$REC_PID" 2>/dev/null || true
+      kill -TERM "$REC_PID" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+  fi
+  rm -f "$WAV_FILE" "$TXT_FILE" "$DONE_FILE" "$ERR_FILE"
+  exit 0
+fi
+
+echo "Usage: condenser-dictate start|stop|cancel <state_dir>" >&2
 exit 1
