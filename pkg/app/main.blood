@@ -1367,9 +1367,11 @@ pub fn main() -> u8 {
                                                 }
                                             } else {
                                             let want_enter_sky = norm_stop == "sky mode" || norm_stop == "sky mode sky mode"
+                                                || norm_stop == "open sky mode" || norm_stop == "start sky mode" || norm_stop == "enable sky mode"
                                                 || norm_stop == "computer mode" || norm_stop == "enter sky" || norm_stop == "enter sky mode"
                                                 || norm_stop == "turn on sky mode" || norm_stop == "live sky" || norm_stop == "sky"
                                             let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode"
+                                                || norm_stop == "open live mode" || norm_stop == "start live mode"
                                                 || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
                                                 || norm_stop == "auto mode"
                                             let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up"

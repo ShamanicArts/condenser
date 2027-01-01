@@ -632,6 +632,31 @@ fn exec_cua_action(
     "{\"blocked_unsupported_action\":\"${json_esc(akind)}\"}"
 }
 
+fn resolve_cua_x11_window(x11_sock: str, pid: i64) -> Option<CuaTargetWin> needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 0i64 || !(std.sys.Fs.exists(x11_sock) ?? false) { return .None }
+    let raw = cua_call(x11_sock, "list_windows", "{}")
+    if !raw.starts_with("{") { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let warr = match (try { cur.field("windows")? }) { .Ok(a) => a, .Err(_) => return .None }
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if (try { warr.index(i)? }) is .Ok(w) {
+            let wpid = (try { w.field("pid")?.as_i64()? } catch { _ => 0i64 })
+            if wpid == pid {
+                let app = (try { w.field("app_name")?.as_str()? } catch { _ => "" })
+                let ttl = (try { w.field("title")?.as_str()? } catch { _ => "" })
+                let wid_res = try { w.field("window_id")?.as_i64()? }
+                let (wid, has_wid) = match wid_res { .Ok(v) => (v, true), .Err(_) => (0i64, false) }
+                return .Some(CuaTargetWin { app_name: move app, title: move ttl, pid: wpid, window_id: wid, has_wid })
+            }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    .None
+}
+
 fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64, force_danger: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     let (wild_ok, wild_scope) = check_app_grant(home, "*")
@@ -643,6 +668,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         return
     }
     let sock = std.sys.Env.var_non_empty("CUA_SOCKET") ?? "$home/.cache/cua-driver/cua-driver.sock"
+    let x11_sock = std.sys.Env.var_non_empty("CUA_X11_SOCKET") ?? "$home/.cache/cua-driver/cua-driver-x11.sock"
     let win = match resolve_cua_window(home, sock, goal, explicit_win) {
         .Some(w) => move w
         .None => {
@@ -658,6 +684,12 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         cua_log(home, "FAIL_CLOSED pid mismatch expected=$expected_pid got=${win.pid}")
         cua_toast("Condenser", "Target window changed; aborted safely", "3400")
         return
+    }
+    // Confirmed XWayland clients appear on cua-driver-x11.sock with full AT-SPI snapshot_id + X11 window_id!
+    if resolve_cua_x11_window(x11_sock, win.pid) is .Some(xwin) {
+        cua_log(home, "ROUTE_X11 app=${xwin.app_name} pid=${xwin.pid} x11_wid=${xwin.window_id}")
+        sock = x11_sock.clone()
+        win = move xwin
     }
     let scope = "direct"
     if cua_requires_per_app_grant(home) {
@@ -698,7 +730,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         }
         let wid_kv = if win.has_wid { ",\"window_id\":${win.window_id}" } else { "" }
         let cap_t0 = std.sys.Clock.wall().ns
-        let st_raw = cua_call(sock, "get_window_state", "{\"pid\":${win.pid}${wid_kv},\"session\":\"$session\",\"max_elements\":160,\"max_image_dimension\":1024}")
+        let st_raw = cua_call(sock, "get_window_state", "{\"pid\":${win.pid}${wid_kv},\"session\":\"$session\",\"max_elements\":320,\"max_image_dimension\":1024}")
         let cap_ms = (std.sys.Clock.wall().ns - cap_t0) / 1_000_000i64
         let st_cur = std.json.Cursor.new(std.bytes.of_str(st_raw).view_of())
         let b64 = (try { st_cur.field("screenshot_png_b64")?.as_str()? } catch { _ => "" })
@@ -707,7 +739,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         let snap_id = (try { st_cur.field("snapshot_id")?.as_str()? } catch { _ => "" })
         let cap_id = (try { st_cur.field("capture_id")?.as_str()? } catch { _ => "" })
         let tokens_ok = !snap_id.is_empty() && snap_id.starts_with("s")
-        let tree = if tree_raw.len() > 5500u64 { tree_raw[0u64..5500u64].clone() } else { move tree_raw }
+        let tree = if tree_raw.len() > 14000u64 { tree_raw[0u64..tree_raw.floor_char_boundary(14000u64)].clone() } else { move tree_raw }
         let sw = (try { st_cur.field("screenshot_width")?.as_u64()? } catch { _ => 1280u64 })
         let sh = (try { st_cur.field("screenshot_height")?.as_u64()? } catch { _ => 720u64 })
         let jpg_b64 = if !b64.is_empty() { encode_png_b64_to_jpeg_b64(b64) } else { "" }
