@@ -315,20 +315,34 @@ static void dispatch_handoff_to_condenser(const char *hid, const char *text) {
 
 static bool text_means_hangup(const char *s) {
     if (!s || !s[0]) return false;
-    char lo[128];
+    char lo[160];
     size_t j = 0;
+    bool prev_sp = true;
     for (size_t i = 0; s[i] && j + 1 < sizeof(lo); i++) {
         char c = s[i];
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if ((c >= 'a' && c <= 'z') || c == ' ') lo[j++] = c;
+        if (c >= 'a' && c <= 'z') { lo[j++] = c; prev_sp = false; }
+        else if (!prev_sp) { lo[j++] = ' '; prev_sp = true; }
     }
+    while (j > 0 && lo[j - 1] == ' ') j--;
     lo[j] = '\0';
-    while (j > 0 && lo[j - 1] == ' ') lo[--j] = '\0';
-    const char *p = lo;
-    while (*p == ' ') p++;
-    return strcmp(p, "hang up") == 0 || strcmp(p, "end call") == 0 ||
-           strcmp(p, "end the call") == 0 || strcmp(p, "disconnect") == 0 ||
-           strcmp(p, "goodbye condenser") == 0 || strcmp(p, "stop call") == 0;
+    if (j == 0 || j > 48) return false;
+    return strcmp(lo, "bye") == 0 || strcmp(lo, "goodbye") == 0 ||
+           strcmp(lo, "ok bye") == 0 || strcmp(lo, "okay bye") == 0 ||
+           strcmp(lo, "cheers bye") == 0 || strcmp(lo, "okay cheers bye") == 0 ||
+           strcmp(lo, "ok cheers bye") == 0 || strcmp(lo, "thanks bye") == 0 ||
+           strcmp(lo, "see ya") == 0 || strcmp(lo, "see you") == 0 ||
+           strcmp(lo, "hang up") == 0 || strcmp(lo, "end call") == 0 ||
+           strcmp(lo, "end the call") == 0 || strcmp(lo, "disconnect") == 0 ||
+           strcmp(lo, "goodbye condenser") == 0 || strcmp(lo, "stop call") == 0 ||
+           strcmp(lo, "leave call") == 0;
+}
+
+static void write_cua_kill_marker(void) {
+    char kp[704];
+    snprintf(kp, sizeof(kp), "%s/cua-kill", g.cache_dir);
+    FILE *f = fopen(kp, "w");
+    if (f) { fprintf(f, "%ld.0\n", (long)time(NULL)); fclose(f); }
 }
 
 static void handle_oai_event(const char *json) {
@@ -359,6 +373,11 @@ static void handle_oai_event(const char *json) {
         json_extract_str(item, "id", hid, sizeof(hid));
         const char *content = strstr(item, "\"content\"");
         if (content && json_extract_str(content, "text", text, sizeof(text)) && text[0]) {
+            if (text_means_hangup(text)) {
+                log_msg("hangup-handoff", text);
+                g.running = 0;
+                return;
+            }
             dispatch_handoff_to_condenser(hid, text);
         }
         return;
@@ -980,6 +999,7 @@ int main(int argc, char **argv) {
 
 stop_threads:
     g.running = 0;
+    write_cua_kill_marker();
     codex_stop_realtime();
     if (g.codex_in_fd >= 0) { close(g.codex_in_fd); g.codex_in_fd = -1; }
     if (g.codex_pid > 0) { kill(g.codex_pid, SIGTERM); waitpid(g.codex_pid, NULL, 0); g.codex_pid = -1; }

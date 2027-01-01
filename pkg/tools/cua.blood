@@ -627,7 +627,7 @@ fn load_cua_cmd_override(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     load_section_field(home, "[cua]", "cmd")
 }
 
-fn start_slow_voice_watchdog(home: str, started_ns: i64, talk_mode: bool) needs { std.sys.Fs, std.sys.Process } {
+fn start_slow_voice_watchdog(home: str, started_ns: i64, talk_mode: bool, from_call: bool) needs { std.sys.Fs, std.sys.Process } {
     let cdir = "$home/.cache/condenser"
     ensure_dir(cdir)
     let run_p = "$cdir/cua-job-running"
@@ -640,7 +640,8 @@ fn start_slow_voice_watchdog(home: str, started_ns: i64, talk_mode: bool) needs 
     let started_s = started_ns / 1_000_000_000i64
     let phrase = if talk_mode { "Hold on, checking that for you." } else { "Still working on that, bear with me a second." }
     let bin = self_bin_or(home, "condenser")
-    let sh = "sleep $wait_sec; cur=$$(cat ${shell_quote(run_p)} 2>/dev/null || true); [ \"$$cur\" = \"$started_ns\" ] || exit 0; lts=$$(cat ${shell_quote(ts_p)} 2>/dev/null || echo 0); [ \"$$lts\" -ge \"$started_s\" ] && exit 0; ${shell_quote(bin)} tool speak ${shell_quote(phrase)} >/dev/null 2>&1"
+    let active_flag = if from_call { " --if-active" } else { "" }
+    let sh = "sleep $wait_sec; cur=$$(cat ${shell_quote(run_p)} 2>/dev/null || true); [ \"$$cur\" = \"$started_ns\" ] || exit 0; lts=$$(cat ${shell_quote(ts_p)} 2>/dev/null || echo 0); [ \"$$lts\" -ge \"$started_s\" ] && exit 0; ${shell_quote(bin)} tool speak$active_flag ${shell_quote(phrase)} >/dev/null 2>&1"
     spawn_detached_sh(sh)
 }
 
@@ -662,15 +663,19 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         cua_write_status(home, "Blocked destructive request")
         cua_toast("Condenser", "Blocked destructive request: $goal", "3400")
         if !dry_run {
-            if from_call { let _ = voice_call_context(home, "Blocked destructive request: $goal. Ask the user to confirm.") }
-            speak_text(home, "Blocked destructive request. Please confirm first.")
+            if from_call {
+                let _ = voice_call_context(home, "Blocked destructive request: $goal. Ask the user to confirm.")
+                speak_text_if_active(home, "Blocked destructive request. Please confirm first.")
+            } else {
+                speak_text(home, "Blocked destructive request. Please confirm first.")
+            }
         }
         if dry_run { println("{\"ok\":false,\"blocked\":\"destructive\",\"goal\":\"${json_esc(goal)}\"}") }
         return
     }
     if !dry_run {
         claim_active_cua_job(home, started_ns)
-        start_slow_voice_watchdog(home, started_ns, talk_mode)
+        start_slow_voice_watchdog(home, started_ns, talk_mode, from_call)
     }
 
     let prov_ov = if !provider_arg.trim().is_empty() { provider_arg.trim().clone() } else { load_cua_provider_override(home) }
@@ -774,7 +779,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         cua_write_status(home, if talk_mode { summary.clone() } else { "Done: $summary" })
         if from_call {
             let _ = voice_call_context(home, "Desktop task completed for '$goal': $summary")
-            speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { summary.clone() })
+            speak_text_if_active(home, if !speak_out.is_empty() { speak_out.clone() } else { summary.clone() })
         } else if !speak_out.is_empty() {
             speak_text(home, speak_out)
         } else if talk_mode {
@@ -785,8 +790,10 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         cua_write_status(home, "Failed: $summary")
         if from_call {
             let _ = voice_call_context(home, "Desktop task failed for '$goal': $summary")
+            speak_text_if_active(home, if !speak_out.is_empty() { speak_out.clone() } else { "Hit a snag: $summary" })
+        } else {
+            speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { "Hit a snag: $summary" })
         }
-        speak_text(home, if !speak_out.is_empty() { speak_out.clone() } else { "Hit a snag: $summary" })
         cua_toast("Condenser (Failed)", summary, "3400")
         fire_dev_fail_hook(home, goal, summary, "provider=${turn.provider} model=${turn.model} elapsed_ms=$elapsed_ms\nraw=${clean}\nerr=${turn.error}")
     }

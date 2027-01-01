@@ -71,7 +71,7 @@ fn build_realtime_prompt(home: str, extra_ctx: str) -> str needs { std.sys.Env, 
     }
     let wblk = if !wlist.is_empty() { "\nCurrently open desktop windows:\n$wlist" } else { "" }
     let eblk = if !extra_ctx.trim().is_empty() { "\nCurrent context:\n${extra_ctx.trim()}" } else { "" }
-    "You are Condenser, the user's live desktop voice assistant on Linux.\nSpeak naturally, concisely, and directly (1-2 short sentences; no filler, no robotic disclaimers).\nStay in conversation for questions you can answer directly from context. When the user asks you to perform a desktop action (focus or control an app, click/type/send, open files, check stats/clipboard, or run commands), emit a client delegation handoff with the complete request so Condenser's desktop agent executes it, acknowledge briefly, and report progress or results only when supplied via developer context messages — never invent tool results.\nIf you receive a developer update about a snag, slow task, or clipboard fallback, tell the user clearly and ask how they want to proceed.$wblk$eblk"
+    "You are Condenser, the user's live desktop voice assistant on Linux.\nSpeak naturally, concisely, and directly (1-2 short sentences; no filler, no robotic disclaimers).\nStay in conversation for questions you can answer directly from context. When the user asks you to perform a desktop action (focus or control an app, click/type/send, open files, check stats/clipboard, or run commands), emit a client delegation handoff with the complete request so Condenser's desktop agent executes it, acknowledge briefly, and report progress or results only when supplied via developer context messages — never invent tool results.\nNEVER create a delegation handoff for farewells or pleasantries like 'bye', 'cheers bye', 'hang up', 'thanks', or 'goodbye' — just say a brief goodbye.\nIf you receive a developer update about a snag, slow task, or clipboard fallback, tell the user clearly and ask how they want to proceed.$wblk$eblk"
 }
 
 pub fn voice_call_start(home: str, initial_say: str, extra_ctx: str) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -92,7 +92,33 @@ pub fn voice_call_start(home: str, initial_say: str, extra_ctx: str) -> (u8, str
     let say_arg = if !clean_say.is_empty() { " --say ${shell_quote(clean_say)}" } else { "" }
     let sh = "${shell_quote(rtc_bin)} --codex ${shell_quote(codex_bin)} --condenser-bin ${shell_quote(cond_bin)} --prompt ${shell_quote(prompt)}$say_arg"
     spawn_detached_sh(sh)
+    // Pop the live Call pill in condenserd so the user ALWAYS sees an active call and can hang up with Esc/V!
+    spawn_detached_sh("command -v condenserctl >/dev/null && condenserctl voice-call-show >/dev/null 2>&1 || true")
     (0u8, "{\"ok\":true,\"started\":true,\"provider\":\"codex-realtime\"}")
+}
+
+/// Speaks into an ALREADY-ACTIVE voice call only — never resurrects a hung-up call!
+pub fn voice_call_say_if_active(home: str, phrase: str) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let clean = phrase.replace("\n", " ").replace("\r", " ").trim().clone()
+    if clean.is_empty() { return (0u8, "{\"ok\":true,\"skipped\":true}") }
+    if clean.len() > 600u64 {
+        clean = clean[0u64..clean.floor_char_boundary(600u64)].clone()
+    }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let _ = try { std.sys.Fs.write_atomic("$cdir/last-tts-ts", std.bytes.of_str("$now_s\n").view_of())? }
+
+    let custom_cmd = std.sys.Env.var_non_empty("CONDENSER_VOICE_SPEAK_CMD") ?? ""
+    if custom_cmd.is_empty() { custom_cmd = load_section_field(home, "[voice]", "speak_cmd") }
+    if !custom_cmd.is_empty() {
+        let play_body = custom_cmd.replace("{{text}}", shell_quote(clean))
+        spawn_detached_sh(play_body)
+        return (0u8, "{\"ok\":true,\"provider\":\"custom\"}")
+    }
+    let (ok, resp) = voice_call_ctrl(home, "SAY $clean")
+    if ok { return (0u8, resp) }
+    (0u8, "{\"ok\":false,\"active\":false}")
 }
 
 pub fn voice_call_say(home: str, phrase: str) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {

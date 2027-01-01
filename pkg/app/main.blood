@@ -1106,10 +1106,19 @@ pub fn main() -> u8 {
                                         need_focus = true
                                     } else if cmd == "toggle" && visible {
                                         visible = false
+                                    } else if cmd == "voice-call-show" {
+                                        // Surface the compact Live · Call pill whenever a background escalation opens Codex Realtime
+                                        visible = true
+                                        s.layout = .VoicePill
+                                        s.voice_force_mode = 4u8
+                                        s.voice_continuous = true
+                                        s.voice_state = 1u8
+                                        if s.toast.is_empty() { s.toast = "Live · Codex Realtime" }
                                     } else if cmd == "voice" || cmd == "voice-live" {
                                         let want_live = cmd == "voice-live" || s.snap.voice.mode == "continuous"
-                                        if s.voice_force_mode == 4u8 && visible {
-                                            // Hang up live Codex Realtime call on second hotkey press
+                                        let (bg_call_act, _, _, _, _) = condenser.adapters.read_voice_call_state(s.home)
+                                        if s.voice_force_mode == 4u8 || bg_call_act {
+                                            // Hang up any active Codex Realtime call immediately on hotkey press!
                                             condenser.adapters.stop_voice_call(s.home)
                                             s.voice_continuous = false
                                             s.voice_force_mode = 0u8
@@ -1978,7 +1987,8 @@ pub fn main() -> u8 {
                                 } else {
                                     s.last_esc_ns = esc_now
                                 }
-                                if s.voice_force_mode == 4u8 {
+                                let (esc_call_act, _, _, _, _) = condenser.adapters.read_voice_call_state(s.home)
+                                if s.voice_force_mode == 4u8 || esc_call_act {
                                     condenser.adapters.stop_voice_call(s.home)
                                 } else if s.voice_state == 1u8 {
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)

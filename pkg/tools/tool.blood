@@ -868,6 +868,16 @@ pub fn speak_text(home: str, phrase: str) needs { std.sys.Env, std.sys.Fs, std.s
     let _ = voice_call_say(home, phrase)
 }
 
+pub fn speak_text_if_active(home: str, phrase: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let _ = voice_call_say_if_active(home, phrase)
+}
+
+pub fn copy_to_clipboard(txt: str) needs { std.sys.Process } {
+    // wl-copy forks a background Wayland clipboard-owner daemon that inherits stdout/stderr;
+    // it MUST be detached with stdio redirected to /dev/null so run_sh never times out and SIGKILLs it!
+    spawn_detached_sh("printf '%s' ${shell_quote(txt)} | wl-copy >/dev/null 2>&1")
+}
+
 pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.is_empty() {
         let _ = try { std.sys.Stdio.write_err_bytes("usage: condenser tool <search|context|windows|play|open|reveal|focus|copy|toast> ...\n")? }
@@ -934,7 +944,7 @@ pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
     if sub == "copy" {
         if args.len() < 2u64 { return 2u8 }
         let txt = args[1u64]
-        let _ = run_sh("printf '%s' ${shell_quote(txt)} | wl-copy", 2000u64)
+        copy_to_clipboard(txt)
         println("{\"ok\":true,\"chars\":${txt.len()}}")
         return 0u8
     }
@@ -947,7 +957,11 @@ pub fn tool_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
     }
     if sub == "speak" {
         if args.len() < 2u64 { return 2u8 }
-        speak_text(home, args[1u64])
+        if args[1u64] == "--if-active" && args.len() >= 3u64 {
+            speak_text_if_active(home, args[2u64])
+        } else {
+            speak_text(home, args[1u64])
+        }
         println("{\"ok\":true,\"spoken\":true}")
         return 0u8
     }

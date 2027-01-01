@@ -221,7 +221,7 @@ fn mcp_handle_call(home: str, session: str, name: str, args: std.json.Cursor, ra
     }
     if name == "condenser_copy" {
         let t = (try { args.field("text")?.as_str()? } catch { _ => "" })
-        let _ = run_sh("printf '%s' ${shell_quote(t)} | wl-copy", 2000u64)
+        copy_to_clipboard(t)
         return (false, "{\"ok\":true,\"chars\":${t.len()}}")
     }
     if name == "condenser_toast" {
