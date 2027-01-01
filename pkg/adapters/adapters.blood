@@ -2699,6 +2699,19 @@ pub fn read_cua_live_status(home: str, now_ts: i64) -> str needs { std.sys.Fs } 
     parts[1].trim().clone()
 }
 
+/// Records the most recently focused window (`~/.cache/condenser/cua-last-target.txt`) so follow-up
+/// voice commands ("In the message box, type ...") stay locked to that window for 120s!
+pub fn record_cua_last_target(home: str, app_hint: str, title_hint: str) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = "$home/.cache/condenser"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let a = app_hint.replace("\n", " ").replace("\t", " ").trim().clone()
+    let t = title_hint.replace("\n", " ").replace("\t", " ").trim().clone()
+    if a.is_empty() && t.is_empty() { return }
+    let line = "$now_s\t$a\t$t\n"
+    let _ = try { std.sys.Fs.write_atomic("$dir/cua-last-target.txt", std.bytes.of_str(line).view_of())? }
+}
+
 /// Arms a sequential 1-by-1 Wayland clipboard paste queue (`wl-copy --paste-once`) across text & image items!
 pub fn start_clipboard_paste_queue(home: str, items: [condenser.contract.Item]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if items.is_empty() { return "" }

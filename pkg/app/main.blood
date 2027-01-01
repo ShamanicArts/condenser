@@ -1511,6 +1511,12 @@ pub fn main() -> u8 {
                                                         }
                                                     }
                                                 } else if mact.kind == .FocusWindow {
+                                                    let foc_app = if dec.matched_item_ix is .Some(bix) && bix < s.snap.items.len() {
+                                                        s.snap.items[bix].subtitle.clone()
+                                                    } else {
+                                                        dec.target_text.clone()
+                                                    }
+                                                    condenser.adapters.record_cua_last_target(s.home, foc_app, dec.target_text)
                                                     if keep_live {
                                                         let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
                                                         s.toast = "Focused"

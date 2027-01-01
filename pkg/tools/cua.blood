@@ -5,7 +5,7 @@ namespace condenser.tools
 // Replaces scripts/condenser-cua-bg with pure-Blood image/JSON/policy loop.
 // ---------------------------------------------------------------------------
 
-const CUA_SYSTEM_PROMPT: str = "You are Condenser's background-seat GUI action model. You are ALREADY attached to the target window shown in the screenshot — any opening phrase like 'Focus <app>' is ALREADY satisfied, so NEVER waste steps searching for a button named after the app itself; immediately perform the requested actions INSIDE this window. Output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. Prefer {\"action\":\"click_token\",\"element_token\":\"...\",\"reason\":\"...\"} when an AT-SPI element clearly matches; if AT-SPI click has no effect or no token fits, use {\"action\":\"click\",\"x\":500,\"y\":500,\"reason\":\"...\"}. Other schemas: {\"action\":\"double_click\",\"x\":500,\"y\":500}, {\"action\":\"right_click\",\"x\":500,\"y\":500}, {\"action\":\"type\",\"text\":\"...\",\"enter\":false}, {\"action\":\"hotkey\",\"key\":\"Return\",\"modifiers\":[]}, {\"action\":\"scroll\",\"x\":500,\"y\":500,\"dx\":0,\"dy\":-3}, {\"action\":\"done\",\"reason\":\"concise report of what was seen or accomplished\"}, {\"action\":\"ask\",\"question\":\"...\"}. If the user says 'don't click send' / 'do not send', ALWAYS set enter:false and do NOT click Send. Never repeat an identical action that produced no visible change. If destructive/irreversible, ALWAYS emit ask."
+const CUA_SYSTEM_PROMPT: str = "You are Condenser's GUI action model. You are ALREADY attached to the target window shown in the screenshot — any opening phrase like 'Focus <app>' is ALREADY satisfied, so NEVER waste steps searching for a button named after the app itself; immediately perform the requested actions INSIDE this window. Output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. Prefer {\"action\":\"click_token\",\"element_token\":\"...\",\"reason\":\"...\"} when an AT-SPI element clearly matches; if AT-SPI click has no effect or tokens are unavailable, use {\"action\":\"click\",\"x\":500,\"y\":500,\"reason\":\"...\"}. Before typing into a message/input box, ALWAYS click/focus that entry element first OR pass its element_token or x,y directly inside {\"action\":\"type\",\"element_token\":\"...\",\"text\":\"...\",\"enter\":false} or {\"action\":\"type\",\"x\":500,\"y\":950,\"text\":\"...\",\"enter\":false}. Put ALL requested text (e.g. 'type X and then add Y') into the type action. After typing, inspect the next screenshot/tree to confirm the text actually appeared before emitting {\"action\":\"done\",\"reason\":\"...\"}. Other schemas: {\"action\":\"double_click\",\"x\":500,\"y\":500}, {\"action\":\"right_click\",\"x\":500,\"y\":500}, {\"action\":\"hotkey\",\"key\":\"Return\",\"modifiers\":[]}, {\"action\":\"scroll\",\"x\":500,\"y\":500,\"dx\":0,\"dy\":-3}, {\"action\":\"ask\",\"question\":\"...\"}. If the user says 'don't click send' / 'do not send', ALWAYS set enter:false and do NOT click Send. Never repeat an identical action that produced no visible change. If destructive/irreversible, ALWAYS emit ask."
 
 fn cua_write_status(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
     let cdir = "$home/.cache/condenser"
@@ -14,6 +14,80 @@ fn cua_write_status(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
     let clean = msg.replace("\n", " ").replace("\t", " ")
     let line = "$secs\t$clean\n"
     let _ = try { std.sys.Fs.write_atomic("$cdir/cua-status.txt", std.bytes.of_str(line).view_of())? }
+}
+
+fn cua_save_last_target(home: str, app_name: str, title: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let a = app_name.replace("\n", " ").replace("\t", " ").trim().clone()
+    let t = title.replace("\n", " ").replace("\t", " ").trim().clone()
+    let line = "$secs\t$a\t$t\n"
+    let _ = try { std.sys.Fs.write_atomic("$cdir/cua-last-target.txt", std.bytes.of_str(line).view_of())? }
+}
+
+fn cua_load_last_target(home: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match read_text_opt("$home/.cache/condenser/cua-last-target.txt") {
+        .Some(s) => s.trim().clone()
+        .None => return ("", "")
+    }
+    let parts = raw.split("\t")
+    if parts.len() < 2u64 { return ("", "") }
+    let ts = (try { std.num.parse_i64(parts[0].trim())? } catch { _ => 0i64 })
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if ts <= 0i64 || (now_s - ts) > 120i64 { return ("", "") }
+    let a = parts[1].trim().clone()
+    let t = if parts.len() >= 3u64 { parts[2].trim().clone() } else { "" }
+    (move a, move t)
+}
+
+fn load_dev_fail_hook(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("CONDENSER_DEV_FAIL_HOOK") is .Some(v) {
+        return v.trim().clone()
+    }
+    let cfg = match read_text_opt("$home/.config/condenser/config.toml") {
+        .Some(s) => move s
+        .None => return ""
+    }
+    let in_dev = false
+    let lines = cfg.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("[") {
+            in_dev = ln == "[dev]"
+        } else if in_dev && ln.starts_with("fail_hook") {
+            if (try { ln.find("=")? }) is .Ok(eq) {
+                let rhs = ln[(eq + 1u64)..ln.len()].trim()
+                if rhs.len() >= 2u64 && (rhs.byte(0u64) == 34u8 || rhs.byte(0u64) == 39u8) {
+                    let q = rhs.byte(0u64)
+                    let end: u64 = 1u64
+                    while end < rhs.len() && rhs.byte(end) != q { end += 1u64 }
+                    if end < rhs.len() { return rhs[1u64..end].clone() }
+                }
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn fire_dev_fail_hook(home: str, goal: str, app: str, pid: i64, sock: str, delivery: str, summary: str, hist: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let ts = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let last_vh = ""
+    if read_text_opt("$cdir/voice-history.jsonl") is .Some(vh) {
+        let vlines = vh.trim().split("\n")
+        if !vlines.is_empty() { last_vh = vlines[vlines.len() - 1u64].clone() }
+    }
+    let rep_p = "$cdir/last-cua-failure.txt"
+    let body = "Condenser CUA failure report (ts=$ts)\nGoal: $goal\nTarget: app=$app pid=$pid socket=$sock delivery=$delivery\nFailure: $summary\nLatest voice-history: $last_vh\nSteps:\n$hist\n"
+    let _ = try { std.sys.Fs.write_atomic(rep_p, std.bytes.of_str(body).view_of())? }
+    let hook = load_dev_fail_hook(home)
+    if hook.is_empty() { return }
+    let cmd = hook.replace("{{report}}", shell_quote(rep_p))
+    let _ = run_sh("nohup bash -c ${shell_quote(cmd)} >/dev/null 2>&1 &", 2000u64)
 }
 
 fn cua_log(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -306,7 +380,7 @@ fn extract_named_app_hint(gwords: [str]) -> str {
     w1.clone()
 }
 
-fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Option<CuaTargetWin> needs { std.sys.Fs, std.sys.Process } {
+fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Option<CuaTargetWin> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let raw = cua_call(sock, "list_windows", "{}")
     if !raw.starts_with("{") { return .None }
     let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
@@ -460,7 +534,29 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
         return .None
     }
 
-    // Pass 3: no specific window was named in the goal -> target the currently active Hyprland window
+    // Pass 2.5 (Context Continuity): if the goal didn't name a new app, stay locked to the window
+    // Condenser most recently focused or acted on (within 120s), even across dual monitors!
+    let (last_app, last_ttl) = cua_load_last_target(home)
+    if !last_app.is_empty() || !last_ttl.is_empty() {
+        let la_lo = lower_ascii(last_app)
+        let lt_lo = lower_ascii(last_ttl)
+        let j25: u64 = 0u64
+        while j25 < wins.len() {
+            let wa = lower_ascii(wins[j25].app_name)
+            let wt = lower_ascii(wins[j25].title)
+            let hit_a = !la_lo.is_empty() && (wa == la_lo || wa.contains(la_lo) || la_lo.contains(wa))
+            let hit_t = !lt_lo.is_empty() && lt_lo.len() >= 3u64 && (wt == lt_lo || wt.contains(lt_lo) || wa.contains(lt_lo))
+            if hit_a || hit_t {
+                return .Some(CuaTargetWin {
+                    app_name: wins[j25].app_name.clone(), title: wins[j25].title.clone(),
+                    pid: wins[j25].pid, window_id: wins[j25].window_id, has_wid: wins[j25].has_wid,
+                })
+            }
+            j25 += 1u64
+        }
+    }
+
+    // Pass 3: no specific window was named and no recent focus target -> target the currently active Hyprland window
     let apid = active_hypr_pid()
     if apid > 0i64 {
         let j3: u64 = 0u64
@@ -600,15 +696,19 @@ fn exec_cua_action(
         return cua_call(sock, "click", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000}$cap_kv$cnt_kv$btn_kv}")
     }
     if akind == "type" {
+        let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
         let has_xy = (try { acur.field("x")?.as_f64()? } is .Ok(_)) && (try { acur.field("y")?.as_f64()? } is .Ok(_))
-        let xy_kv = if has_xy {
+        let loc_kv = if !tok_raw.is_empty() && tokens_ok {
+            let tok = if !tok_raw.contains(":") { "${snap_id}:${tok_raw}" } else { move tok_raw }
+            ",\"element_token\":\"${json_esc(tok)}\""
+        } else if has_xy {
             let txf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
             let tyf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
             ",\"x\":$txf,\"y\":$tyf,\"coordinate_space\":{\"width\":1000,\"height\":1000}"
         } else {
             ""
         }
-        let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"$xy_kv}")
+        let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"$loc_kv}")
         let do_ent = (try { acur.field("enter")?.as_bool()? } catch { _ => false })
         if do_ent && !is_cua_killed(home, started_ns) {
             let _ = cua_call(sock, "press_key", "{$base_kv,\"key\":\"Return\"}")
@@ -676,6 +776,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             cua_log(home, "FAIL_CLOSED target not found: $tgt")
             cua_write_status(home, "Window not found: $tgt")
             cua_toast("Condenser", "Target window not found: $tgt", "3400")
+            if !dry_run { fire_dev_fail_hook(home, goal, "", 0i64, sock, "none", "Target window not found: $tgt", "") }
             if dry_run { println("{\"ok\":false,\"error\":\"Target window not found: ${json_esc(tgt)}\"}") }
             return
         }
@@ -685,11 +786,14 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         cua_toast("Condenser", "Target window changed; aborted safely", "3400")
         return
     }
+    if !dry_run { cua_save_last_target(home, win.app_name, win.title) }
     // Confirmed XWayland clients appear on cua-driver-x11.sock with full AT-SPI snapshot_id + X11 window_id!
+    let is_x11 = false
     if resolve_cua_x11_window(x11_sock, win.pid) is .Some(xwin) {
         cua_log(home, "ROUTE_X11 app=${xwin.app_name} pid=${xwin.pid} x11_wid=${xwin.window_id}")
         sock = x11_sock.clone()
         win = move xwin
+        is_x11 = true
     }
     let scope = "direct"
     if cua_requires_per_app_grant(home) {
@@ -715,6 +819,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     let session = "condenser-cua-${started_ns / 1_000_000i64}"
     let status_title = "Stopped before finishing (${win.app_name})"
     let final_msg = "Reached ${max_steps}-step limit without completion"
+    let job_failed = true
     let hist = ""
     let delivery = "background"
     let prev_act_sig = ""
@@ -794,6 +899,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if akind == "done" {
             status_title = "Done (${win.app_name})"
             final_msg = if reason.is_empty() { "Completed on ${win.app_name}" } else { reason.clone() }
+            job_failed = false
             if dry_run { println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}") }
             break
         }
@@ -840,6 +946,15 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             cua_write_status(home, "Sky → ${win.app_name} (foreground): $akind")
             ex = exec_cua_action(home, sock, win, session, delivery, akind, acur, snap_id, cap_id, tokens_ok, txt_a, started_ns)
         }
+        // Retry briefly if a physical key (e.g. just-released voice hotkey) or seat lane was momentarily busy!
+        let retry_n: u64 = 0u64
+        while retry_n < 3u64 && !is_cua_killed(home, started_ns) && (ex.contains("\"foreground_physical_keys\"") || ex.contains("\"primary_target_busy\"") || ex.contains("\"lane_busy\"")) {
+            retry_n += 1u64
+            cua_log(home, "RETRY_BUSY step=$step attempt=$retry_n app=${win.app_name}")
+            let wargs: Vec<str> = ["0.35"]
+            let _ = run_cmd("sleep", wargs.view_of(), 700u64)
+            ex = exec_cua_action(home, sock, win, session, delivery, akind, acur, snap_id, cap_id, tokens_ok, txt_a, started_ns)
+        }
         cua_log(home, "EXEC $step: $ex")
         let ex_cur = std.json.Cursor.new(std.bytes.of_str(ex).view_of())
         let ex_err = (try { ex_cur.field("error")?.as_str()? } catch { _ => "" })
@@ -878,6 +993,9 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     let _ = cua_call(sock, "end_session", "{\"session\":\"$session\"}")
     cua_write_status(home, "$status_title: $final_msg")
     cua_toast(status_title, final_msg, "3400")
+    if !dry_run && job_failed {
+        fire_dev_fail_hook(home, goal, win.app_name, win.pid, sock, delivery, "$status_title: $final_msg", hist)
+    }
 }
 
 pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
