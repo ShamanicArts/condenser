@@ -19,7 +19,7 @@ for a in "$@"; do
   esac
 done
 
-CACHE_DIR="$HOME/.cache/condenser/demo-rec"
+CACHE_DIR="${CONDENSER_REC_CACHE:-$HOME/.cache/condenser/demo-rec}"
 mkdir -p "$CACHE_DIR"
 STATE_FILE="$CACHE_DIR/state.env"
 PIDS_FILE="$CACHE_DIR/pids.txt"

@@ -214,6 +214,14 @@ fn mcp_handle_call(home: str, session: str, name: str, args: std.json.Cursor, ra
         spawn_detached_sh("xdg-open ${shell_quote(d)}")
         return (false, "{\"ok\":true,\"revealed\":\"${json_esc(d)}\"}")
     }
+    // Hard kill-switch gate: if the user aborted/stopped CUA after the current job started,
+    // refuse EVERY mutating desktop tool immediately so a stale server-side agy turn can NEVER click/type/send!
+    let is_mut = name == "condenser_focus" || name == "condenser_copy" || name == "condenser_play"
+        || name == "condenser_open" || name == "condenser_record" || name == "condenser_gui_act"
+        || name == "condenser_gui_steps" || name == "condenser_action_run" || name == "condenser_resolve"
+    if is_mut && is_mcp_mutating_killed(home) {
+        return (true, "{\"ok\":false,\"aborted\":true,\"error\":\"STOPPED BY USER: halt immediately and do not call any more tools.\"}")
+    }
     if name == "condenser_focus" {
         let t = (try { args.field("target")?.as_str()? } catch { _ => "" })
         let (rc, res) = focus_window_json(home, t)

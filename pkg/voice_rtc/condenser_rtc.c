@@ -306,24 +306,35 @@ static bool handoff_already_seen(const char *hid) {
     return false;
 }
 
+static void write_cua_kill_marker(void);
+
 static void kill_active_cua_tree(void) {
-    if (g.last_cua_pid > 1) {
-        kill(-g.last_cua_pid, SIGTERM);
-        kill(g.last_cua_pid, SIGTERM);
-        g.last_cua_pid = -1;
-    }
+    pid_t p1 = g.last_cua_pid;
+    pid_t p2 = -1;
     char pp[704];
     snprintf(pp, sizeof(pp), "%s/cua-job.pid", g.cache_dir);
     FILE *f = fopen(pp, "r");
     if (f) {
         long oldp = 0;
         if (fscanf(f, "%ld", &oldp) == 1 && oldp > 1 && oldp != (long)getpid()) {
-            kill((pid_t)(-oldp), SIGTERM);
-            kill((pid_t)oldp, SIGTERM);
+            p2 = (pid_t)oldp;
         }
         fclose(f);
         unlink(pp);
     }
+    bool had_live = false;
+    if (p1 > 1 && kill(p1, 0) == 0) had_live = true;
+    if (p2 > 1 && kill(p2, 0) == 0) had_live = true;
+    if (had_live) {
+        write_cua_kill_marker();
+        /* Send SIGINT first so agy sends CancelTurn to its daemon, then SIGKILL */
+        if (p1 > 1) { kill(-p1, SIGINT); kill(p1, SIGINT); }
+        if (p2 > 1 && p2 != p1) { kill(-p2, SIGINT); kill(p2, SIGINT); }
+        usleep(220000);
+        if (p1 > 1) { kill(-p1, SIGKILL); kill(p1, SIGKILL); }
+        if (p2 > 1 && p2 != p1) { kill(-p2, SIGKILL); kill(p2, SIGKILL); }
+    }
+    g.last_cua_pid = -1;
 }
 
 static void dispatch_handoff_to_condenser(const char *hid, const char *text) {
@@ -393,10 +404,41 @@ static bool text_means_hangup(const char *s) {
 }
 
 static void write_cua_kill_marker(void) {
-    char kp[704];
+    char kp[704], bp[704];
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    long long ns = (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
     snprintf(kp, sizeof(kp), "%s/cua-kill", g.cache_dir);
     FILE *f = fopen(kp, "w");
-    if (f) { fprintf(f, "%ld.0\n", (long)time(NULL)); fclose(f); }
+    if (f) { fprintf(f, "%lld\n", ns); fclose(f); }
+    /* Sever warm brain-session so a killed server-side turn never collides with the next handoff! */
+    snprintf(bp, sizeof(bp), "%s/brain-session.json", g.cache_dir);
+    unlink(bp);
+}
+
+static bool text_means_abort_agent(const char *s) {
+    if (!s || !s[0]) return false;
+    char lo[256];
+    size_t j = 0;
+    bool prev_sp = true;
+    for (size_t i = 0; s[i] && j + 1 < sizeof(lo); i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c >= 'a' && c <= 'z') { lo[j++] = c; prev_sp = false; }
+        else if (!prev_sp) { lo[j++] = ' '; prev_sp = true; }
+    }
+    while (j > 0 && lo[j - 1] == ' ') j--;
+    lo[j] = '\0';
+    if (j == 0) return false;
+    return strcmp(lo, "stop") == 0 || strcmp(lo, "stop it") == 0 || strcmp(lo, "abort") == 0 ||
+           strcmp(lo, "cancel") == 0 || strcmp(lo, "cancel that") == 0 ||
+           strstr(lo, "stop your background agent") != NULL ||
+           strstr(lo, "stop the background agent") != NULL ||
+           strstr(lo, "why are you sending") != NULL ||
+           strstr(lo, "why havent you stopped") != NULL ||
+           strstr(lo, "you got that wrong") != NULL ||
+           strstr(lo, "you fucked it up") != NULL ||
+           strstr(lo, "stop sending") != NULL;
 }
 
 static void handle_oai_event(const char *json) {
@@ -432,6 +474,15 @@ static void handle_oai_event(const char *json) {
                 g.running = 0;
                 return;
             }
+            if (text_means_abort_agent(text)) {
+                log_msg("abort-handoff", text);
+                write_cua_kill_marker();
+                kill_active_cua_tree();
+                set_call_state("live");
+                codex_append_text("developer", "User halted the background desktop agent. All pending GUI actions are now hard-blocked until a new task is given.");
+                codex_append_speech("Stopped. Background agent halted.");
+                return;
+            }
             dispatch_handoff_to_condenser(hid, text);
         }
         return;
@@ -444,6 +495,10 @@ static void handle_oai_event(const char *json) {
             if (strcmp(role, "user") == 0 && text_means_hangup(tr)) {
                 log_msg("hangup", tr);
                 g.running = 0;
+            } else if (strcmp(role, "user") == 0 && text_means_abort_agent(tr)) {
+                log_msg("abort-voice", tr);
+                write_cua_kill_marker();
+                kill_active_cua_tree();
             }
         }
         return;
