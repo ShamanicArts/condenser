@@ -145,8 +145,134 @@ fn is_destructive_phrase(lo: str) -> bool {
 fn is_background_cua_phrase(lo: str) -> bool {
     lo.starts_with("computer use ") || lo.starts_with("computer ") || lo.starts_with("cua ")
         || lo.starts_with("sky ") || lo.starts_with("skydive ")
-        || lo.starts_with("gui ") || lo.starts_with("click ") || lo.starts_with("type ")
-        || lo.starts_with("press ") || lo.starts_with("scroll ")
+        || lo.starts_with("gui ") || lo.starts_with("click ") || lo.starts_with("double click ")
+        || lo.starts_with("right click ") || lo.starts_with("type ")
+        || lo.starts_with("press ") || lo.starts_with("scroll ") || lo.starts_with("select ")
+}
+
+fn is_multistep_gui_command(lo: str) -> bool {
+    let has_opener = lo.starts_with("focus ") || lo.starts_with("switch to ") || lo.starts_with("go to ")
+        || lo.starts_with("go into ") || lo.starts_with("jump to ") || lo.starts_with("open ")
+        || lo.starts_with("launch ") || lo.starts_with("bring up ") || lo.starts_with("pull up ")
+        || lo.starts_with("in ") || lo.starts_with("on ") || lo.starts_with("send ")
+        || lo.starts_with("write ") || lo.starts_with("reply ")
+    if !has_opener { return false }
+    let has_gui_cue = lo.contains("message box") || lo.contains("text box") || lo.contains("input box")
+        || lo.contains("chat box") || lo.contains("search bar") || lo.contains("search box")
+        || lo.contains("compose box") || lo.contains("composer") || lo.contains("address bar")
+        || lo.contains("type a message") || lo.contains("send a message") || lo.contains("in the message")
+        || lo.contains("in the chat") || lo.contains("in the box") || lo.contains("click send")
+        || lo.contains("hit enter") || lo.contains("press enter") || lo.contains("dont click")
+        || lo.contains("do not click") || lo.contains("and type ") || lo.contains("then type ")
+        || lo.contains("and click ") || lo.contains("then click ") || lo.contains("and press ")
+        || lo.contains("then press ") || lo.contains("and focus ") || lo.contains("then focus ")
+        || lo.contains("and send ") || lo.contains("then send ") || lo.contains("and scroll ")
+        || lo.contains("then scroll ") || lo.contains("and write ") || lo.contains("then write ")
+        || lo.contains("that says ")
+    if has_gui_cue { return true }
+    // Repeated "focus X ... focus Y" (e.g. "Focus RustCord, focus general chat ...")
+    if lo.starts_with("focus ") && lo.len() > 6u64 {
+        let rest = lo[6u64..lo.len()].clone()
+        if rest.contains(" focus ") { return true }
+    }
+    false
+}
+
+pub fn phonetic_norm(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let raw_c = s.byte(i)
+        let c = if raw_c >= 65u8 && raw_c <= 90u8 { raw_c + 32u8 } else { raw_c }
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if !is_alnum {
+            i += 1u64
+            continue
+        }
+        // ph -> f
+        if c == 112u8 && (i + 1u64) < s.len() {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 104u8 || nxt == 72u8 {
+                if prev != 102u8 { b.push_byte(102u8); prev = 102u8 }
+                i += 2u64
+                continue
+            }
+        }
+        // c -> k, d -> t (handles rustcode vs rustcord, k/c homophones), z -> s
+        let mapped = if c == 99u8 { 107u8 } else if c == 100u8 { 116u8 } else if c == 122u8 { 115u8 } else { c }
+        // Collapse repeated letters ("russcord" -> "ruskort", "rustcord" -> "rustkort")
+        if mapped != prev {
+            b.push_byte(mapped)
+            prev = mapped
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+pub fn levenshtein_u64(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    if m > 40u64 || n > 40u64 { return 99u64 }
+    let prev_row: Vec<u64> = []
+    let j: u64 = 0u64
+    while j <= n { prev_row.push(j); j += 1u64 }
+    let i: u64 = 0u64
+    while i < m {
+        let cur_row: Vec<u64> = [i + 1u64]
+        let ca = a.byte(i)
+        let k: u64 = 0u64
+        while k < n {
+            let cost = if ca == b.byte(k) { 0u64 } else { 1u64 }
+            let del = prev_row[k + 1u64] + 1u64
+            let ins = cur_row[k] + 1u64
+            let sub = prev_row[k] + cost
+            let best = if del < ins { del } else { ins }
+            let best2 = if sub < best { sub } else { best }
+            cur_row.push(best2)
+            k += 1u64
+        }
+        prev_row = move cur_row
+        i += 1u64
+    }
+    prev_row[n]
+}
+
+pub fn fuzzy_target_score(target_norm: str, target_squish: str, cand_norm: str, cand_squish: str) -> u64 {
+    if cand_norm.is_empty() || target_norm.is_empty() { return 0u64 }
+    if cand_norm == target_norm || cand_squish == target_squish { return 98u64 }
+    if cand_norm.starts_with(target_norm) || cand_squish.starts_with(target_squish) || has_word(cand_norm, target_norm) {
+        return 94u64
+    }
+    if target_norm.len() >= 4u64 && (cand_norm.contains(target_norm) || cand_squish.contains(target_squish)) {
+        return 88u64
+    }
+    // Check stem before dash/space (e.g. "bb-desktop" -> "bb", "vivaldi-snapshot" -> "vivaldi")
+    let stem = cand_norm.split(" ")[0]
+    if stem.len() >= 2u64 && (stem == target_norm || stem == target_squish) { return 94u64 }
+    // Fuzzy Levenshtein + phonetic matching for real STT mishearings ("russcord" / "rust code" -> "rustcord")
+    let tlen = target_squish.len()
+    let clen = cand_squish.len()
+    if tlen >= 4u64 && clen >= 4u64 {
+        let len_diff = if tlen > clen { tlen - clen } else { clen - tlen }
+        if len_diff <= 2u64 {
+            let d = levenshtein_u64(target_squish, cand_squish)
+            if d == 1u64 && tlen >= 5u64 { return 92u64 }
+            if d <= 2u64 && tlen >= 7u64 && clen >= 7u64 { return 89u64 }
+        }
+        let tp = phonetic_norm(target_norm)
+        let cp = phonetic_norm(cand_norm)
+        if tp.len() >= 5u64 && cp.len() >= 5u64 {
+            let pd = levenshtein_u64(tp, cp)
+            if pd == 0u64 { return 94u64 }
+            if pd == 1u64 { return 91u64 }
+            if pd == 2u64 && tp.len() >= 7u64 && cp.len() >= 7u64 { return 88u64 }
+        }
+    }
+    0u64
 }
 
 fn is_screen_inspect_phrase(lo: str) -> bool {
@@ -216,20 +342,9 @@ fn score_item_target_match(it: condenser.contract.Item, target_norm: str, target
     let title_squish = condenser.index.squish_alnum(it.title)
     let sub_norm = condenser.index.normalize_words(it.subtitle)
     let sub_squish = condenser.index.squish_alnum(it.subtitle)
-    // Require genuine textual evidence — NEVER auto-execute an unrelated #1 hit by rank alone!
-    if title_norm == target_norm || title_squish == target_squish || sub_norm == target_norm || sub_squish == target_squish {
-        return 98u64
-    }
-    if title_norm.starts_with(target_norm) || title_squish.starts_with(target_squish)
-        || sub_norm.starts_with(target_norm) || sub_squish.starts_with(target_squish)
-        || has_word(title_norm, target_norm) || has_word(sub_norm, target_norm)
-    {
-        return 94u64
-    }
-    if target_norm.len() >= 4u64 && (title_norm.contains(target_norm) || title_squish.contains(target_squish) || sub_norm.contains(target_norm)) {
-        return 88u64
-    }
-    0u64
+    let s1 = fuzzy_target_score(target_norm, target_squish, title_norm, title_squish)
+    let s2 = fuzzy_target_score(target_norm, target_squish, sub_norm, sub_squish)
+    if s1 >= s2 { s1 } else { s2 }
 }
 
 fn find_best_by_kind(
@@ -520,8 +635,9 @@ pub fn decide(
         }
     }
 
-    // 3.5. Background Computer Use checked BEFORE wizards so "click volume control" stays CUA!
-    if is_background_cua_phrase(lo) {
+    // 3.5. Background Computer Use checked BEFORE wizards & single-step focus so multi-step GUI commands
+    // ("Focus RustCord, focus Slop Cartel and type a message in the message box...") ALWAYS run CUA!
+    if is_background_cua_phrase(lo) || is_multistep_gui_command(lo) {
         let body = if has_prefix(lo, "computer use ") {
             strip_prefix_raw(raw, 13u64)
         } else if has_prefix(lo, "computer ") {
@@ -846,4 +962,149 @@ pub fn decide(
         reason: "AGENT · Zero local matches — escalating",
         target_text: move raw,
     }
+}
+
+fn has_internal_sentence_break(raw: str) -> bool {
+    let tr = raw.trim()
+    if tr.len() < 8u64 { return false }
+    let i: u64 = 2u64
+    while (i + 2u64) < tr.len() {
+        let b = tr.byte(i)
+        if (b == 46u8 || b == 63u8 || b == 33u8) && tr.byte(i + 1u64) == 32u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Principled Plain-Dictation vs Command classifier:
+/// Distinguishes spoken prose meant to be pasted (monologues, replies to agents/people)
+/// from imperative desktop commands and concise questions.
+pub fn looks_like_plain_dictation(raw_utterance: str, is_question: bool) -> bool {
+    let lo = condenser.index.normalize_words(raw_utterance)
+    if lo.is_empty() { return false }
+    let wc = word_count(lo)
+    // Explicit agent or desktop command openers are NEVER hijacked into plain dictation!
+    let explicit_cmd_or_ask = lo.starts_with("ask ") || lo.starts_with("condenser ") || lo.starts_with("hey condenser ")
+        || lo.starts_with("what ") || lo.starts_with("how ") || lo.starts_with("why ")
+        || lo.starts_with("who ") || lo.starts_with("where ") || lo.starts_with("when ")
+        || lo.starts_with("which ") || lo.starts_with("find ") || lo.starts_with("search ")
+        || lo.starts_with("show ") || lo.starts_with("check ") || lo.starts_with("explain ")
+        || lo.starts_with("tell me ") || lo.starts_with("list ") || lo.starts_with("define ")
+        || lo.starts_with("calculate ") || lo.starts_with("convert ")
+        || lo.starts_with("open ") || lo.starts_with("focus ") || lo.starts_with("switch ")
+        || lo.starts_with("launch ") || lo.starts_with("play ") || lo.starts_with("watch ")
+        || lo.starts_with("click ") || lo.starts_with("type ") || lo.starts_with("press ")
+        || lo.starts_with("scroll ") || lo.starts_with("run ") || lo.starts_with("set ")
+        || lo.starts_with("mute ") || lo.starts_with("unmute ") || lo.starts_with("turn ")
+        || lo.starts_with("start ") || lo.starts_with("stop ") || lo.starts_with("restart ")
+        || lo.starts_with("spawn ") || lo.starts_with("new thread ")
+        || lo.starts_with("sky ") || lo.starts_with("skydive ") || lo.starts_with("cua ")
+        || lo.starts_with("computer ") || lo.starts_with("gui ")
+    if explicit_cmd_or_ask { return false }
+    // Conversational / first-person monologue openers -> plain dictation
+    let conv_opener = lo.starts_with("listen ") || lo.starts_with("yeah ") || lo.starts_with("yes ")
+        || lo.starts_with("no ") || lo.starts_with("okay ") || lo.starts_with("ok ")
+        || lo.starts_with("so ") || lo.starts_with("well ") || lo.starts_with("actually ")
+        || lo.starts_with("basically ") || lo.starts_with("honestly ") || lo.starts_with("frankly ")
+        || lo.starts_with("look ") || lo.starts_with("right ") || lo.starts_with("um ") || lo.starts_with("uh ")
+        || lo.starts_with("i just ") || lo.starts_with("i want ") || lo.starts_with("i think ")
+        || lo.starts_with("i need ") || lo.starts_with("i dont ") || lo.starts_with("im ")
+        || lo.starts_with("i have ") || lo.starts_with("i mean ") || lo.starts_with("i was ")
+        || lo.starts_with("we have ") || lo.starts_with("we need ") || lo.starts_with("we should ")
+        || lo.starts_with("there are ") || lo.starts_with("there is ") || lo.starts_with("its ")
+        || lo.starts_with("it is ") || lo.starts_with("that is ") || lo.starts_with("the thing ")
+        || lo.starts_with("you need ") || lo.starts_with("dont ")
+    if conv_opener && wc >= 7u64 { return true }
+    if has_internal_sentence_break(raw_utterance) && wc >= 10u64 && !is_question { return true }
+    if wc >= 14u64 && !is_question { return true }
+    false
+}
+
+/// Authoritative Voice Decision Entry Point:
+///   force_mode = 0 (auto): commands / multi-step GUI / wizards / plain dictation classifier
+///   force_mode = 1 (Copy keybind `C`): ALWAYS CopyTranscript (keybind strictly wins)
+///   force_mode = 2 (Sky keybind `U`): ALWAYS RunBackgroundCua (unless destructive -> BlockIrreversible)
+pub fn decide_voice(
+    raw_utterance: str,
+    is_question: bool,
+    force_mode: u8,
+    idx: condenser.index.SearchIndex,
+    model: condenser.semantic.BlinkModel,
+    router: condenser.semantic.SemanticRouter,
+    items: [condenser.contract.Item],
+    aliases: [(str, str)],
+    cfg_actions: [condenser.contract.ConfiguredAction],
+    grammars: [condenser.contract.GrammarRule],
+    now_ts: i64,
+    brain_g: Map<str, i64>,
+    brain_q: Map<str, i64>,
+) -> DecisionResult {
+    let trimmed = raw_utterance.trim().clone()
+    if trimmed.is_empty() {
+        return DecisionResult { verdict: .ShowMatches, reason: "empty" }
+    }
+    // 1. Keybind ALWAYS wins!
+    if force_mode == 1u8 {
+        return DecisionResult {
+            verdict: .CopyTranscript,
+            blast: .ReadOnly,
+            confidence: 100u64,
+            reason: "keybind_copy",
+            target_text: move trimmed,
+        }
+    }
+    let lo_all = condenser.index.normalize_words(trimmed)
+    if force_mode == 2u8 {
+        if is_destructive_phrase(lo_all) {
+            return DecisionResult {
+                verdict: .BlockIrreversible,
+                blast: .Irreversible,
+                confidence: 96u64,
+                reason: "keybind_sky_confirm",
+                target_text: move trimmed,
+            }
+        }
+        return DecisionResult {
+            verdict: .RunBackgroundCua,
+            blast: .SideEffect,
+            confidence: 100u64,
+            reason: "keybind_sky",
+            target_text: move trimmed,
+        }
+    }
+    // 2. Normal decision engine (handles explicit prefixes, multi-step GUI commands, fuzzy focus/open, wizards, grammars)
+    let dec = decide(
+        trimmed,
+        is_question,
+        idx,
+        model,
+        router,
+        items,
+        aliases,
+        cfg_actions,
+        grammars,
+        now_ts,
+        brain_g,
+        brain_q,
+    )
+    // 3. Plain-dictation classifier only applies when auto-routing fell through to generic Agent/ShowMatches
+    if (dec.verdict == .EscalateAgent || dec.verdict == .ShowMatches)
+        && dec.reason != "question"
+        && dec.reason != "discovery"
+        && dec.reason != "screen_inspect"
+        && dec.reason != "search"
+        && dec.reason != "search_empty"
+        && looks_like_plain_dictation(trimmed, is_question)
+    {
+        return DecisionResult {
+            verdict: .CopyTranscript,
+            blast: .ReadOnly,
+            confidence: 90u64,
+            reason: "plain_dictation",
+            target_text: move trimmed,
+        }
+    }
+    move dec
 }

@@ -244,3 +244,92 @@ test "custom third-party plugin grammar dispatches to RunRunner and respects Bla
     let risky = run_decide("purge staging", items.view_of(), no_alias.view_of(), grammars.view_of())
     assert risky.verdict == .BlockIrreversible
 }
+
+fn run_decide_voice(
+    raw: str,
+    is_q: bool,
+    force_mode: u8,
+    items: [condenser.contract.Item],
+    aliases: [(str, str)],
+    grammars: [condenser.contract.GrammarRule],
+) -> DecisionResult {
+    let model = condenser.semantic.BlinkModel {}
+    let router = condenser.semantic.SemanticRouter {}
+    let idx = condenser.index.build_with_semantic(items, model)
+    let cfg: Vec<condenser.contract.ConfiguredAction> = []
+    let bg: Map<str, i64> = Map.new()
+    let bq: Map<str, i64> = Map.new()
+    decide_voice(raw, is_q, force_mode, idx, model, router, items, aliases, cfg.view_of(), grammars, 1_798_823_500i64, bg, bq)
+}
+
+test "voice command vs plain dictation classifier, fuzzy STT focus, and strict keybind overrides" {
+    let items = fixture_items()
+    items.push(condenser.contract.Item {
+        id: "win:rustcord",
+        kind: .Window,
+        title: "RustCord",
+        subtitle: "rustcord",
+        search_text: "rustcord chat",
+        default_action: condenser.contract.Action {
+            key_hint: "RET",
+            label: "Focus",
+            kind: .FocusWindow,
+            target: "0x9999",
+            primary: true,
+        },
+    })
+    let no_alias: Vec<(str, str)> = []
+    let no_gram: Vec<condenser.contract.GrammarRule> = []
+
+    // Multi-step natural-language desktop command WITHOUT "Sky" prefix -> MUST run CUA, NEVER hijack into CopyTranscript!
+    let ms1 = run_decide_voice(
+        "Focus Rust code, focus Slop Cartel and send a message in the message box, or type a message in the message box that says, Hi Slop Cartel, sent from Condenser. Don't click send just yet",
+        false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
+    )
+    assert ms1.verdict == .RunBackgroundCua
+
+    // Explicit "Sky" prefix + STT mishearing -> RunBackgroundCua
+    let ms2 = run_decide_voice(
+        "Sky. Focus Russcord. Then focus Slop Cartel. In the message box type, Sup, Slop Cartel, sent from Condenser",
+        false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
+    )
+    assert ms2.verdict == .RunBackgroundCua
+
+    // Single-step fuzzy STT window focus ("russcord" / "rust code" -> RustCord 0x9999)
+    let f1 = run_decide_voice("Focus Russcord", false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert f1.verdict == .AutoExecute
+    let .Some(fa1) = f1.matched_action else { std.test.fail_msg("expected fuzzy focus match for russcord"); return }
+    assert fa1.target == "0x9999"
+
+    let f2 = run_decide_voice("Focus Rust code", false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert f2.verdict == .AutoExecute
+    let .Some(fa2) = f2.matched_action else { std.test.fail_msg("expected fuzzy focus match for rust code"); return }
+    assert fa2.target == "0x9999"
+
+    // Plain conversational dictations -> MUST route to CopyTranscript cleanly
+    let d1 = run_decide_voice(
+        "Listen, okay? I just want to optimize for having avatars I can test ASAP. That's all. I just want to optimize for having that early.",
+        false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
+    )
+    assert d1.verdict == .CopyTranscript
+
+    let d2 = run_decide_voice(
+        "Okay cool, you can keep going through the work now.",
+        false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
+    )
+    assert d2.verdict == .CopyTranscript
+
+    // Questions still go to Agent, NOT swallowed as plain dictation
+    let q1 = run_decide_voice("What is an aphorism?", true, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert q1.verdict == .EscalateAgent
+
+    // Keybind overrides ALWAYS win!
+    // Copy keybind (force_mode=1) overrides even an explicit desktop command
+    let kb_copy = run_decide_voice("Focus RustCord", false, 1u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert kb_copy.verdict == .CopyTranscript
+    assert kb_copy.target_text == "Focus RustCord"
+
+    // Sky keybind (force_mode=2) overrides even a long conversational-looking instruction
+    let kb_sky = run_decide_voice("Listen, go click the second tab and scroll down to the bottom of the page please", false, 2u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert kb_sky.verdict == .RunBackgroundCua
+}

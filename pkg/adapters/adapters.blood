@@ -2688,6 +2688,17 @@ pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs,
     let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
 }
 
+/// Reads the live 1-line CUA progress status (`~/.cache/condenser/cua-status.txt`) if updated within 12s.
+pub fn read_cua_live_status(home: str, now_ts: i64) -> str needs { std.sys.Fs } {
+    let p = "$home/.cache/condenser/cua-status.txt"
+    let raw = (std.sys.Fs.read_text(p) catch { _ => return "" }).trim().clone()
+    let parts = raw.split("\t")
+    if parts.len() < 2u64 { return "" }
+    let ts = (try { std.num.parse_i64(parts[0].trim())? } catch { _ => 0i64 })
+    if ts <= 0i64 || (now_ts - ts) > 12i64 { return "" }
+    parts[1].trim().clone()
+}
+
 /// Arms a sequential 1-by-1 Wayland clipboard paste queue (`wl-copy --paste-once`) across text & image items!
 pub fn start_clipboard_paste_queue(home: str, items: [condenser.contract.Item]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if items.is_empty() { return "" }

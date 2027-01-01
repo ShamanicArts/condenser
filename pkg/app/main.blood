@@ -464,6 +464,55 @@ pub fn main() -> u8 {
                 return condenser.tools.mcp_cli(home)
             } else if sub == "cua-bg" {
                 return condenser.tools.cua_cli(home, rest.view_of())
+            } else if sub == "voice-eval" {
+                let fmode: u8 = 0u8
+                let parts: Vec<str> = []
+                let ri: u64 = 0u64
+                while ri < rest.len() {
+                    if rest[ri] == "--force" && ri + 1u64 < rest.len() {
+                        let fv = rest[ri + 1u64]
+                        fmode = if fv == "1" || fv == "copy" { 1u8 } else if fv == "2" || fv == "sky" { 2u8 } else { 0u8 }
+                        ri += 2u64
+                    } else {
+                        parts.push(rest[ri].clone())
+                        ri += 1u64
+                    }
+                }
+                let raw_u = ""
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    if pi > 0u64 { raw_u = "$raw_u ${parts[pi]}" } else { raw_u = parts[pi].clone() }
+                    pi += 1u64
+                }
+                let blink = condenser.semantic.load_blink_model(home)
+                let now_ts = condenser.adapters.unix_now_secs()
+                let snap = condenser.adapters.load_live_snapshot(home)
+                let sem_router = build_router_with_routes(blink, snap.routes.view_of())
+                let idx = condenser.index.build_with_semantic(snap.items.view_of(), blink)
+                let (brain_g, brain_q) = condenser.adapters.load_brain_boosts(home)
+                let (clean_u, is_q) = strip_voice_trailing_punct(raw_u)
+                let dec = condenser.decision.decide_voice(
+                    clean_u,
+                    is_q,
+                    fmode,
+                    idx,
+                    blink,
+                    sem_router,
+                    snap.items.view_of(),
+                    snap.aliases.view_of(),
+                    snap.configured_actions.view_of(),
+                    snap.grammars.view_of(),
+                    now_ts,
+                    brain_g,
+                    brain_q,
+                )
+                let matched_t = match dec.matched_item_ix {
+                    .Some(ix) => if ix < snap.items.len() { snap.items[ix].title.clone() } else { "" }
+                    .None => ""
+                }
+                let out_j = "{\"verdict\":\"${dec.verdict}\",\"blast\":\"${dec.blast}\",\"confidence\":${dec.confidence},\"reason\":\"${json_esc_main(dec.reason)}\",\"target_text\":\"${json_esc_main(dec.target_text)}\",\"matched_title\":\"${json_esc_main(matched_t)}\"}\n"
+                let _ = try { std.sys.Stdio.write_out(out_j)? }
+                return 0u8
             } else if sub == "version" || sub == "--version" || sub == "-V" {
                 let _ = try { std.sys.Stdio.write_out("condenser 0.0.2 (pure-blood)\n")? }
                 return 0u8
@@ -1181,20 +1230,30 @@ pub fn main() -> u8 {
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .VoiceCommitMode(fm) {
-                                // Intuitive dual behavior:
-                                // - Pressed BEFORE speaking (<220ms speech): toggles armed mode (Sky / Copy) and keeps recording!
-                                // - Pressed AFTER speaking (>=220ms speech): stops recording now and routes straight to Sky / Copy!
+                                // Pressing U (Sky, fm=2) enters STICKY Live Sky Mode so the pill stays open for continuous commands!
+                                // Pressing C (Copy, fm=1) arms or immediately commits plain transcription to clipboard!
                                 if s.voice_state == 1u8 && s.voice_speech_ticks >= 4u64 {
                                     s.voice_force_mode = fm
+                                    if fm == 2u8 { s.voice_continuous = true }
                                     s.voice_heard_speech = false
                                     s.voice_speech_ticks = 0u64
                                     s.voice_silence_ticks = 0u64
-                                    s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Sky CUA…" } else { "" }
+                                    s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Live Sky…" } else { "" }
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)
                                     s.voice_state = 2u8
+                                } else if fm == 2u8 {
+                                    if s.voice_force_mode == 2u8 && s.voice_continuous {
+                                        s.voice_force_mode = 0u8
+                                        s.voice_continuous = false
+                                        s.toast = ""
+                                    } else {
+                                        s.voice_force_mode = 2u8
+                                        s.voice_continuous = true
+                                        s.toast = "Live Sky · speak commands"
+                                    }
                                 } else {
                                     s.voice_force_mode = if s.voice_force_mode == fm { 0u8 } else { fm }
-                                    s.toast = if s.voice_force_mode == 2u8 { "Sky CUA armed" } else if s.voice_force_mode == 1u8 { "Copy armed" } else { "" }
+                                    s.toast = if s.voice_force_mode == 1u8 { "Copy armed" } else { "" }
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .TickVoiceWave {
@@ -1224,6 +1283,11 @@ pub fn main() -> u8 {
                                             s.voice_silence_ticks = 0u64
                                             let _ = condenser.adapters.stop_voice_dictation(s.home)
                                             s.voice_state = 2u8
+                                        }
+                                    } else if s.voice_continuous && !s.voice_heard_speech {
+                                        let cua_st = condenser.adapters.read_cua_live_status(s.home, condenser.adapters.unix_now_secs())
+                                        if !cua_st.is_empty() && cua_st != s.toast {
+                                            s.toast = move cua_st
                                         }
                                     }
                                     if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
@@ -1302,20 +1366,26 @@ pub fn main() -> u8 {
                                                     s.layout = .Minimal
                                                 }
                                             } else {
+                                            let want_enter_sky = norm_stop == "sky mode" || norm_stop == "computer mode" || norm_stop == "enter sky" || norm_stop == "live sky"
                                             let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode" || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
-                                            let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up" || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close")
-                                            if want_enter_call {
+                                            let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up" || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop" || norm_stop == "done" || norm_stop == "close" || norm_stop == "goodbye")
+                                            if want_enter_sky {
                                                 s.voice_continuous = true
-                                                s.toast = "Live call mode"
+                                                s.voice_force_mode = 2u8
+                                                s.toast = "Live Sky · speak commands"
+                                            } else if want_enter_call {
+                                                s.voice_continuous = true
+                                                s.toast = "Live command mode"
                                             } else if want_exit_call {
                                                 s.voice_continuous = false
                                                 s.voice_force_mode = 0u8
                                                 s.toast = ""
                                                 if is_daemon { visible = false; s.layout = .Minimal }
                                             } else {
-                                            let dec = condenser.decision.decide(
+                                            let dec = condenser.decision.decide_voice(
                                                 clean_txt,
                                                 is_q,
+                                                force_mode,
                                                 s.index,
                                                 s.blink,
                                                 s.sem_router,
@@ -1327,22 +1397,7 @@ pub fn main() -> u8 {
                                                 s.brain_global,
                                                 s.brain_query,
                                             )
-                                            let word_cnt = norm_stop.split(" ").len()
-                                            let explicit_agent_ask = norm_stop.starts_with("ask ")
-                                                || norm_stop.starts_with("condenser ")
-                                                || norm_stop.starts_with("hey condenser ")
-                                            let is_long_dictation = from_pill
-                                                && dec.verdict == .EscalateAgent
-                                                && word_cnt >= 16u64
-                                                && !explicit_agent_ask
-                                                && !is_q
-                                            let eff_verdict = if force_mode == 1u8 || is_long_dictation {
-                                                condenser.decision.Verdict.CopyTranscript
-                                            } else if force_mode == 2u8 && dec.verdict != .BlockIrreversible {
-                                                condenser.decision.Verdict.RunBackgroundCua
-                                            } else {
-                                                dec.verdict
-                                            }
+                                            let eff_verdict = dec.verdict
                                             let keep_live = s.voice_continuous && from_pill
                                             condenser.adapters.archive_voice_transcript(s.home, clean_txt, "${eff_verdict}")
                                             condenser.adapters.log_interaction(
@@ -1368,8 +1423,11 @@ pub fn main() -> u8 {
                                                     s.layout = .Minimal
                                                 }
                                             } else if eff_verdict == .CopyTranscript {
-                                                let body = if force_mode == 1u8 || is_long_dictation || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                let body = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.toast = condenser.adapters.copy_transcript_to_clipboard(body)
+                                                if !keep_live {
+                                                    condenser.adapters.desktop_toast("Condenser", "Copied transcript")
+                                                }
                                                 if from_pill && is_daemon && !keep_live {
                                                     visible = false
                                                     s.layout = .Minimal

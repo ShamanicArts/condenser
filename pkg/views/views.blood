@@ -2537,7 +2537,7 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
             v.text("pt", state_lbl, lbl_st)
         }
         if (has_confirm || s.voice_continuous) && !s.toast.is_empty() && s.voice_state == 1u8 && !s.voice_heard_speech {
-            v.text("ptoast", clip_text(s.toast, 34u64), toast_st)
+            v.text("ptoast", clip_text(s.toast, 44u64), toast_st)
         } else {
             v.row("pwave", ui.Box { w: .Fill, h: ui.Sizing.fixed(30.0), align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
                 let n = if s.voice_bars.is_empty() { 24u64 } else if s.voice_bars.len() > 24u64 { 24u64 } else { s.voice_bars.len() }
@@ -2565,13 +2565,17 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
             let hint_txt = if has_confirm {
                 "Say \"yes\" · \"no\""
             } else if s.voice_continuous {
-                "Speak · \"hang up\" or ^Super+M"
+                if s.voice_force_mode == 2u8 {
+                    "Speak commands · \"done\" or ^Super+M"
+                } else {
+                    "Live · \"done\" or ^Super+M"
+                }
             } else if s.voice_force_mode == 2u8 {
-                "Speak for Sky · Tab live · ↵"
+                "Sky · stays open · ↵"
             } else if s.voice_force_mode == 1u8 {
-                "Speak to copy · ↵"
+                "Copy · ↵"
             } else {
-                "U sky · C copy · Tab live · ↵"
+                "U live sky · C copy · Tab live · ↵"
             }
             v.text("ph", hint_txt, hint_st)
         }

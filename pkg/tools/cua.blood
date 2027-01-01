@@ -5,7 +5,16 @@ namespace condenser.tools
 // Replaces scripts/condenser-cua-bg with pure-Blood image/JSON/policy loop.
 // ---------------------------------------------------------------------------
 
-const CUA_SYSTEM_PROMPT: str = "You are Condenser's background-seat GUI action model. Given a user goal, previous step history, target window metadata, AT-SPI accessibility elements, and a window screenshot, output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. ALWAYS prefer {\"action\":\"click_token\",\"element_token\":\"...\",\"reason\":\"...\"} when an AT-SPI element_token matches. Other schemas: {\"action\":\"click\",\"x\":500,\"y\":500,\"reason\":\"...\"}, {\"action\":\"double_click\",\"x\":500,\"y\":500}, {\"action\":\"right_click\",\"x\":500,\"y\":500}, {\"action\":\"type\",\"text\":\"...\",\"enter\":false}, {\"action\":\"hotkey\",\"key\":\"Return\",\"modifiers\":[]}, {\"action\":\"scroll\",\"x\":500,\"y\":500,\"dx\":0,\"dy\":-3}, {\"action\":\"done\",\"reason\":\"concise report of what was seen or accomplished\"}, {\"action\":\"ask\",\"question\":\"...\"}. If destructive/irreversible, ALWAYS emit ask."
+const CUA_SYSTEM_PROMPT: str = "You are Condenser's background-seat GUI action model. You are ALREADY attached to the target window shown in the screenshot — any opening phrase like 'Focus <app>' is ALREADY satisfied, so NEVER waste steps searching for a button named after the app itself; immediately perform the requested actions INSIDE this window. Output ONLY ONE raw JSON object (no markdown fences, no prose) for the NEXT atomic action. Coordinate system: NORMALIZED [0, 1000]. Prefer {\"action\":\"click_token\",\"element_token\":\"...\",\"reason\":\"...\"} when an AT-SPI element clearly matches; if AT-SPI click has no effect or no token fits, use {\"action\":\"click\",\"x\":500,\"y\":500,\"reason\":\"...\"}. Other schemas: {\"action\":\"double_click\",\"x\":500,\"y\":500}, {\"action\":\"right_click\",\"x\":500,\"y\":500}, {\"action\":\"type\",\"text\":\"...\",\"enter\":false}, {\"action\":\"hotkey\",\"key\":\"Return\",\"modifiers\":[]}, {\"action\":\"scroll\",\"x\":500,\"y\":500,\"dx\":0,\"dy\":-3}, {\"action\":\"done\",\"reason\":\"concise report of what was seen or accomplished\"}, {\"action\":\"ask\",\"question\":\"...\"}. If the user says 'don't click send' / 'do not send', ALWAYS set enter:false and do NOT click Send. Never repeat an identical action that produced no visible change. If destructive/irreversible, ALWAYS emit ask."
+
+fn cua_write_status(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let clean = msg.replace("\n", " ").replace("\t", " ")
+    let line = "$secs\t$clean\n"
+    let _ = try { std.sys.Fs.write_atomic("$cdir/cua-status.txt", std.bytes.of_str(line).view_of())? }
+}
 
 fn cua_log(home: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
     let cdir = "$home/.cache/condenser"
@@ -187,6 +196,116 @@ fn active_hypr_pid() -> i64 needs { std.sys.Process } {
     (try { cur.field("pid")?.as_i64()? } catch { _ => 0i64 })
 }
 
+fn cua_phonetic_norm(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let raw_c = s.byte(i)
+        let c = if raw_c >= 65u8 && raw_c <= 90u8 { raw_c + 32u8 } else { raw_c }
+        let is_alnum = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        if !is_alnum { i += 1u64; continue }
+        if c == 112u8 && (i + 1u64) < s.len() {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 104u8 || nxt == 72u8 {
+                if prev != 102u8 { b.push_byte(102u8); prev = 102u8 }
+                i += 2u64
+                continue
+            }
+        }
+        let mapped = if c == 99u8 { 107u8 } else if c == 100u8 { 116u8 } else if c == 122u8 { 115u8 } else { c }
+        if mapped != prev { b.push_byte(mapped); prev = mapped }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn cua_levenshtein(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    if m > 36u64 || n > 36u64 { return 99u64 }
+    let prev_row: Vec<u64> = []
+    let j: u64 = 0u64
+    while j <= n { prev_row.push(j); j += 1u64 }
+    let i: u64 = 0u64
+    while i < m {
+        let cur_row: Vec<u64> = [i + 1u64]
+        let ca = a.byte(i)
+        let k: u64 = 0u64
+        while k < n {
+            let cost = if ca == b.byte(k) { 0u64 } else { 1u64 }
+            let del = prev_row[k + 1u64] + 1u64
+            let ins = cur_row[k] + 1u64
+            let sub = prev_row[k] + cost
+            let best = if del < ins { del } else { ins }
+            let best2 = if sub < best { sub } else { best }
+            cur_row.push(best2)
+            k += 1u64
+        }
+        prev_row = move cur_row
+        i += 1u64
+    }
+    prev_row[n]
+}
+
+fn cua_fuzzy_word_match(cand: str, target: str) -> u64 {
+    if cand.is_empty() || target.is_empty() { return 0u64 }
+    if cand == target { return 98u64 }
+    let cl = cand.len()
+    let tl = target.len()
+    if cl < 4u64 || tl < 4u64 { return 0u64 }
+    let diff = if cl > tl { cl - tl } else { tl - cl }
+    if diff <= 2u64 {
+        let d = cua_levenshtein(cand, target)
+        if d == 1u64 && cl >= 5u64 && tl >= 5u64 { return 93u64 }
+        if d <= 2u64 && cl >= 7u64 && tl >= 7u64 { return 90u64 }
+    }
+    let cp = cua_phonetic_norm(cand)
+    let tp = cua_phonetic_norm(target)
+    if cp.len() >= 5u64 && tp.len() >= 5u64 {
+        let pd = cua_levenshtein(cp, tp)
+        if pd == 0u64 { return 94u64 }
+        if pd == 1u64 { return 91u64 }
+    }
+    0u64
+}
+
+fn is_generic_cua_noun(w: str) -> bool {
+    w == "the" || w == "a" || w == "an" || w == "my" || w == "this" || w == "that"
+        || w == "window" || w == "app" || w == "screen" || w == "desktop" || w == "button"
+        || w == "tab" || w == "box" || w == "bar" || w == "input" || w == "text"
+        || w == "message" || w == "chat" || w == "search" || w == "composer" || w == "field"
+        || w == "top" || w == "bottom" || w == "left" || w == "right" || w == "first"
+        || w == "second" || w == "next" || w == "back" || w == "it" || w == "here" || w == "there"
+}
+
+fn extract_named_app_hint(gwords: [str]) -> str {
+    if gwords.len() < 2u64 { return "" }
+    let i: u64 = 0u64
+    // Skip leading "sky"/"cua"/"computer"/"use"
+    if gwords[0] == "sky" || gwords[0] == "skydive" || gwords[0] == "cua" || gwords[0] == "gui" {
+        i = 1u64
+    } else if gwords[0] == "computer" {
+        i = if gwords.len() >= 2u64 && gwords[1] == "use" { 2u64 } else { 1u64 }
+    }
+    if i + 1u64 >= gwords.len() { return "" }
+    let v = gwords[i]
+    let start: u64 = 0u64
+    if v == "focus" || v == "open" || v == "launch" {
+        start = i + 1u64
+    } else if (v == "switch" || v == "go" || v == "jump") && i + 2u64 < gwords.len() && (gwords[i + 1u64] == "to" || gwords[i + 1u64] == "into") {
+        start = i + 2u64
+    } else {
+        return ""
+    }
+    if start >= gwords.len() { return "" }
+    let w1 = gwords[start]
+    if is_generic_cua_noun(w1) || w1.len() < 2u64 { return "" }
+    w1.clone()
+}
+
 fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Option<CuaTargetWin> needs { std.sys.Fs, std.sys.Process } {
     let raw = cua_call(sock, "list_windows", "{}")
     if !raw.starts_with("{") { return .None }
@@ -210,78 +329,138 @@ fn resolve_cua_window(home: str, sock: str, goal: str, explicit_win: str) -> Opt
     if wins.is_empty() { return .None }
     if !explicit_win.trim().is_empty() {
         let q = lower_ascii(explicit_win.trim())
+        let best_ix: Option<u64> = .None
+        let best_sc: u64 = 0u64
         let j: u64 = 0u64
         while j < wins.len() {
             let hay = lower_ascii("${wins[j].app_name} ${wins[j].title} ${wins[j].pid}")
-            if hay.contains(q) {
-                return .Some(CuaTargetWin {
-                    app_name: wins[j].app_name.clone(), title: wins[j].title.clone(),
-                    pid: wins[j].pid, window_id: wins[j].window_id, has_wid: wins[j].has_wid,
-                })
-            }
+            let sc = if hay.contains(q) { 100u64 } else { cua_fuzzy_word_match(q, lower_ascii(wins[j].app_name)) }
+            if sc > best_sc { best_sc = sc; best_ix = .Some(j) }
             j += 1u64
+        }
+        if best_ix is .Some(bi) && best_sc >= 88u64 {
+            return .Some(CuaTargetWin {
+                app_name: wins[bi].app_name.clone(), title: wins[bi].title.clone(),
+                pid: wins[bi].pid, window_id: wins[bi].window_id, has_wid: wins[bi].has_wid,
+            })
         }
         // FAIL CLOSED: never fall back to an unrelated window when an explicit target was requested!
         return .None
     }
-    // Pass 2: match app name, hyphen/dot app stem (e.g. "bb" -> "bb-desktop", "vivaldi" -> "vivaldi-snapshot"),
-    // or learned alias token mentioned in the goal!
+
+    // Pass 2: rank ALL open windows by exact, stem, learned-alias, fuzzy Levenshtein/phonetic,
+    // AND adjacent 2-word squished matches ("rust code" -> "rustcode" -> "rustcord", "russcord" -> "rustcord")!
     let gl = lower_ascii(goal)
-    let gwords = split_ascii_words(gl)
+    let base_words = split_ascii_words(gl)
+    let gwords: Vec<str> = []
+    let bwi: u64 = 0u64
+    while bwi < base_words.len() { gwords.push(base_words[bwi].clone()); bwi += 1u64 }
     let aliases = load_cua_aliases(home)
-    let extra_words: Vec<str> = []
     let gi: u64 = 0u64
-    while gi < gwords.len() {
+    while gi < base_words.len() {
         let ai: u64 = 0u64
         while ai < aliases.len() {
-            if aliases[ai].0 == gwords[gi] {
+            if aliases[ai].0 == base_words[gi] {
                 let tw = split_ascii_words(aliases[ai].1)
                 let ti: u64 = 0u64
-                while ti < tw.len() { extra_words.push(tw[ti].clone()); ti += 1u64 }
+                while ti < tw.len() { gwords.push(tw[ti].clone()); ti += 1u64 }
             }
             ai += 1u64
         }
         gi += 1u64
     }
-    let ei: u64 = 0u64
-    while ei < extra_words.len() { gwords.push(extra_words[ei].clone()); ei += 1u64 }
+    // Also build adjacent 2-word squished compounds from the spoken goal ("rust"+"code" -> "rustcode")
+    let pairs: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi + 1u64 < base_words.len() {
+        if !is_generic_cua_noun(base_words[pi]) && !is_generic_cua_noun(base_words[pi + 1u64]) {
+            pairs.push("${base_words[pi]}${base_words[pi + 1u64]}")
+        }
+        pi += 1u64
+    }
 
+    let best_ix2: Option<u64> = .None
+    let best_sc2: u64 = 0u64
     let j2: u64 = 0u64
     while j2 < wins.len() {
         let al = lower_ascii(wins[j2].app_name)
-        if al.len() >= 3u64 && gl.contains(al) {
-            return .Some(CuaTargetWin {
-                app_name: wins[j2].app_name.clone(), title: wins[j2].title.clone(),
-                pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
-            })
-        }
+        let al_squish = al.replace("-", "").replace("_", "").replace(".", "")
         let app_toks = split_ascii_words(al)
+        let sc: u64 = 0u64
+        if al.len() >= 3u64 && gl.contains(al) { sc = 100u64 }
         let wi: u64 = 0u64
         while wi < gwords.len() {
             let gw = gwords[wi]
-            // First segment of app_name (e.g. "bb" in "bb-desktop", "vivaldi" in "vivaldi-snapshot")
-            if !app_toks.is_empty() && gw.len() >= 2u64 && gw == app_toks[0] {
-                return .Some(CuaTargetWin {
-                    app_name: wins[j2].app_name.clone(), title: wins[j2].title.clone(),
-                    pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
-                })
-            }
-            // Any >=3-char segment of app_name (e.g. "firefox", "kitty", "rustcord")
-            let ti2: u64 = 1u64
-            while ti2 < app_toks.len() {
-                if app_toks[ti2].len() >= 3u64 && gw == app_toks[ti2] && app_toks[ti2] != "desktop" && app_toks[ti2] != "snapshot" && app_toks[ti2] != "app" {
-                    return .Some(CuaTargetWin {
-                        app_name: wins[j2].app_name.clone(), title: wins[j2].title.clone(),
-                        pid: wins[j2].pid, window_id: wins[j2].window_id, has_wid: wins[j2].has_wid,
-                    })
+            if !is_generic_cua_noun(gw) {
+                if !app_toks.is_empty() && gw.len() >= 2u64 && gw == app_toks[0] && 98u64 > sc { sc = 98u64 }
+                let fm_full = cua_fuzzy_word_match(gw, al_squish)
+                if fm_full > sc { sc = fm_full }
+                if !app_toks.is_empty() && app_toks[0].len() >= 4u64 {
+                    let fm_stem = cua_fuzzy_word_match(gw, app_toks[0])
+                    if fm_stem > sc { sc = fm_stem }
                 }
-                ti2 += 1u64
+                let ti2: u64 = 1u64
+                while ti2 < app_toks.len() {
+                    let atk = app_toks[ti2]
+                    if atk.len() >= 3u64 && atk != "desktop" && atk != "snapshot" && atk != "app" {
+                        let fm_seg = cua_fuzzy_word_match(gw, atk)
+                        if fm_seg > sc { sc = fm_seg }
+                    }
+                    ti2 += 1u64
+                }
             }
             wi += 1u64
         }
+        // Adjacent 2-word compound check ("rust code" -> "rustcode" vs "rustcord")
+        let pki: u64 = 0u64
+        while pki < pairs.len() {
+            let fm_p = cua_fuzzy_word_match(pairs[pki], al_squish)
+            if fm_p > sc { sc = fm_p }
+            if !app_toks.is_empty() && app_toks[0].len() >= 4u64 {
+                let fm_ps = cua_fuzzy_word_match(pairs[pki], app_toks[0])
+                if fm_ps > sc { sc = fm_ps }
+            }
+            pki += 1u64
+        }
+        // Window title exact/fuzzy check (slightly lower weight than app_name so app_name wins ties)
+        let title_toks = split_ascii_words(lower_ascii(wins[j2].title))
+        let tti: u64 = 0u64
+        while tti < title_toks.len() {
+            let tt = title_toks[tti]
+            if tt.len() >= 4u64 && !is_generic_cua_noun(tt) {
+                let wi2: u64 = 0u64
+                while wi2 < gwords.len() {
+                    if !is_generic_cua_noun(gwords[wi2]) {
+                        let fm_t = cua_fuzzy_word_match(gwords[wi2], tt)
+                        let capped = if fm_t > 90u64 { 90u64 } else { fm_t }
+                        if capped > sc { sc = capped }
+                    }
+                    wi2 += 1u64
+                }
+            }
+            tti += 1u64
+        }
+        if sc > best_sc2 {
+            best_sc2 = sc
+            best_ix2 = .Some(j2)
+        }
         j2 += 1u64
     }
-    // Pass 3: no specific window was named in the goal -> target the currently active Hyprland window (still grant-gated!)
+    if best_ix2 is .Some(bi2) && best_sc2 >= 88u64 {
+        return .Some(CuaTargetWin {
+            app_name: wins[bi2].app_name.clone(), title: wins[bi2].title.clone(),
+            pid: wins[bi2].pid, window_id: wins[bi2].window_id, has_wid: wins[bi2].has_wid,
+        })
+    }
+
+    // FAIL CLOSED: if the user explicitly named an app ("Focus Zorgblax...") and NO window matched,
+    // NEVER silently click around inside the currently active window (like bb-desktop)!
+    let named_hint = extract_named_app_hint(base_words.view_of())
+    if !named_hint.is_empty() {
+        return .None
+    }
+
+    // Pass 3: no specific window was named in the goal -> target the currently active Hyprland window
     let apid = active_hypr_pid()
     if apid > 0i64 {
         let j3: u64 = 0u64
@@ -400,6 +579,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         .None => {
             let tgt = if explicit_win.is_empty() { goal.clone() } else { explicit_win.clone() }
             cua_log(home, "FAIL_CLOSED target not found: $tgt")
+            cua_write_status(home, "Window not found: $tgt")
             cua_toast("Condenser", "Target window not found: $tgt", "3400")
             if dry_run { println("{\"ok\":false,\"error\":\"Target window not found: ${json_esc(tgt)}\"}") }
             return
@@ -429,15 +609,19 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     }
 
     cua_log(home, "START app=${win.app_name} pid=${win.pid} scope=$scope dry_run=$dry_run model=$model goal=$goal")
+    cua_write_status(home, "Sky → ${win.app_name}: starting…")
     cua_toast("Condenser (${win.app_name})", goal, "2200")
     let session = "condenser-cua-${started_ns / 1_000_000i64}"
     let status_title = "Stopped before finishing (${win.app_name})"
     let final_msg = "Reached ${max_steps}-step limit without completion"
     let hist = ""
+    let prev_act_sig = ""
+    let repeat_cnt: u64 = 0u64
     let step: u64 = 1u64
     while step <= max_steps {
         if is_cua_killed(home, started_ns) {
             cua_log(home, "KILLED step=$step")
+            cua_write_status(home, "Stopped (${win.app_name})")
             cua_toast("Condenser", "Stopped at step $step", "2500")
             let _ = cua_call(sock, "end_session", "{\"session\":\"$session\"}")
             return
@@ -451,11 +635,12 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if b64.is_empty() { b64 = (try { st_cur.field("screenshot_base64")?.as_str()? } catch { _ => "" }) }
         let tree_raw = (try { st_cur.field("tree_markdown")?.as_str()? } catch { _ => "" })
         let snap_id = (try { st_cur.field("snapshot_id")?.as_str()? } catch { _ => "" })
+        if snap_id.is_empty() { snap_id = (try { st_cur.field("capture_id")?.as_str()? } catch { _ => "" }) }
         let tree = if tree_raw.len() > 5500u64 { tree_raw[0u64..5500u64].clone() } else { move tree_raw }
         let sw = (try { st_cur.field("screenshot_width")?.as_u64()? } catch { _ => 1280u64 })
         let sh = (try { st_cur.field("screenshot_height")?.as_u64()? } catch { _ => 720u64 })
         let jpg_b64 = if !b64.is_empty() { encode_png_b64_to_jpeg_b64(b64) } else { "" }
-        let utxt = "Goal: $goal\nWindow: app=${win.app_name} title=${win.title} size=${sw}x${sh} seat=background\n$hist\nAT-SPI elements:\n$tree\nReturn ONLY the JSON action object."
+        let utxt = "Goal: $goal\nAttached Target Window (ALREADY FOCUSED): app=${win.app_name} title=${win.title} size=${sw}x${sh} seat=background\n$hist\nAT-SPI elements:\n$tree\nReturn ONLY the JSON action object."
         let content_json = if !jpg_b64.is_empty() {
             "[{\"type\":\"text\",\"text\":\"${json_esc(utxt)}\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$jpg_b64\"}}]"
         } else {
@@ -520,8 +705,25 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if dry_run {
             status_title = "Preview only (${win.app_name})"
             final_msg = "Step $step: $akind — $reason"
-            println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}")
+            println("{\"ok\":true,\"dry_run\":true,\"app\":\"${json_esc(win.app_name)}\",\"pid\":${win.pid},\"capture_ms\":$cap_ms,\"vlm_ms\":$vlm_ms,\"action\":$act_raw}")
             break
+        }
+        cua_write_status(home, "Sky → ${win.app_name}: step $step/$max_steps $akind")
+        let tok_sig = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
+        let x_sig = (try { acur.field("x")?.as_f64()? } catch { _ => -1.0f64 })
+        let y_sig = (try { acur.field("y")?.as_f64()? } catch { _ => -1.0f64 })
+        let act_sig = "$akind|$tok_sig|$x_sig|$y_sig|$txt_a"
+        if act_sig == prev_act_sig {
+            repeat_cnt += 1u64
+            if repeat_cnt >= 2u64 {
+                status_title = "Stopped (${win.app_name})"
+                final_msg = "Repeated $akind with no UI change"
+                cua_log(home, "STOPPED_REPEAT step=$step sig=$act_sig")
+                break
+            }
+        } else {
+            prev_act_sig = move act_sig
+            repeat_cnt = 0u64
         }
         let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"background\"${wid_kv}"
         let ex = if akind == "click_token" {
@@ -584,21 +786,27 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             push_cua_widget(home, ops.view_of())
             break
         }
-        hist = "${hist}step $step: $act_raw -> $ex\n"
+        if repeat_cnt >= 1u64 {
+            hist = "${hist}step $step: $act_raw -> $ex\nWARNING: That exact action already ran with no change — pick a DIFFERENT element_token, click normalized x,y coordinates directly, or emit done/ask!\n"
+        } else {
+            hist = "${hist}step $step: $act_raw -> $ex\n"
+        }
         let sargs: Vec<str> = ["0.28"]
         let _ = run_cmd("sleep", sargs.view_of(), 500u64)
         step += 1u64
     }
     let _ = cua_call(sock, "end_session", "{\"session\":\"$session\"}")
+    cua_write_status(home, "$status_title: $final_msg")
     cua_toast(status_title, final_msg, "3400")
 }
 
 pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let goal = ""
     let explicit_win = ""
-    let max_steps: u64 = 4u64
+    let max_steps: u64 = 8u64
     let model = std.sys.Env.var_non_empty("CONDENSER_CUA_MODEL") ?? "google/gemini-2.5-flash-lite"
     let dry_run = false
+    let resolve_only = false
     let force_danger = false
     let kill_flag = false
     let grant_app = ""
@@ -609,14 +817,23 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         let a = args[i]
         if a == "--kill" { kill_flag = true; i += 1u64 }
         else if a == "--dry-run" { dry_run = true; i += 1u64 }
+        else if a == "--resolve-only" { resolve_only = true; i += 1u64 }
         else if a == "--force" { force_danger = true; i += 1u64 }
         else if a == "--window" && i + 1u64 < args.len() { explicit_win = args[i + 1u64].clone(); i += 2u64 }
-        else if a == "--max-steps" && i + 1u64 < args.len() { max_steps = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 4u64 }); i += 2u64 }
+        else if a == "--max-steps" && i + 1u64 < args.len() { max_steps = (try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 8u64 }); i += 2u64 }
         else if a == "--model" && i + 1u64 < args.len() { model = args[i + 1u64].clone(); i += 2u64 }
         else if a == "--resume" && i + 1u64 < args.len() { resume_id = args[i + 1u64].clone(); i += 2u64 }
         else if a == "--grant" && i + 2u64 < args.len() { grant_app = args[i + 1u64].clone(); grant_scope = args[i + 2u64].clone(); i += 3u64 }
         else if goal.is_empty() && !a.starts_with("--") { goal = a.clone(); i += 1u64 }
         else { i += 1u64 }
+    }
+    if resolve_only {
+        let sock = std.sys.Env.var_non_empty("CUA_SOCKET") ?? "$home/.cache/cua-driver/cua-driver.sock"
+        match resolve_cua_window(home, sock, goal.trim(), explicit_win) {
+            .Some(w) => println("{\"ok\":true,\"app\":\"${json_esc(w.app_name)}\",\"pid\":${w.pid},\"title\":\"${json_esc(w.title)}\"}")
+            .None => println("{\"ok\":false,\"error\":\"Target window not found\"}")
+        }
+        return 0u8
     }
     if kill_flag {
         let cdir = "$home/.cache/condenser"
