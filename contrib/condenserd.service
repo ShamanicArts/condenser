@@ -16,7 +16,7 @@ RestartSec=5s
 MemoryHigh=1G
 MemoryMax=2G
 MemorySwapMax=256M
-TasksMax=256
+TasksMax=1024
 OOMPolicy=kill
 
 [Install]

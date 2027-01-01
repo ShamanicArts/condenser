@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# Focus-following multi-monitor demo recorder for Condenser.
+# Captures all active Wayland/Hyprland monitors via hardware gpu-screen-recorder
+# alongside merged desktop+mic audio and a live Hyprland focus timeline, then
+# cuts cleanly between monitors following focus on stop and copies the resulting
+# MP4 as text/uri-list to the Wayland clipboard for instant Ctrl+V into chat.
+#
+# Usage: condenser-record <start|stop|status|cancel> [--no-audio]
+set -euo pipefail
+
+ACTION="${1:-status}"
+shift || true
+
+NO_AUDIO=0
+for a in "$@"; do
+  case "$a" in
+    --no-audio) NO_AUDIO=1 ;;
+  esac
+done
+
+CACHE_DIR="$HOME/.cache/condenser/demo-rec"
+mkdir -p "$CACHE_DIR"
+STATE_FILE="$CACHE_DIR/state.env"
+PIDS_FILE="$CACHE_DIR/pids.txt"
+MONS_FILE="$CACHE_DIR/monitors.tsv"
+TIMELINE_FILE="$CACHE_DIR/timeline.tsv"
+LAST_FILE="$CACHE_DIR/last.json"
+
+read_capture_dir() {
+  local cfg="$HOME/.config/condenser/config.toml"
+  local dir=""
+  if [ -n "${CONDENSER_DEMO_DIR:-}" ]; then
+    dir="$CONDENSER_DEMO_DIR"
+  elif [ -f "$cfg" ]; then
+    dir="$(awk '
+      /^\[/ { in_sec = ($0 == "[capture]") }
+      in_sec && /^output_dir[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        gsub(/^["'\'']|["'\''][[:space:]]*(#.*)?$/, "")
+        print
+        exit
+      }
+    ' "$cfg")"
+  fi
+  if [ -z "$dir" ]; then
+    [ -f "$HOME/.config/user-dirs.dirs" ] && . "$HOME/.config/user-dirs.dirs" 2>/dev/null || true
+    dir="${XDG_VIDEOS_DIR:-$HOME/Videos}"
+  fi
+  dir="${dir/#\~/$HOME}"
+  mkdir -p "$dir"
+  printf '%s' "$dir"
+}
+
+is_recording() {
+  [ -f "$PIDS_FILE" ] || return 1
+  local pid
+  while read -r pid; do
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+  done < "$PIDS_FILE"
+  return 1
+}
+
+json_esc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'
+}
+
+notify_user() {
+  command -v notify-send >/dev/null 2>&1 && notify-send -a "Condenser" -t 3200 "$1" "$2" >/dev/null 2>&1 || true
+}
+
+start_focus_watcher() {
+  local start_ms="$1"
+  local out_tsv="$2"
+  local focused_init
+  focused_init="$(hyprctl monitors -j 2>/dev/null | jq -r 'first(.[] | select(.focused == true) | .name) // first(.[].name) // ""' 2>/dev/null || true)"
+  printf '0\t%s\n' "$focused_init" > "$out_tsv"
+
+  local sig="${HYPRLAND_INSTANCE_SIGNATURE:-}"
+  local sock2="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/${sig}/.socket2.sock"
+  (
+    if [ -n "$sig" ] && [ -S "$sock2" ] && command -v socat >/dev/null 2>&1; then
+      socat -U - "UNIX-CONNECT:$sock2" 2>/dev/null | while IFS= read -r ev; do
+        case "$ev" in
+          focusedmon\>\>*)
+            local rest="${ev#focusedmon>>}"
+            local mon="${rest%%,*}"
+            local now_ms=$(( $(date +%s%3N) - start_ms ))
+            [ "$now_ms" -lt 0 ] && now_ms=0
+            printf '%d\t%s\n' "$now_ms" "$mon" >> "$out_tsv"
+            ;;
+        esac
+      done
+    else
+      local prev="$focused_init"
+      while true; do
+        sleep 0.25
+        local cur
+        cur="$(hyprctl monitors -j 2>/dev/null | jq -r 'first(.[] | select(.focused == true) | .name) // ""' 2>/dev/null || true)"
+        if [ -n "$cur" ] && [ "$cur" != "$prev" ]; then
+          local now_ms=$(( $(date +%s%3N) - start_ms ))
+          [ "$now_ms" -lt 0 ] && now_ms=0
+          printf '%d\t%s\n' "$now_ms" "$cur" >> "$out_tsv"
+          prev="$cur"
+        fi
+      done
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+  echo "$!"
+}
+
+do_start() {
+  if is_recording; then
+    printf '{"ok":true,"already_recording":true}\n'
+    return 0
+  fi
+  if ! command -v gpu-screen-recorder >/dev/null 2>&1; then
+    printf '{"ok":false,"error":"gpu-screen-recorder is not installed"}\n'
+    return 1
+  fi
+
+  local out_dir
+  out_dir="$(read_capture_dir)"
+  local stamp
+  stamp="$(date +'%Y-%m-%d_%H-%M-%S')"
+  local raw_dir="$out_dir/.raw-$stamp"
+  mkdir -p "$raw_dir"
+  local final_mp4="$out_dir/condenser-demo-$stamp.mp4"
+
+  # Collect non-mirrored active monitors (name, width, height)
+  : > "$MONS_FILE"
+  if command -v hyprctl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    hyprctl monitors -j 2>/dev/null | jq -r '
+      .[] | select((.mirrorOf // "none") == "none") | "\(.name)\t\(.width)\t\(.height)"
+    ' > "$MONS_FILE" || true
+  fi
+  if [ ! -s "$MONS_FILE" ]; then
+    printf 'screen\t1920\t1080\n' > "$MONS_FILE"
+  fi
+
+  local start_ms
+  start_ms="$(date +%s%3N)"
+  : > "$PIDS_FILE"
+  local idx=0
+  local mon_json=""
+
+  while IFS=$'\t' read -r mname mw mh; do
+    [ -z "$mname" ] && continue
+    local raw_f="$raw_dir/mon_${idx}.mp4"
+    local audio_args=()
+    if [ "$idx" -eq 0 ] && [ "$NO_AUDIO" -eq 0 ]; then
+      audio_args=(-a "default_output|default_input" -ac aac)
+    fi
+    local gsr_cmd=(gpu-screen-recorder -w "$mname" -k auto -f 60 -fm cfr -fallback-cpu-encoding yes "${audio_args[@]}" -o "$raw_f")
+    if command -v systemd-run >/dev/null 2>&1; then
+      systemd-run --user --scope --quiet -- "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" &
+    else
+      "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" &
+    fi
+    local rpid=$!
+    echo "$rpid" >> "$PIDS_FILE"
+    mon_json="${mon_json:+${mon_json},}\"$(json_esc "$mname")\""
+    idx=$((idx + 1))
+  done < "$MONS_FILE"
+
+  # Wait briefly for at least mon_0.mp4 to appear so we know capture is live
+  local ticks=0
+  while [ "$ticks" -lt 25 ] && [ ! -f "$raw_dir/mon_0.mp4" ]; do
+    sleep 0.1
+    ticks=$((ticks + 1))
+  done
+
+  local watch_pid
+  watch_pid="$(start_focus_watcher "$start_ms" "$TIMELINE_FILE")"
+
+  cat > "$STATE_FILE" <<EOF
+START_MS=$start_ms
+RAW_DIR='$raw_dir'
+FINAL_MP4='$final_mp4'
+WATCH_PID=$watch_pid
+MON_COUNT=$idx
+EOF
+
+  notify_user "Condenser Demo Recording" "Recording $idx monitor(s) with automatic focus cuts..."
+  printf '{"ok":true,"recording":true,"monitors":[%s],"output":"%s"}\n' "$mon_json" "$(json_esc "$final_mp4")"
+}
+
+do_stop() {
+  if [ ! -f "$STATE_FILE" ]; then
+    printf '{"ok":false,"error":"No active demo recording"}\n'
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  . "$STATE_FILE"
+
+  if [ -n "${WATCH_PID:-}" ]; then
+    kill -TERM "$WATCH_PID" 2>/dev/null || true
+    pkill -TERM -P "$WATCH_PID" 2>/dev/null || true
+  fi
+
+  if [ -f "$PIDS_FILE" ]; then
+    while read -r pid; do
+      [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null || true
+      [ -n "$pid" ] && pkill -INT -P "$pid" 2>/dev/null || true
+    done < "$PIDS_FILE"
+    local w=0
+    while [ "$w" -lt 50 ] && is_recording; do
+      sleep 0.1
+      w=$((w + 1))
+    done
+    while read -r pid; do
+      [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+    done < "$PIDS_FILE"
+  fi
+  rm -f "$PIDS_FILE"
+
+  local raw0="$RAW_DIR/mon_0.mp4"
+  if [ ! -s "$raw0" ]; then
+    rm -rf "$RAW_DIR" "$STATE_FILE"
+    printf '{"ok":false,"error":"Recording produced no video file"}\n'
+    return 1
+  fi
+
+  local dur
+  dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$raw0" 2>/dev/null || echo "0")"
+  local dur_ms
+  dur_ms="$(awk -v d="$dur" 'BEGIN { printf "%d", (d + 0) * 1000 }')"
+
+  # Map monitor names to input indices (0..N-1)
+  local -a mon_names=()
+  local -a raw_inputs=()
+  local i=0
+  while IFS=$'\t' read -r mname _ _; do
+    [ -z "$mname" ] && continue
+    if [ -s "$RAW_DIR/mon_${i}.mp4" ]; then
+      mon_names+=("$mname")
+      raw_inputs+=(-i "$RAW_DIR/mon_${i}.mp4")
+    fi
+    i=$((i + 1))
+  done < "$MONS_FILE"
+
+  # Build clean debounced focus segments (start_s end_s input_idx), absorbing <600ms bounces
+  local seg_file="$CACHE_DIR/segments.tsv"
+  awk -v total_ms="$dur_ms" -v mons="$(IFS=,; echo "${mon_names[*]}")" '
+    BEGIN {
+      n_m = split(mons, ma, ",")
+      for (i = 1; i <= n_m; i++) midx[ma[i]] = i - 1
+      n_raw = 0
+    }
+    NF >= 2 {
+      t = $1 + 0
+      m = $2
+      idx = (m in midx) ? midx[m] : 0
+      if (t >= total_ms) next
+      if (n_raw == 0 || r_idx[n_raw] != idx) {
+        n_raw++
+        r_t[n_raw] = t
+        r_idx[n_raw] = idx
+      }
+    }
+    END {
+      if (n_raw == 0) {
+        printf "0.000\t%.3f\t0\n", (total_ms / 1000.0)
+        exit
+      }
+      r_t[1] = 0
+      # Filter out brief <600ms focus bounces
+      n_clean = 0
+      for (i = 1; i <= n_raw; i++) {
+        nxt = (i < n_raw) ? r_t[i + 1] : total_ms
+        if (i > 1 && i < n_raw && (nxt - r_t[i]) < 600) continue
+        if (n_clean > 0 && c_idx[n_clean] == r_idx[i]) continue
+        n_clean++
+        c_t[n_clean] = r_t[i]
+        c_idx[n_clean] = r_idx[i]
+      }
+      for (i = 1; i <= n_clean; i++) {
+        s = c_t[i] / 1000.0
+        e = ((i < n_clean) ? c_t[i + 1] : total_ms) / 1000.0
+        if (e - s < 0.05) continue
+        printf "%.3f\t%.3f\t%d\n", s, e, c_idx[i]
+      }
+    }
+  ' "$TIMELINE_FILE" > "$seg_file"
+
+  local seg_count
+  seg_count="$(wc -l < "$seg_file")"
+  local has_audio=0
+  if ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$raw0" 2>/dev/null | grep -q audio; then
+    has_audio=1
+  fi
+
+  local vcodec=(-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p)
+  if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q 'h264_nvenc'; then
+    vcodec=(-c:v h264_nvenc -preset p4 -cq 22 -pix_fmt yuv420p)
+  fi
+
+  local filter=""
+  local concat_in=""
+  local si=0
+  while IFS=$'\t' read -r s_s e_s in_i; do
+    filter="${filter}[${in_i}:v]trim=start=${s_s}:end=${e_s},setpts=PTS-STARTPTS,fps=60,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1[v${si}];"
+    concat_in="${concat_in}[v${si}]"
+    si=$((si + 1))
+  done < "$seg_file"
+
+  if [ "$si" -le 1 ]; then
+    filter="${filter}[v0]null[vout]"
+  else
+    filter="${filter}${concat_in}concat=n=${si}:v=1:a=0[vout]"
+  fi
+
+  local a_args=(-an)
+  if [ "$has_audio" -eq 1 ]; then
+    a_args=(-map 0:a:0 -ar 48000 -af "volume=enable='lt(t,0.4)':volume=0,afade=t=in:st=0.4:d=0.05,loudnorm=I=-14:TP=-1.5:LRA=11" -c:a aac -b:a 160k)
+  fi
+
+  if ! ffmpeg -y -loglevel error "${raw_inputs[@]}" \
+      -filter_complex "$filter" -map "[vout]" "${vcodec[@]}" "${a_args[@]}" \
+      -shortest -movflags +faststart "$FINAL_MP4" 2>>"$CACHE_DIR/ffmpeg.log"; then
+    # Fallback to CPU x264 if nvenc fails
+    ffmpeg -y -loglevel error "${raw_inputs[@]}" \
+      -filter_complex "$filter" -map "[vout]" -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p "${a_args[@]}" \
+      -shortest -movflags +faststart "$FINAL_MP4" 2>>"$CACHE_DIR/ffmpeg.log"
+  fi
+
+  if [ ! -s "$FINAL_MP4" ]; then
+    printf '{"ok":false,"error":"ffmpeg assembly failed; see %s"}\n' "$(json_esc "$CACHE_DIR/ffmpeg.log")"
+    return 1
+  fi
+
+  rm -rf "$RAW_DIR" "$STATE_FILE" "$seg_file"
+
+  # Copy file URI to Wayland clipboard (detached!) so Ctrl+V attaches the video directly in Discord/RustCord/BB!
+  if command -v wl-copy >/dev/null 2>&1; then
+    nohup bash -c "printf 'file://%s\r\n' $(printf '%q' "$FINAL_MP4") | wl-copy -t text/uri-list >/dev/null 2>&1" </dev/null >/dev/null 2>&1 &
+  fi
+
+  local final_dur
+  final_dur="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$FINAL_MP4" 2>/dev/null || echo "$dur")"
+  local cuts=$(( seg_count > 0 ? seg_count - 1 : 0 ))
+  local res_json
+  res_json="$(printf '{"ok":true,"path":"%s","duration_s":%.1f,"cuts":%d,"copied_to_clipboard":true}\n' "$(json_esc "$FINAL_MP4")" "${final_dur:-0}" "$cuts")"
+  printf '%s\n' "$res_json" > "$LAST_FILE"
+  notify_user "Demo Saved & Copied" "$(printf '%.1fs · %d focus cut(s) — Ctrl+V to paste in chat' "${final_dur:-0}" "$cuts")"
+  printf '%s\n' "$res_json"
+}
+
+do_cancel() {
+  if [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    [ -n "${WATCH_PID:-}" ] && kill -TERM "$WATCH_PID" 2>/dev/null || true
+    if [ -f "$PIDS_FILE" ]; then
+      while read -r pid; do
+        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+      done < "$PIDS_FILE"
+    fi
+    rm -rf "${RAW_DIR:-}" "$STATE_FILE" "$PIDS_FILE"
+  fi
+  printf '{"ok":true,"cancelled":true}\n'
+}
+
+do_status() {
+  if is_recording && [ -f "$STATE_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    local elapsed_s=$(( ($(date +%s%3N) - START_MS) / 1000 ))
+    local cuts=$(( $(wc -l < "$TIMELINE_FILE" 2>/dev/null || echo 1) - 1 ))
+    [ "$cuts" -lt 0 ] && cuts=0
+    printf '{"ok":true,"recording":true,"elapsed_s":%d,"monitors":%d,"cuts":%d,"output":"%s"}\n' "$elapsed_s" "${MON_COUNT:-1}" "$cuts" "$(json_esc "${FINAL_MP4:-}")"
+  else
+    local last_v=""
+    [ -f "$LAST_FILE" ] && last_v="$(jq -r '.path // ""' "$LAST_FILE" 2>/dev/null || true)"
+    printf '{"ok":true,"recording":false,"last_video":"%s"}\n' "$(json_esc "$last_v")"
+  fi
+}
+
+case "$ACTION" in
+  start) do_start ;;
+  stop) do_stop ;;
+  cancel) do_cancel ;;
+  status) do_status ;;
+  *)
+    echo "Usage: condenser-record <start|stop|status|cancel> [--no-audio]" >&2
+    exit 2
+    ;;
+esac

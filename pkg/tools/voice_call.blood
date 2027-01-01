@@ -90,7 +90,9 @@ pub fn voice_call_start(home: str, initial_say: str, extra_ctx: str) -> (u8, str
     let prompt = build_realtime_prompt(home, clean_ctx)
 
     let say_arg = if !clean_say.is_empty() { " --say ${shell_quote(clean_say)}" } else { "" }
-    let sh = "${shell_quote(rtc_bin)} --codex ${shell_quote(codex_bin)} --condenser-bin ${shell_quote(cond_bin)} --prompt ${shell_quote(prompt)}$say_arg"
+    let core = "${shell_quote(rtc_bin)} --codex ${shell_quote(codex_bin)} --condenser-bin ${shell_quote(cond_bin)} --prompt ${shell_quote(prompt)}$say_arg"
+    // Escape condenserd.service's tight TasksMax=256 cgroup into its own user scope when systemd-run is available!
+    let sh = "if command -v systemd-run >/dev/null 2>&1; then exec systemd-run --user --scope --quiet -p TasksMax=1024 -- $core; else exec $core; fi"
     spawn_detached_sh(sh)
     // Pop the live Call pill in condenserd so the user ALWAYS sees an active call and can hang up with Esc/V!
     spawn_detached_sh("command -v condenserctl >/dev/null && condenserctl voice-call-show >/dev/null 2>&1 || true")

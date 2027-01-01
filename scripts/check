@@ -60,6 +60,7 @@ bash -n \
   "$ROOT/scripts/condenser-gif" \
   "$ROOT/scripts/condenser-mcp" \
   "$ROOT/scripts/condenser-preview" \
+  "$ROOT/scripts/condenser-record" \
   "$ROOT/scripts/condenser-tool" \
   "$ROOT/scripts/condenser-voice-call" \
   "$ROOT/scripts/condenserctl" \

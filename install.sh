@@ -56,6 +56,7 @@ SCRIPTS=(
   condenser-gif
   condenser-mcp
   condenser-preview
+  condenser-record
   condenser-tool
   condenser-voice-call
   run-condenser

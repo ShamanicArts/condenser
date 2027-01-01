@@ -116,10 +116,28 @@ fn fire_dev_fail_hook(home: str, goal: str, summary: str, detail: str) needs { s
     let _ = run_sh("nohup bash -c ${shell_quote(cmd)} >/dev/null 2>&1 &", 2000u64)
 }
 
-fn claim_active_cua_job(home: str, started_ns: i64) needs { std.sys.Fs } {
+fn kill_previous_cua_job(home: str) needs { std.sys.Fs, std.sys.Process } {
+    let pp = "$home/.cache/condenser/cua-job.pid"
+    if read_text_opt(pp) is .Some(raw) {
+        let old = raw.trim().clone()
+        if !old.is_empty() {
+            let _ = run_sh("if [ \"$$PPID\" != ${shell_quote(old)} ]; then kill -TERM -${shell_quote(old)} ${shell_quote(old)} 2>/dev/null || true; fi", 800u64)
+        }
+    }
+}
+
+fn claim_active_cua_job(home: str, started_ns: i64) needs { std.sys.Fs, std.sys.Process } {
     let cdir = "$home/.cache/condenser"
     ensure_dir(cdir)
+    kill_previous_cua_job(home)
     let _ = try { std.sys.Fs.write_atomic("$cdir/cua-active-job", std.bytes.of_str("$started_ns\n").view_of())? }
+    // Record our own PID (cua-bg is session leader via setsid) so a newer job or kill-switch reaps our full tree!
+    if (try { std.sys.Fs.read_link("/proc/self")? }) is .Ok(me) {
+        let mp = me.trim().clone()
+        if !mp.is_empty() {
+            let _ = try { std.sys.Fs.write_atomic("$cdir/cua-job.pid", std.bytes.of_str("$mp\n").view_of())? }
+        }
+    }
 }
 
 fn is_cua_superseded(home: str, started_ns: i64) -> bool needs { std.sys.Fs } {
@@ -701,7 +719,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         "FOLLOW-UP TURN ($mode_line)$win_hint\nNote: Each turn starts a fresh MCP session, so call `condenser_gui_state` before using new element_tokens or verify `observed_state` actually changed before returning ok:true.\nLIVE GUI WINDOWS:\n$gui_wins$ev_blk\nUSER GOAL: $goal"
     } else {
         let ho_blk = if !handoff.is_empty() { "\nLATEST HANDOFF:\n$handoff\n" } else { "" }
-        "You ARE Condenser (unified desktop launcher + ambient voice & computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`, `condenser_speak`).\n- For in-app GUI actions, use `condenser_gui_state(pid, query?, since?, include_screenshot?)`, `condenser_gui_steps(pid, steps, observe_after?)` (preferred for 2+ known steps!), and `condenser_gui_act(pid, action, ..., observe_after?)`.\n- TARGETING, VOICE & SPEED RULES:\n  1. Trust the currently focused window (`focused: true`) unless the user explicitly asked to act in a DIFFERENT open app.\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name.\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window.\n  4. Batch known actions with `condenser_gui_steps` + `observe_after: true` (or `observe_after: true` on `condenser_gui_act`). For `type`, ALWAYS pass `element_token` directly inside the `type` step — NEVER do `click_token` on an entry followed by a bare `type` without `element_token`. Use `hotkey`/`key` for Return/End/PageDown.\n  5. Verify in `observed_state` or `value_readback` that the UI actually changed before returning `ok: true`.\n  6. If you hit an issue and can't complete a GUI step directly (e.g. can't reach an input box), degrade gracefully when helpful (e.g. copy text via `condenser_copy`) and speak briefly via `condenser_speak` or the `speak` field.\n  7. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  8. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS:\n$gui_wins\n$ev_blk$ho_blk\nUSER GOAL: $goal"
+        "You ARE Condenser (unified desktop launcher + ambient voice & computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`, `condenser_speak`, `condenser_record`).\n- For in-app GUI actions, use `condenser_gui_state(pid, query?, since?, include_screenshot?)`, `condenser_gui_steps(pid, steps, observe_after?)` (preferred for 2+ known steps!), and `condenser_gui_act(pid, action, ..., observe_after?)`.\n- TARGETING, VOICE & SPEED RULES:\n  1. Trust the currently focused window (`focused: true`) unless the user explicitly asked to act in a DIFFERENT open app.\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name.\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window.\n  4. Batch known actions with `condenser_gui_steps` + `observe_after: true` (or `observe_after: true` on `condenser_gui_act`). For `type`, ALWAYS pass `element_token` directly inside the `type` step — NEVER do `click_token` on an entry followed by a bare `type` without `element_token`. Use `hotkey`/`key` for Return/End/PageDown.\n  5. Verify in `observed_state` or `value_readback` that the UI actually changed before returning `ok: true`.\n  6. If you hit an issue and can't complete a GUI step directly (e.g. can't reach an input box), degrade gracefully when helpful (e.g. copy text via `condenser_copy`) and speak briefly via `condenser_speak` or the `speak` field.\n  7. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  8. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS:\n$gui_wins\n$ev_blk$ho_blk\nUSER GOAL: $goal"
     }
 
     cua_log(home, "START unified talk=$talk_mode dry_run=$dry_run prov=$prov_ov model=$model_ov goal=$goal")
@@ -831,6 +849,7 @@ pub fn cua_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
         let ns = std.sys.Clock.wall().ns
         let ts = "${ns / 1_000_000_000i64}.${(ns % 1_000_000_000i64) / 1000i64}"
         let _ = try { std.sys.Fs.write_atomic("$cdir/cua-kill", std.bytes.of_str(ts).view_of())? }
+        kill_previous_cua_job(home)
         cua_toast("Condenser", "Stop requested for background control", "2500")
         return 0u8
     }

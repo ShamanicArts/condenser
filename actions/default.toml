@@ -190,6 +190,30 @@ mode = "widget"
 blast = "read"
 cmd = "WIZARD:learned"
 
+[[action]]
+id = "start-demo-recording"
+title = "Record Focus-Following Demo"
+subtitle = "Record all monitors + audio and auto-cut following window focus"
+keywords = ["record", "demo", "video", "screenrecord", "capture", "showcase"]
+triggers = ["record this demo", "start recording", "record demo", "record a demo", "start demo recording", "record video"]
+mode = "silent"
+blast = "reversible"
+cmd = "condenser-record start"
+
+[[action]]
+id = "stop-demo-recording"
+title = "Stop Demo Recording & Copy"
+subtitle = "Cut monitors following focus, save MP4, and copy to clipboard for Ctrl+V"
+keywords = ["stop recording", "finish recording", "save demo", "stop demo"]
+triggers = ["stop recording", "finish recording", "save demo", "stop demo recording", "end recording"]
+mode = "silent"
+blast = "reversible"
+cmd = "condenser-record stop"
+
+[capture]
+# Directory for focus-following demo recordings (defaults to XDG_VIDEOS_DIR or ~/Videos)
+output_dir = ""
+
 [desktop]
 # Leave unset for terminal detection.
 # terminal = "foot"

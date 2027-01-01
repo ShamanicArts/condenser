@@ -89,6 +89,7 @@ typedef struct {
     int rec_fd;
     pid_t play_pid;
     int play_fd;
+    pid_t last_cua_pid;
     OpusEncoder *enc;
     OpusDecoder *dec;
     pthread_mutex_t play_mu;
@@ -305,9 +306,31 @@ static bool handoff_already_seen(const char *hid) {
     return false;
 }
 
+static void kill_active_cua_tree(void) {
+    if (g.last_cua_pid > 1) {
+        kill(-g.last_cua_pid, SIGTERM);
+        kill(g.last_cua_pid, SIGTERM);
+        g.last_cua_pid = -1;
+    }
+    char pp[704];
+    snprintf(pp, sizeof(pp), "%s/cua-job.pid", g.cache_dir);
+    FILE *f = fopen(pp, "r");
+    if (f) {
+        long oldp = 0;
+        if (fscanf(f, "%ld", &oldp) == 1 && oldp > 1 && oldp != (long)getpid()) {
+            kill((pid_t)(-oldp), SIGTERM);
+            kill((pid_t)oldp, SIGTERM);
+        }
+        fclose(f);
+        unlink(pp);
+    }
+}
+
 static void dispatch_handoff_to_condenser(const char *hid, const char *text) {
     if (!text || !text[0]) return;
     if (handoff_already_seen(hid)) return;
+    /* Reap any superseded in-flight handoff immediately so agy/MCP threads NEVER pile up! */
+    kill_active_cua_tree();
     log_msg("handoff", text);
     pthread_mutex_lock(&g.state_mu);
     snprintf(g.last_handoff, sizeof(g.last_handoff), "%s", text);
@@ -323,6 +346,12 @@ static void dispatch_handoff_to_condenser(const char *hid, const char *text) {
         execl(g.condenser_bin, g.condenser_bin, "cua-bg", "--from-call", text, (char *)NULL);
         execlp("condenser", "condenser", "cua-bg", "--from-call", text, (char *)NULL);
         _exit(127);
+    } else if (pid > 0) {
+        g.last_cua_pid = pid;
+        char pp[704];
+        snprintf(pp, sizeof(pp), "%s/cua-job.pid", g.cache_dir);
+        FILE *pf = fopen(pp, "w");
+        if (pf) { fprintf(pf, "%d\n", (int)pid); fclose(pf); }
     }
 }
 
@@ -344,7 +373,12 @@ static bool text_means_hangup(const char *s) {
     }
     while (j > 0 && lo[j - 1] == ' ') j--;
     lo[j] = '\0';
-    if (j == 0 || j > 36) return false;
+    if (j == 0 || j > 96) return false;
+    if (strstr(lo, "finish this call") != NULL || strstr(lo, "end this call") != NULL ||
+        strstr(lo, "hang up the call") != NULL || strstr(lo, "hanging up") != NULL) {
+        return true;
+    }
+    if (j > 36) return false;
     if (strcmp(lo, "bye") == 0 || strcmp(lo, "goodbye") == 0 ||
         strcmp(lo, "see ya") == 0 || strcmp(lo, "see you") == 0 ||
         strcmp(lo, "hang up") == 0 || strcmp(lo, "end call") == 0 ||
@@ -970,7 +1004,7 @@ int main(int argc, char **argv) {
     g.running = 1;
     g.pc = -1; g.tr = -1; g.dc = -1; g.ctrl_fd = -1;
     g.codex_in_fd = -1; g.codex_out_fd = -1; g.codex_pid = -1;
-    g.rec_fd = -1; g.rec_pid = -1; g.play_fd = -1; g.play_pid = -1;
+    g.rec_fd = -1; g.rec_pid = -1; g.play_fd = -1; g.play_pid = -1; g.last_cua_pid = -1;
     g.rpc_id = 10;
     g.idle_timeout_sec = 300;
     g.last_activity = time(NULL);
@@ -1152,6 +1186,7 @@ int main(int argc, char **argv) {
 stop_threads:
     g.running = 0;
     write_cua_kill_marker();
+    kill_active_cua_tree();
     codex_stop_realtime();
     if (g.codex_in_fd >= 0) { close(g.codex_in_fd); g.codex_in_fd = -1; }
     if (g.codex_pid > 0) { kill(g.codex_pid, SIGTERM); waitpid(g.codex_pid, NULL, 0); g.codex_pid = -1; }

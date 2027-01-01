@@ -2675,17 +2675,18 @@ pub fn write_handoff_packet(
     move uniq_path
 }
 
-/// Dispatches Background Computer Use (`condenser cua-bg`) completely detached AFTER Condenser hides!
+/// Dispatches Background Computer Use (`condenser cua-bg`) in its own transient user scope
+/// so agent/MCP subtrees escape condenserd.service's tight TasksMax cgroup!
 pub fn start_background_cua(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
     let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
     let su = utterance.replace("'", "'\\''")
-    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx '$su'")
+    let _ = run_detached("if command -v systemd-run >/dev/null 2>&1; then exec systemd-run --user --scope --quiet -p TasksMax=1024 -- env CONDENSER_IN_HOST=1 $pfx '$su'; else exec env CONDENSER_IN_HOST=1 $pfx '$su'; fi")
 }
 
 pub fn start_background_cua_force(home: str, utterance: str) needs { std.sys.Fs, std.sys.Process } {
     let pfx = self_sub_cmd(home, "cua-bg", "condenser-cua-bg")
     let su = utterance.replace("'", "'\\''")
-    let _ = run_detached("CONDENSER_IN_HOST=1 $pfx --force '$su'")
+    let _ = run_detached("if command -v systemd-run >/dev/null 2>&1; then exec systemd-run --user --scope --quiet -p TasksMax=1024 -- env CONDENSER_IN_HOST=1 $pfx --force '$su'; else exec env CONDENSER_IN_HOST=1 $pfx --force '$su'; fi")
 }
 
 /// Starts a native full-duplex Codex Realtime v3 voice call (`condenser voice-call start`).
