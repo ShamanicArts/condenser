@@ -74,7 +74,7 @@ refresh_bar_indicator() {
 play_chime() {
   local freq="$1"
   if command -v ffmpeg >/dev/null 2>&1 && command -v pw-play >/dev/null 2>&1; then
-    nohup bash -c "ffmpeg -v error -f lavfi -i 'sine=frequency=${freq}:duration=0.08' -af 'afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.03' -f wav - 2>/dev/null | pw-play --volume 0.22 - >/dev/null 2>&1" </dev/null >/dev/null 2>&1 &
+    nohup bash -c "ffmpeg -v error -f lavfi -i 'sine=frequency=${freq}:duration=0.08' -af 'afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.03' -f wav - 2>/dev/null | pw-play --volume 0.22 - >/dev/null 2>&1" </dev/null >/dev/null 2>&1 9>&- &
   fi
 }
 
@@ -134,7 +134,7 @@ start_focus_watcher() {
         fi
       done
     fi
-  ' _ "$start_ms" "$out_tsv" "$STATE_FILE" "$sock2" "$focused_init" </dev/null >/dev/null 2>&1 &
+  ' _ "$start_ms" "$out_tsv" "$STATE_FILE" "$sock2" "$focused_init" </dev/null >/dev/null 2>&1 9>&- &
   echo "$!"
 }
 
@@ -180,11 +180,11 @@ do_start() {
     if [ "$idx" -eq 0 ] && [ "$NO_AUDIO" -eq 0 ]; then
       audio_args=(-a "default_output|default_input" -ac aac)
     fi
-    local gsr_cmd=(gpu-screen-recorder -w "$mname" -k auto -f 60 -fm cfr -fallback-cpu-encoding yes "${audio_args[@]}" -o "$raw_f")
+    local gsr_cmd=(env --default-signal=INT gpu-screen-recorder -w "$mname" -k auto -f 60 -fm cfr -fallback-cpu-encoding yes "${audio_args[@]}" -o "$raw_f")
     if command -v systemd-run >/dev/null 2>&1; then
-      systemd-run --user --scope --quiet -- "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" &
+      systemd-run --user --scope --quiet -- "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" 9>&- &
     else
-      "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" &
+      "${gsr_cmd[@]}" </dev/null >/dev/null 2>>"$CACHE_DIR/gsr.log" 9>&- &
     fi
     local rpid=$!
     echo "$rpid" >> "$PIDS_FILE"
@@ -218,11 +218,18 @@ EOF
 
 do_stop() {
   if [ ! -f "$STATE_FILE" ]; then
+    if [ -f "$LAST_FILE" ]; then
+      cat "$LAST_FILE"
+      return 0
+    fi
     printf '{"ok":false,"error":"No active demo recording"}\n'
     return 1
   fi
+  local stopping_state="$CACHE_DIR/state.stopping.$$"
+  mv "$STATE_FILE" "$stopping_state"
   # shellcheck disable=SC1090
-  . "$STATE_FILE"
+  . "$stopping_state"
+  rm -f "$stopping_state"
 
   if [ -n "${WATCH_PID:-}" ] && [ "${WATCH_PID:-0}" -gt 1 ]; then
     kill -TERM -- "-$WATCH_PID" 2>/dev/null || true
@@ -232,19 +239,21 @@ do_stop() {
 
   if [ -f "$PIDS_FILE" ]; then
     while read -r pid; do
-      [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null || true
       [ -n "$pid" ] && pkill -INT -P "$pid" 2>/dev/null || true
+      [ -n "$pid" ] && kill -INT "$pid" 2>/dev/null || true
     done < "$PIDS_FILE"
     local w=0
-    while [ "$w" -lt 50 ] && is_recording; do
+    while [ "$w" -lt 60 ] && is_recording; do
       sleep 0.1
       w=$((w + 1))
     done
     while read -r pid; do
+      [ -n "$pid" ] && pkill -KILL -P "$pid" 2>/dev/null || true
       [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
     done < "$PIDS_FILE"
   fi
   rm -f "$PIDS_FILE"
+  sleep 0.15
   refresh_bar_indicator
   play_chime 587
   notify_user "Finalizing Demo…" "Cutting monitors following focus and normalizing audio."
@@ -347,28 +356,33 @@ do_stop() {
 
   local a_args=(-an)
   if [ "$has_audio" -eq 1 ]; then
-    a_args=(-map 0:a:0 -ar 48000 -af "volume=enable='lt(t,0.4)':volume=0,afade=t=in:st=0.4:d=0.05,loudnorm=I=-14:TP=-1.5:LRA=11" -c:a aac -b:a 160k)
+    a_args=(-map 0:a:0 -ar 48000 -af "volume=enable='lt(t,0.4)':volume=0,afade=t=in:st=0.4:d=0.05,acompressor=threshold=-16dB:ratio=2.5:makeup=2,alimiter=limit=0.95" -c:a aac -b:a 160k)
   fi
 
+  local tmp_mp4="${FINAL_MP4%.mp4}.part.$$.mp4"
+  rm -f "$tmp_mp4"
   if ! ffmpeg -y -loglevel error "${raw_inputs[@]}" \
       -filter_complex "$filter" -map "[vout]" "${vcodec[@]}" "${a_args[@]}" \
-      -shortest -movflags +faststart "$FINAL_MP4" 2>>"$CACHE_DIR/ffmpeg.log"; then
+      -shortest -movflags +faststart "$tmp_mp4" 2>>"$CACHE_DIR/ffmpeg.log"; then
+    rm -f "$tmp_mp4"
     # Fallback to CPU x264 if nvenc fails
     ffmpeg -y -loglevel error "${raw_inputs[@]}" \
       -filter_complex "$filter" -map "[vout]" -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p "${a_args[@]}" \
-      -shortest -movflags +faststart "$FINAL_MP4" 2>>"$CACHE_DIR/ffmpeg.log"
+      -shortest -movflags +faststart "$tmp_mp4" 2>>"$CACHE_DIR/ffmpeg.log"
   fi
 
-  if [ ! -s "$FINAL_MP4" ]; then
+  if [ ! -s "$tmp_mp4" ]; then
+    rm -f "$tmp_mp4"
     printf '{"ok":false,"error":"ffmpeg assembly failed; see %s"}\n' "$(json_esc "$CACHE_DIR/ffmpeg.log")"
     return 1
   fi
+  mv -f "$tmp_mp4" "$FINAL_MP4"
 
-  rm -rf "$RAW_DIR" "$STATE_FILE" "$seg_file"
+  rm -rf "$RAW_DIR" "$seg_file" 2>/dev/null || true
 
-  # Copy file URI to Wayland clipboard (detached!) so Ctrl+V attaches the video directly in Discord/RustCord/BB!
+  # Copy file URI to Wayland clipboard (detached & closing flock fd 9!) so Ctrl+V attaches the video directly in Discord/RustCord/BB!
   if command -v wl-copy >/dev/null 2>&1; then
-    nohup bash -c "printf 'file://%s\r\n' $(printf '%q' "$FINAL_MP4") | wl-copy -t text/uri-list >/dev/null 2>&1" </dev/null >/dev/null 2>&1 &
+    nohup bash -c "printf 'file://%s\r\n' $(printf '%q' "$FINAL_MP4") | wl-copy -t text/uri-list >/dev/null 2>&1" </dev/null >/dev/null 2>&1 9>&- &
   fi
 
   local final_dur
@@ -417,10 +431,11 @@ do_status() {
   fi
 }
 
+exec 9>"$CACHE_DIR/record.lock"
 case "$ACTION" in
-  start) do_start ;;
-  stop) do_stop ;;
-  cancel) do_cancel ;;
+  start) flock 9; do_start ;;
+  stop) flock 9; do_stop ;;
+  cancel) flock 9; do_cancel ;;
   status) do_status ;;
   *)
     echo "Usage: condenser-record <start|stop|status|cancel> [--no-audio]" >&2
