@@ -570,12 +570,14 @@ pub fn main() -> u8 {
             (Option<std.os.Fd>.None, -1i32)
         }
 
-        let want_theme = env_or("CONDENSER_THEME", "obsidian")
+        let want_theme = env_or("CONDENSER_THEME", "")
         let theme_ix: u64 = 0u64
-        let ti: u64 = 0u64
-        while ti < themes.len() {
-            if themes[ti].id == want_theme || themes[ti].name == want_theme { theme_ix = ti }
-            ti += 1u64
+        if !want_theme.is_empty() {
+            let ti: u64 = 0u64
+            while ti < themes.len() {
+                if themes[ti].id == want_theme || themes[ti].name == want_theme { theme_ix = ti }
+                ti += 1u64
+            }
         }
 
         let want_layout = env_or("CONDENSER_LAYOUT", "minimal")
