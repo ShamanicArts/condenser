@@ -1293,7 +1293,16 @@ pub fn main() -> u8 {
                                                 s.brain_global,
                                                 s.brain_query,
                                             )
-                                            let eff_verdict = if force_mode == 1u8 {
+                                            let word_cnt = norm_stop.split(" ").len()
+                                            let explicit_agent_ask = norm_stop.starts_with("ask ")
+                                                || norm_stop.starts_with("condenser ")
+                                                || norm_stop.starts_with("hey condenser ")
+                                            let is_long_dictation = from_pill
+                                                && dec.verdict == .EscalateAgent
+                                                && word_cnt >= 16u64
+                                                && !explicit_agent_ask
+                                                && !is_q
+                                            let eff_verdict = if force_mode == 1u8 || is_long_dictation {
                                                 condenser.decision.Verdict.CopyTranscript
                                             } else if force_mode == 2u8 && dec.verdict != .BlockIrreversible {
                                                 condenser.decision.Verdict.RunBackgroundCua
@@ -1301,6 +1310,7 @@ pub fn main() -> u8 {
                                                 dec.verdict
                                             }
                                             let keep_live = s.voice_continuous && from_pill
+                                            condenser.adapters.archive_voice_transcript(s.home, clean_txt, "${eff_verdict}")
                                             condenser.adapters.log_interaction(
                                                 s.home,
                                                 if from_pill { "voice_pill" } else { "voice_bar" },
@@ -1324,7 +1334,7 @@ pub fn main() -> u8 {
                                                     s.layout = .Minimal
                                                 }
                                             } else if eff_verdict == .CopyTranscript {
-                                                let body = if force_mode == 1u8 || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
+                                                let body = if force_mode == 1u8 || is_long_dictation || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.toast = condenser.adapters.copy_transcript_to_clipboard(body)
                                                 if from_pill && is_daemon && !keep_live {
                                                     visible = false

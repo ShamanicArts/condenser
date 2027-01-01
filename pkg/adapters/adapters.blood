@@ -769,7 +769,7 @@ pub fn copy_clipboard(text: str) -> bool needs { std.sys.Process } {
     }
     let cmd = std.sys.Command {
         program: "wl-copy",
-        args: [text.clone()],
+        args: ["--", text.clone()],
         cwd: "",
         stdout: std.sys.Stream.Null,
         stderr: std.sys.Stream.Null,
@@ -2807,11 +2807,37 @@ pub fn read_widget_file(path: str) -> Vec<condenser.contract.GenOp> needs { std.
     parse_gen_jsonl(txt)
 }
 
-/// Copies a spoken transcript directly into the Wayland paste buffer (`wl-copy`) without leaking content in toasts.
+/// Copies a spoken transcript directly into the Wayland paste buffer (`wl-copy`) with Null stdio so the
+/// forked Wayland selection owner stays alive cleanly (never killed by pipe capture timeout!).
 pub fn copy_transcript_to_clipboard(text: str) -> str needs { std.sys.Process } {
-    let _ = run_capture("wl-copy", [text.clone()], 800u64)
-    desktop_toast("Condenser", "Copied")
-    "Copied"
+    let ok = copy_clipboard(text)
+    if ok {
+        desktop_toast("Condenser", "Copied")
+        "Copied"
+    } else {
+        desktop_toast("Condenser", "Copy failed")
+        "Copy failed"
+    }
+}
+
+/// Persists every voice transcript to `~/.cache/condenser/voice-history.jsonl` so no dictation is ever lost.
+pub fn archive_voice_transcript(home: str, raw_text: str, verdict: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if raw_text.trim().is_empty() { return }
+    let cdir = "$home/.cache/condenser"
+    if !(std.sys.Fs.exists(cdir) ?? false) {
+        let _ = run_capture("mkdir", ["-p", cdir.clone()], 1_000u64)
+    }
+    let ts = now_unix_secs()
+    let esc_t = json_esc(raw_text)
+    let esc_v = json_esc(verdict)
+    let line = "{\"ts\":$ts,\"verdict\":\"$esc_v\",\"text\":\"$esc_t\"}\n"
+    let p = "$cdir/voice-history.jsonl"
+    let prev = match (try { std.sys.Fs.read_regular_bounded(p, 2_000_000u64)? }) {
+        .Ok(b) => b.to_str() ?? ""
+        .Err(_) => ""
+    }
+    let next = "${prev}${line}"
+    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(next).view_of())? }
 }
 
 /// Saves a timestamped Markdown voice note to `~/Notes/voice-notes.md` + copies to clipboard.
@@ -2825,7 +2851,7 @@ pub fn save_voice_note(home: str, note: str) -> str needs { std.sys.Fs, std.sys.
     let safe_note = note.replace("'", "'\\''")
     let safe_file = notes_file.replace("'", "'\\''")
     let _ = run_capture("bash", ["-c", "printf -- '- [%s] %s\\n' '$ts' '$safe_note' >> '$safe_file'"], 1_000u64)
-    let _ = run_capture("wl-copy", [note.clone()], 800u64)
+    let _ = copy_clipboard(note)
     desktop_toast("Condenser", "Saved note")
     "Saved note"
 }
