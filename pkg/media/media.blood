@@ -1415,6 +1415,20 @@ fn load_gen_cmd(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_CMD") ?? ""
 }
 
+fn load_emoji_model(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_MODEL") is .Some(v) { return v.trim().clone() }
+    if read_text_opt("$home/.config/condenser/config.toml") is .Some(txt) {
+        if (try { toml.parse(txt)? }) is .Ok(doc) {
+            if doc.get_table("emoji") is .Some(em) {
+                if em.get_str("model") is .Some(m) {
+                    if !m.trim().is_empty() { return m.trim().clone() }
+                }
+            }
+        }
+    }
+    ""
+}
+
 fn emoji_gen(home: str, prompt: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let p = prompt.trim()
     if p.is_empty() {
@@ -1447,8 +1461,9 @@ fn emoji_gen(home: str, prompt: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let okey = find_env_key(home, "OPENAI_API_KEY")
     let rkey = find_env_key(home, "OPENROUTER_API_KEY")
 
-    if raw_png.is_empty() && !gkey.is_empty() {
-        let model = std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_MODEL") ?? "gemini-2.5-flash-image"
+    let emoji_model = load_emoji_model(home)
+    if raw_png.is_empty() && !gkey.is_empty() && !emoji_model.is_empty() {
+        let model = emoji_model.clone()
         let url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gkey}"
         let body = "{\"contents\":[{\"parts\":[{\"text\":\"${json_esc(style_prompt)}\"}]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\"]}}"
         let tmp_req = "$out_dir/.gen_req.json"
@@ -1470,8 +1485,8 @@ fn emoji_gen(home: str, prompt: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         }
     }
 
-    if raw_png.is_empty() && !okey.is_empty() {
-        let body = "{\"model\":\"gpt-image-1\",\"prompt\":\"${json_esc(style_prompt)}\",\"size\":\"1024x1024\",\"background\":\"transparent\"}"
+    if raw_png.is_empty() && !okey.is_empty() && !emoji_model.is_empty() {
+        let body = "{\"model\":\"${json_esc(emoji_model)}\",\"prompt\":\"${json_esc(style_prompt)}\",\"size\":\"1024x1024\",\"background\":\"transparent\"}"
         let tmp_req = "$out_dir/.gen_req.json"
         let _ = try { std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body).view_of())? }
         let cargs: Vec<str> = ["-sSL", "--max-time", "60", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer $okey", "-d", "@$tmp_req", "https://api.openai.com/v1/images/generations"]
@@ -1488,8 +1503,8 @@ fn emoji_gen(home: str, prompt: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         }
     }
 
-    if raw_png.is_empty() && !rkey.is_empty() {
-        let model = std.sys.Env.var_non_empty("CONDENSER_GENEMOJI_MODEL") ?? "google/gemini-2.5-flash-image"
+    if raw_png.is_empty() && !rkey.is_empty() && !emoji_model.is_empty() {
+        let model = emoji_model.clone()
         let body = "{\"model\":\"${json_esc(model)}\",\"messages\":[{\"role\":\"user\",\"content\":\"${json_esc(style_prompt)}\"}],\"modalities\":[\"image\",\"text\"]}"
         let tmp_req = "$out_dir/.gen_req.json"
         let _ = try { std.sys.Fs.write_atomic(tmp_req, std.bytes.of_str(body).view_of())? }
