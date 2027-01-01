@@ -80,6 +80,7 @@ pub enum Msg {
     ToggleClipQueueAdvance
     ClearClipQueue
     PasteClipQueueJoined
+    PasteClipQueueMarkdown
     BrowseParent
     CloseApp
 }
@@ -534,20 +535,30 @@ fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
         return move out
     }
 
-    // 5. `$` / `/cb` / `cb` — Full Clipboard History (scrolls through full history + chain select!)
+    // 5. `$` / `/cb` / `cb` — Full Clipboard History (scrolls through full history + $img/$txt/$url filters + chain select!)
     if is_clipboard_query(q) {
         let term = clipboard_query_filter(q)
+        let only_img = term == "img" || term == "image" || term == "images"
+        let only_url = term == "url" || term == "urls" || term == "link" || term == "links"
+        let only_txt = term == "txt" || term == "text"
         let i: u64 = 0u64
         while i < s.snap.items.len() && out.len() < 500u64 {
             let it = s.snap.items[i]
             if it.kind == .Clipboard {
-                if term.is_empty()
-                    || to_lower_ascii(it.title).contains(term)
-                    || to_lower_ascii(it.subtitle).contains(term)
-                    || to_lower_ascii(it.search_text).contains(term)
-                {
-                    out.push(it.clone())
+                let keep = if only_img {
+                    !it.path.is_empty()
+                } else if only_url {
+                    let tlo = to_lower_ascii(it.default_action.target.trim())
+                    tlo.starts_with("http://") || tlo.starts_with("https://")
+                } else if only_txt {
+                    it.path.is_empty()
+                } else {
+                    term.is_empty()
+                        || to_lower_ascii(it.title).contains(term)
+                        || to_lower_ascii(it.subtitle).contains(term)
+                        || to_lower_ascii(it.search_text).contains(term)
                 }
+                if keep { out.push(it.clone()) }
             }
             i += 1u64
         }
@@ -1049,7 +1060,8 @@ fn bind_field_keys(mut v: ui.View<Msg>, s: AppState) {
             v.on_key(ui.KeyIn.Tab, ui.Mods {}, .ToggleClipQueue)
             v.on_key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods { ctrl: true }, .ToggleClipQueue) // Ctrl+Space
             v.on_key(ui.KeyIn.Down, ui.Mods { shift: true }, .ToggleClipQueueAdvance)      // Shift+Down mark & step
-            v.on_key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .PasteClipQueueJoined) // Ctrl+J join all
+            v.on_key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .PasteClipQueueJoined) // Ctrl+J join lines
+            v.on_key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true, shift: true }, .PasteClipQueueMarkdown) // Ctrl+Shift+J Markdown list
         } else {
             v.on_key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
         }
@@ -1143,9 +1155,9 @@ fn draw_footer(
             } else if is_clipboard_query(s.query) {
                 let info_st = v.style(ui.Style { font: f_med(11.0), color: .Some(if !s.clip_queue.is_empty() { p.primary } else { p.subtle }) })
                 let c_info = if !s.clip_queue.is_empty() {
-                    "${s.clip_queue.len()} chained · Tab mark · ^J join · Esc clear"
+                    "${s.clip_queue.len()} chained · ^J lines · ^⇧J md · Esc clear"
                 } else {
-                    "${total_vis} clips · Tab chain-select · ^L details"
+                    "${total_vis} clips · Tab chain · ^K transforms"
                 }
                 v.text("f_clip_info", c_info, info_st)
             } else if s.layout == .AgentCanvas && (s.agent_streaming || s.cmd_async_running) {
@@ -3143,6 +3155,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 32u32 }, ui.Mods { ctrl: true }, .ToggleClipQueue)
         v.key(ui.KeyIn.Down, ui.Mods { shift: true }, .ToggleClipQueueAdvance)
         v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true }, .PasteClipQueueJoined)
+        v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods { ctrl: true, shift: true }, .PasteClipQueueMarkdown)
     } else {
         v.key(ui.KeyIn.Tab, ui.Mods {}, .FocusNextSlot)
     }
@@ -3189,6 +3202,125 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
 }
 
 /// Single-source-of-truth action list for the currently highlighted item (used by Footer, Enter, and Ctrl+K Action Sheet).
+fn clip_is_tracking_param(host_lo: str, key_lo: str) -> bool {
+    if key_lo.starts_with("utm_")
+        || key_lo == "fbclid" || key_lo == "gclid" || key_lo == "dclid" || key_lo == "msclkid"
+        || key_lo == "twclid" || key_lo == "mc_cid" || key_lo == "mc_eid"
+        || key_lo == "igsh" || key_lo == "igshid" || key_lo == "si"
+        || key_lo == "_hsenc" || key_lo == "_hsmi" || key_lo == "ref_src" || key_lo == "ref_url"
+    {
+        return true
+    }
+    let is_x = host_lo == "x.com" || host_lo == "www.x.com" || host_lo == "twitter.com" || host_lo == "www.twitter.com"
+    is_x && (key_lo == "s" || key_lo == "t")
+}
+
+fn clip_strip_tracking_url(raw: str) -> Option<str> {
+    let tr = raw.trim()
+    let lo = to_lower_ascii(tr)
+    if !lo.starts_with("http://") && !lo.starts_with("https://") { return .None }
+    let qpos = match (try { tr.find("?")? }) { .Ok(p) => p, .Err(_) => return .None }
+    let hpos = match (try { tr.find("#")? }) { .Ok(p) => p, .Err(_) => tr.len() }
+    if qpos >= hpos { return .None }
+    let scheme_end = if lo.starts_with("https://") { 8u64 } else { 7u64 }
+    let rest_host = lo[scheme_end..lo.len()].clone()
+    let slash_pos = match (try { rest_host.find("/")? }) { .Ok(p) => p, .Err(_) => rest_host.len() }
+    let host_lo = rest_host[0u64..slash_pos].clone()
+    let qstr = tr[(qpos + 1u64)..hpos].clone()
+    let parts = qstr.split("&")
+    let kept: Vec<str> = []
+    let stripped = false
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        let eq = match (try { p.find("=")? }) { .Ok(e) => e, .Err(_) => p.len() }
+        let k_lo = to_lower_ascii(p[0u64..eq].clone())
+        if clip_is_tracking_param(host_lo, k_lo) {
+            stripped = true
+        } else if !p.is_empty() {
+            kept.push(p.clone())
+        }
+        i += 1u64
+    }
+    if !stripped { return .None }
+    let base = tr[0u64..qpos].clone()
+    let frag = if hpos < tr.len() { tr[hpos..tr.len()].clone() } else { "" }
+    if kept.is_empty() { return .Some("${base}${frag}") }
+    let joined = ""
+    let ki: u64 = 0u64
+    while ki < kept.len() {
+        if ki > 0u64 { joined = "${joined}&" }
+        joined = "${joined}${kept[ki]}"
+        ki += 1u64
+    }
+    .Some("${base}?${joined}${frag}")
+}
+
+fn clip_upper_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn clip_single_line(s: str) -> str {
+    let out = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    out.trim().clone()
+}
+
+fn clip_pretty_json(raw: str) -> Option<str> {
+    let tr = raw.trim()
+    if !(tr.starts_with("{") || tr.starts_with("[")) || tr.len() > 32_768u64 { return .None }
+    let b = std.bytes.Bytes.with_capacity(tr.len() + 64u64)
+    let indent: u64 = 0u64
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < tr.len() {
+        let c = tr.byte(i)
+        if in_str {
+            b.push_byte(c)
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+        } else {
+            if c == 34u8 {
+                in_str = true
+                b.push_byte(c)
+            } else if c == 123u8 || c == 91u8 {
+                b.push_byte(c)
+                indent += 2u64
+                b.push_byte(10u8)
+                let sp: u64 = 0u64
+                while sp < indent { b.push_byte(32u8); sp += 1u64 }
+            } else if c == 125u8 || c == 93u8 {
+                if indent >= 2u64 { indent -= 2u64 }
+                b.push_byte(10u8)
+                let sp: u64 = 0u64
+                while sp < indent { b.push_byte(32u8); sp += 1u64 }
+                b.push_byte(c)
+            } else if c == 44u8 {
+                b.push_byte(c)
+                b.push_byte(10u8)
+                let sp: u64 = 0u64
+                while sp < indent { b.push_byte(32u8); sp += 1u64 }
+            } else if c == 58u8 {
+                b.push_byte(58u8)
+                b.push_byte(32u8)
+            } else if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 {
+                b.push_byte(c)
+            }
+        }
+        i += 1u64
+    }
+    if in_str { return .None }
+    .Some(b.to_str() ?? tr.clone())
+}
+
 pub fn actions_for_selected(s: AppState) -> Vec<condenser.contract.Action> {
     let out: Vec<condenser.contract.Action> = []
     if s.layout != .Minimal && s.layout != .FolderBrowse { return move out }
@@ -3219,6 +3351,21 @@ pub fn actions_for_selected(s: AppState) -> Vec<condenser.contract.Action> {
     }
     if !found_lens && !cur.default_action.label.is_empty() {
         out.push(cur.default_action.clone())
+    }
+    // Switchblade-style contextual Clipboard Transforms (Strip Tracking URL, Pretty JSON, Single Line, Case!)
+    if cur.kind == .Clipboard && cur.path.is_empty() && !cur.default_action.target.is_empty() {
+        let body = cur.default_action.target
+        if clip_strip_tracking_url(body) is .Some(clean_url) {
+            out.push(condenser.contract.Action { key_hint: "U", label: "Copy Clean URL (strip tracking)", kind: .CopyText, target: move clean_url, primary: false })
+        }
+        if clip_pretty_json(body) is .Some(pjson) {
+            out.push(condenser.contract.Action { key_hint: "J", label: "Copy Pretty JSON", kind: .CopyText, target: move pjson, primary: false })
+        }
+        if body.contains("\n") {
+            out.push(condenser.contract.Action { key_hint: "L", label: "Copy as Single Line", kind: .CopyText, target: clip_single_line(body), primary: false })
+        }
+        out.push(condenser.contract.Action { key_hint: "A", label: "Copy UPPERCASE", kind: .CopyText, target: clip_upper_ascii(body), primary: false })
+        out.push(condenser.contract.Action { key_hint: "a", label: "Copy lowercase", kind: .CopyText, target: to_lower_ascii(body), primary: false })
     }
     if !cur.path.is_empty() {
         let has_copy = false
@@ -3502,7 +3649,7 @@ fn toggle_selected_clip_queue(mut s: AppState) {
 
 pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Action> {
     match move msg {
-        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .ToggleVoiceContinuous | .VoiceCommitMode(_) | .PollVoice | .TickVoiceWave | .PromoteToBb | .PasteClipQueueJoined | .CloseApp => .None
+        .FocusSearch | .ControlWake | .RefreshIndex | .PollAgent | .PollPreview | .PollGif | .TickGifAnim | .ToggleVoice | .ToggleVoiceContinuous | .VoiceCommitMode(_) | .PollVoice | .TickVoiceWave | .PromoteToBb | .PasteClipQueueJoined | .PasteClipQueueMarkdown | .CloseApp => .None
         .ToggleClipQueue => {
             toggle_selected_clip_queue(mut s)
             .None
@@ -3755,6 +3902,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) -> Option<condenser.contract.Ac
                 s.home_expanded = false
             }
             refresh_visible(mut s)
+            sync_auto_preview(mut s)
             .None
         }
         .ScrollBy(delta) => {

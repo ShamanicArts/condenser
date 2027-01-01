@@ -55,3 +55,14 @@ test "load_catalog prefers user TOML overrides over built-in presets" {
         assert has_paper
     }
 }
+
+test "parse_omarchy_colors_toml maps live Omarchy theme palette cleanly" {
+    let omarchy_toml = "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\nbackground = \"#1a1b26\"\ndark_background = \"#13141c\"\nforeground = \"#a9b1d6\"\nbright_foreground = \"#c0caf5\"\nred = \"#f7768e\"\nyellow = \"#e0af68\"\ngreen = \"#9ece6a\"\n"
+    let .Some(entry) = parse_omarchy_colors_toml(omarchy_toml) else {
+        std.test.fail_msg("expected valid Omarchy live theme")
+        return
+    }
+    assert entry.id == "omarchy-live"
+    assert entry.name == "Omarchy (Live)"
+    assert !entry.palette.is_light
+}

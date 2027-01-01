@@ -324,11 +324,90 @@ fn load_themes_from_dir(dir: str, mut out: Vec<ThemeEntry>, mut seen: Set<str>) 
     }
 }
 
+/// Parses Omarchy's live `colors.toml` (`~/.local/state/omarchy/current/theme/colors.toml`) into a Condenser Palette.
+pub fn parse_omarchy_colors_toml(toml_txt: str) -> Option<ThemeEntry> {
+    let values: Map<str, str> = Map.new()
+    let lines = toml_txt.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i += 1u64
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = line[0u64..eq].trim()
+        let rhs = line[(eq + 1u64)..line.len()].trim()
+        if key.is_empty() || rhs.len() < 2u64 { continue }
+        let quote = rhs.byte(0u64)
+        if quote != 34u8 && quote != 39u8 { continue }
+        let end = 1u64
+        while end < rhs.len() && rhs.byte(end) != quote { end += 1u64 }
+        if end < rhs.len() {
+            let _ = values.insert(key.clone(), rhs[1u64..end].clone())
+        }
+    }
+    let .Some(bg) = theme_rgb(values, "background") else { return .None }
+    let fg = match theme_rgb(values, "bright_foreground") {
+        .Some(v) => v
+        .None => match theme_rgb(values, "foreground") {
+            .Some(v) => v
+            .None => return .None
+        }
+    }
+    let surface = theme_rgb(values, "dark_background") ?? theme_rgb(values, "lighter_background") ?? bg
+    let accent = theme_rgb(values, "accent") ?? theme_rgb(values, "blue") ?? 0x7aa2f7u32
+    let warn = theme_rgb(values, "yellow") ?? theme_rgb(values, "orange") ?? 0xe0af68u32
+    let ok = theme_rgb(values, "green") ?? 0x9ece6au32
+    let danger = theme_rgb(values, "red") ?? 0xf7768eu32
+    let accent_ink = if luma_rgb(accent) > 0.55 { 0x111318u32 } else { 0xf5f7fau32 }
+    let pal = derive_palette(bg, surface, fg, accent, accent_ink, warn, ok, danger)
+    if theme_rgb(values, "selection") is .Some(sel_rgb) {
+        pal.sel_fill = ui.Color.from_rgb(sel_rgb, 0.78)
+    }
+    if theme_rgb(values, "muted") is .Some(mut_rgb) {
+        pal.subtle = ui.Color.from_rgb(mut_rgb, 0.92)
+    }
+    .Some(ThemeEntry { id: "omarchy-live", name: "Omarchy (Live)", palette: pal })
+}
+
+fn load_omarchy_live_theme(home: str, mut out: Vec<ThemeEntry>, mut seen: Set<str>) needs { std.sys.Fs } {
+    if home.is_empty() || seen.contains("omarchy-live") { return }
+    let dirs: Vec<str> = [
+        "$home/.local/state/omarchy/current/theme",
+        "$home/.config/omarchy/current/theme",
+    ]
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        let d = dirs[di]
+        let custom_p = "$d/condenser.toml"
+        if std.sys.Fs.exists(custom_p) ?? false {
+            let txt = std.sys.Fs.read_text(custom_p) catch { _ => "" }
+            if parse_theme_toml(txt) is .Some(entry) {
+                let _ = seen.insert("omarchy-live")
+                let _ = seen.insert(entry.id.clone())
+                out.push(move entry)
+                return
+            }
+        }
+        let colors_p = "$d/colors.toml"
+        if std.sys.Fs.exists(colors_p) ?? false {
+            let txt = std.sys.Fs.read_text(colors_p) catch { _ => "" }
+            if parse_omarchy_colors_toml(txt) is .Some(entry) {
+                let _ = seen.insert("omarchy-live")
+                out.push(move entry)
+                return
+            }
+        }
+        di += 1u64
+    }
+}
+
 pub fn load_catalog(home: str) -> Vec<ThemeEntry> needs { std.sys.Fs } {
     let out: Vec<ThemeEntry> = []
     let seen: Set<str> = Set.new()
     if !home.is_empty() {
         load_toml_themes("$home/.config/condenser/themes", mut out, mut seen)
+        load_omarchy_live_theme(home, mut out, mut seen)
     }
     let presets: Vec<ThemeEntry> = [
         ThemeEntry { id: "obsidian", name: "Obsidian Optical", palette: obsidian_optical() },

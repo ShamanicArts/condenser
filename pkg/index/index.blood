@@ -1032,12 +1032,235 @@ fn fmt_calc(v: f64) -> str {
     "${pfx}${whole}.${d1}"
 }
 
+fn parse_f64_prefix(s: str) -> Option<(f64, str)> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let p = CalcParser { s: t.clone() }
+    let v = calc_parse_num(mut p)
+    if !p.ok || p.pos == 0u64 { return .None }
+    .Some((v, t[p.pos..t.len()].trim().clone()))
+}
+
+fn eval_percent_query(lo: str) -> Option<str> {
+    // "20% off 150" / "15% of 240" / "150 + 20%" / "150 - 20%"
+    if try { lo.find("% off ")? } is .Ok(pos) {
+        let p_s = lo[0u64..pos].trim()
+        let v_s = lo[(pos + 6u64)..lo.len()].trim()
+        let .Some((pct, rem1)) = parse_f64_prefix(p_s) else { return .None }
+        let .Some((base, rem2)) = parse_f64_prefix(v_s) else { return .None }
+        if !rem1.is_empty() || !rem2.is_empty() { return .None }
+        return .Some(fmt_calc(base * (1.0 - pct / 100.0)))
+    }
+    if try { lo.find("% of ")? } is .Ok(pos) {
+        let p_s = lo[0u64..pos].trim()
+        let v_s = lo[(pos + 5u64)..lo.len()].trim()
+        let .Some((pct, rem1)) = parse_f64_prefix(p_s) else { return .None }
+        let .Some((base, rem2)) = parse_f64_prefix(v_s) else { return .None }
+        if !rem1.is_empty() || !rem2.is_empty() { return .None }
+        return .Some(fmt_calc(base * (pct / 100.0)))
+    }
+    if lo.ends_with("%") {
+        let body = lo[0u64..(lo.len() - 1u64)].trim()
+        if try { body.find("+")? } is .Ok(pos) {
+            let .Some((base, r1)) = parse_f64_prefix(body[0u64..pos]) else { return .None }
+            let .Some((pct, r2)) = parse_f64_prefix(body[(pos + 1u64)..body.len()]) else { return .None }
+            if r1.is_empty() && r2.is_empty() { return .Some(fmt_calc(base * (1.0 + pct / 100.0))) }
+        }
+        if try { body.find("-")? } is .Ok(pos) {
+            if pos > 0u64 {
+                let .Some((base, r1)) = parse_f64_prefix(body[0u64..pos]) else { return .None }
+                let .Some((pct, r2)) = parse_f64_prefix(body[(pos + 1u64)..body.len()]) else { return .None }
+                if r1.is_empty() && r2.is_empty() { return .Some(fmt_calc(base * (1.0 - pct / 100.0))) }
+            }
+        }
+    }
+    .None
+}
+
+fn unit_length_m(u: str) -> Option<(f64, str)> {
+    if u == "mm" { return .Some((0.001, "mm")) }
+    if u == "cm" { return .Some((0.01, "cm")) }
+    if u == "m" || u == "meter" || u == "meters" || u == "metre" || u == "metres" { return .Some((1.0, "m")) }
+    if u == "km" || u == "kilometer" || u == "kilometers" || u == "kilometre" || u == "kilometres" { return .Some((1000.0, "km")) }
+    if u == "in" || u == "inch" || u == "inches" { return .Some((0.0254, "in")) }
+    if u == "ft" || u == "foot" || u == "feet" { return .Some((0.3048, "ft")) }
+    if u == "yd" || u == "yard" || u == "yards" { return .Some((0.9144, "yd")) }
+    if u == "mi" || u == "mile" || u == "miles" { return .Some((1609.344, "mi")) }
+    .None
+}
+
+fn unit_mass_g(u: str) -> Option<(f64, str)> {
+    if u == "mg" { return .Some((0.001, "mg")) }
+    if u == "g" || u == "gram" || u == "grams" { return .Some((1.0, "g")) }
+    if u == "kg" || u == "kilo" || u == "kilos" || u == "kilogram" || u == "kilograms" { return .Some((1000.0, "kg")) }
+    if u == "oz" || u == "ounce" || u == "ounces" { return .Some((28.349523125, "oz")) }
+    if u == "lb" || u == "lbs" || u == "pound" || u == "pounds" { return .Some((453.59237, "lb")) }
+    if u == "st" || u == "stone" { return .Some((6350.29318, "st")) }
+    .None
+}
+
+fn unit_data_b(u: str) -> Option<(f64, str)> {
+    if u == "b" || u == "byte" || u == "bytes" { return .Some((1.0, "B")) }
+    if u == "kb" || u == "kib" { return .Some((1024.0, "KB")) }
+    if u == "mb" || u == "mib" { return .Some((1048576.0, "MB")) }
+    if u == "gb" || u == "gib" { return .Some((1073741824.0, "GB")) }
+    if u == "tb" || u == "tib" { return .Some((1099511627776.0, "TB")) }
+    .None
+}
+
+fn unit_time_s(u: str) -> Option<(f64, str)> {
+    if u == "ms" { return .Some((0.001, "ms")) }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" { return .Some((1.0, "s")) }
+    if u == "min" || u == "mins" || u == "minute" || u == "minutes" { return .Some((60.0, "min")) }
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" { return .Some((3600.0, "h")) }
+    if u == "d" || u == "day" || u == "days" { return .Some((86400.0, "d")) }
+    .None
+}
+
+fn is_temp_c(u: str) -> bool { u == "c" || u == "°c" || u == "celsius" }
+fn is_temp_f(u: str) -> bool { u == "f" || u == "°f" || u == "fahrenheit" }
+fn is_temp_k(u: str) -> bool { u == "k" || u == "kelvin" }
+
+fn tz_offset_min(u: str) -> Option<(i64, str)> {
+    if u == "utc" { return .Some((0, "UTC")) }
+    if u == "gmt" || u == "uk" || u == "london" { return .Some((0, "GMT")) }
+    if u == "bst" { return .Some((60, "BST")) }
+    if u == "cet" || u == "berlin" || u == "paris" { return .Some((60, "CET")) }
+    if u == "cest" { return .Some((120, "CEST")) }
+    if u == "est" || u == "ny" || u == "nyc" { return .Some((-300, "EST")) }
+    if u == "edt" { return .Some((-240, "EDT")) }
+    if u == "cst" || u == "chicago" { return .Some((-360, "CST")) }
+    if u == "cdt" { return .Some((-300, "CDT")) }
+    if u == "mst" || u == "denver" { return .Some((-420, "MST")) }
+    if u == "mdt" { return .Some((-360, "MDT")) }
+    if u == "pst" || u == "sf" || u == "la" { return .Some((-480, "PST")) }
+    if u == "pdt" { return .Some((-420, "PDT")) }
+    if u == "ist" || u == "india" { return .Some((330, "IST")) }
+    if u == "jst" || u == "tokyo" { return .Some((540, "JST")) }
+    if u == "aest" || u == "sydney" { return .Some((600, "AEST")) }
+    if u == "nzst" { return .Some((720, "NZST")) }
+    .None
+}
+
+fn parse_clock_mins(tok: str) -> Option<i64> {
+    let s = tok.trim()
+    let is_pm = s.ends_with("pm")
+    let is_am = s.ends_with("am")
+    let core = if is_pm || is_am { s[0u64..(s.len() - 2u64)].trim() } else { s }
+    if core.is_empty() { return .None }
+    let hr: i64 = 0
+    let mn: i64 = 0
+    if try { core.find(":")? } is .Ok(col) {
+        let hs = core[0u64..col]
+        let ms = core[(col + 1u64)..core.len()]
+        hr = (try { std.num.parse_i64(hs)? } catch { _ => -1 })
+        mn = (try { std.num.parse_i64(ms)? } catch { _ => -1 })
+        if hr < 0 || hr > 23 || mn < 0 || mn > 59 { return .None }
+    } else {
+        if !is_am && !is_pm { return .None }
+        hr = (try { std.num.parse_i64(core)? } catch { _ => -1 })
+        if hr < 1 || hr > 12 { return .None }
+    }
+    if is_pm && hr < 12 { hr += 12 }
+    if is_am && hr == 12 { hr = 0 }
+    .Some(hr * 60 + mn)
+}
+
+fn fmt_clock_12(total_min: i64, tz_lbl: str) -> str {
+    let m = total_min % 1440
+    let day_tag = ""
+    if total_min >= 1440 { day_tag = " (+1d)" }
+    else if total_min < 0 { m = (m + 1440) % 1440; day_tag = " (-1d)" }
+    let hr24 = m / 60
+    let mn = m % 60
+    let ampm = if hr24 >= 12 { "PM" } else { "AM" }
+    let hr12 = hr24 % 12
+    if hr12 == 0 { hr12 = 12 }
+    let mn_s = if mn < 10 { "0$mn" } else { "$mn" }
+    "${hr12}:${mn_s} ${ampm} ${tz_lbl}${day_tag}"
+}
+
+fn eval_tz_query(lo: str) -> Option<str> {
+    let sep_pos: u64 = 0u64
+    let sep_len: u64 = 0u64
+    if try { lo.find(" in ")? } is .Ok(p) { sep_pos = p; sep_len = 4u64 }
+    else if try { lo.find(" to ")? } is .Ok(p) { sep_pos = p; sep_len = 4u64 }
+    else { return .None }
+    let lhs = lo[0u64..sep_pos].trim()
+    let rhs = lo[(sep_pos + sep_len)..lo.len()].trim()
+    let .Some((dst_off, dst_lbl)) = tz_offset_min(rhs) else { return .None }
+    let parts = lhs.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let src_tz_tok = parts[parts.len() - 1u64].trim()
+    let .Some((src_off, _)) = tz_offset_min(src_tz_tok) else { return .None }
+    let time_part = lhs[0u64..(lhs.len() - src_tz_tok.len())].trim()
+    let .Some(src_min) = parse_clock_mins(time_part) else { return .None }
+    let dst_min = src_min - src_off + dst_off
+    .Some(fmt_clock_12(dst_min, dst_lbl))
+}
+
+fn eval_unit_query(lo: str) -> Option<str> {
+    let sep_pos: u64 = 0u64
+    let sep_len: u64 = 0u64
+    if try { lo.find(" to ")? } is .Ok(p) { sep_pos = p; sep_len = 4u64 }
+    else if try { lo.find(" in ")? } is .Ok(p) { sep_pos = p; sep_len = 4u64 }
+    else { return .None }
+    let lhs = lo[0u64..sep_pos].trim()
+    let dst_u = lo[(sep_pos + sep_len)..lo.len()].trim()
+    let .Some((val, src_u)) = parse_f64_prefix(lhs) else { return .None }
+    if src_u.is_empty() || dst_u.is_empty() { return .None }
+
+    if (is_temp_c(src_u) || is_temp_f(src_u) || is_temp_k(src_u)) && (is_temp_c(dst_u) || is_temp_f(dst_u) || is_temp_k(dst_u)) {
+        let c = if is_temp_c(src_u) { val } else if is_temp_f(src_u) { (val - 32.0) * 5.0 / 9.0 } else { val - 273.15 }
+        if is_temp_c(dst_u) { return .Some("${fmt_calc(c)} °C") }
+        if is_temp_f(dst_u) { return .Some("${fmt_calc(c * 9.0 / 5.0 + 32.0)} °F") }
+        return .Some("${fmt_calc(c + 273.15)} K")
+    }
+    if unit_length_m(src_u) is .Some((f1, _)) {
+        if unit_length_m(dst_u) is .Some((f2, lbl)) { return .Some("${fmt_calc((val * f1) / f2)} $lbl") }
+    }
+    if unit_mass_g(src_u) is .Some((f1, _)) {
+        if unit_mass_g(dst_u) is .Some((f2, lbl)) { return .Some("${fmt_calc((val * f1) / f2)} $lbl") }
+    }
+    if unit_data_b(src_u) is .Some((f1, _)) {
+        if unit_data_b(dst_u) is .Some((f2, lbl)) { return .Some("${fmt_calc((val * f1) / f2)} $lbl") }
+    }
+    if unit_time_s(src_u) is .Some((f1, _)) {
+        if unit_time_s(dst_u) is .Some((f2, lbl)) { return .Some("${fmt_calc((val * f1) / f2)} $lbl") }
+    }
+    .None
+}
+
+fn eval_hex_color(t: str) -> Option<str> {
+    if !t.starts_with("#") || t.len() != 7u64 { return .None }
+    let i: u64 = 1u64
+    let acc: u64 = 0u64
+    while i < 7u64 {
+        let b = t.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+            else { return .None }
+        acc = (acc * 16u64) + d
+        i += 1u64
+    }
+    let r = (acc >> 16u64) & 255u64
+    let g = (acc >> 8u64) & 255u64
+    let b = acc & 255u64
+    .Some("rgb($r, $g, $b)")
+}
+
 pub fn eval_math(raw: str) -> Option<str> {
     let t = raw.trim()
     if t.is_empty() { return .None }
     let forced = t.starts_with("=")
     let expr = if forced { t[1u64..t.len()].trim() } else { t }
     if expr.is_empty() { return .None }
+    if eval_hex_color(expr) is .Some(rgb) { return .Some(move rgb) }
+    let lo = lower_ascii_str(expr)
+    if eval_percent_query(lo) is .Some(ans) { return .Some(move ans) }
+    if eval_tz_query(lo) is .Some(ans) { return .Some(move ans) }
+    if eval_unit_query(lo) is .Some(ans) { return .Some(move ans) }
     let p = CalcParser { s: expr.clone() }
     let val = calc_parse_expr(mut p)
     calc_skip_ws(mut p)

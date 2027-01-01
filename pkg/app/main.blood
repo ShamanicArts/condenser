@@ -388,7 +388,31 @@ fn open_control_listener(sock_path: str) -> (Option<std.os.Fd>, i32) needs { std
     }
 }
 
-fn poll_control_cmd(listener: view Option<std.os.Fd>) -> Option<str> needs { std.sys.Net } {
+fn json_esc_main(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+fn layout_mode_name(l: condenser.views.LayoutMode) -> str {
+    match l {
+        .Minimal => "Minimal"
+        .InlineSlots => "InlineSlots"
+        .AgentCanvas => "AgentCanvas"
+        .FolderBrowse => "FolderBrowse"
+        .VoicePill => "VoicePill"
+    }
+}
+
+fn format_inspect_json(s: condenser.views.AppState, visible: bool) -> str {
+    let vis_n = if s.cached_vis_valid { s.cached_vis.len() } else { 0u64 }
+    let th_id = if s.theme_ix < s.themes.len() { s.themes[s.theme_ix].id.clone() } else { "default" }
+    let vis_s = if visible { "true" } else { "false" }
+    let exp_s = if s.home_expanded { "true" } else { "false" }
+    let vc_s = if s.voice_continuous { "true" } else { "false" }
+    let lay_s = layout_mode_name(s.layout)
+    "{\"version\":\"0.0.2\",\"visible\":$vis_s,\"layout\":\"$lay_s\",\"query\":\"${json_esc_main(s.query)}\",\"split_tab\":${s.split_tab},\"home_expanded\":$exp_s,\"bento_zone\":${s.bento_zone},\"selected_ix\":${s.selected_ix},\"visible_count\":$vis_n,\"clip_queue_len\":${s.clip_queue.len()},\"voice_state\":${s.voice_state},\"voice_continuous\":$vc_s,\"theme\":\"${json_esc_main(th_id)}\",\"total_items\":${s.snap.items.len()}}\n"
+}
+
+fn poll_control_cmd(listener: view Option<std.os.Fd>, s: condenser.views.AppState, visible: bool) -> Option<str> needs { std.sys.Net } {
     let c_res = match listener {
         .Some(lfd) => try { std.sys.Net.accept_nonblocking(lfd)? }
         .None => return .None
@@ -398,10 +422,16 @@ fn poll_control_cmd(listener: view Option<std.os.Fd>) -> Option<str> needs { std
             let buf = std.bytes.Bytes.with_capacity(512u64)
             let _ = try { std.sys.Net.recv_upto(client, mut buf, 512u64)? }
             let raw = (buf.to_str() ?? "").trim().clone()
-            let resp = if raw == "ping" { "pong\n" } else { "ok\n" }
+            let resp = if raw == "ping" {
+                "pong\n"
+            } else if raw == "inspect" {
+                format_inspect_json(s, visible)
+            } else {
+                "ok\n"
+            }
             let _ = try { std.sys.Net.send(client, std.bytes.of_str(resp).view_of())? }
             let _ = try { std.sys.Net.close(move client)? }
-            if raw.is_empty() { .None } else { .Some(move raw) }
+            if raw.is_empty() || raw == "inspect" || raw == "ping" { .None } else { .Some(move raw) }
         }
         .Err(_) => .None
     }
@@ -978,7 +1008,7 @@ pub fn main() -> u8 {
                             let sink = r.begin_on_any(slot)
                             if msg is .ControlWake {
                                 loop {
-                                    let cmd_opt = poll_control_cmd(ctrl_listener)
+                                    let cmd_opt = poll_control_cmd(ctrl_listener, s, visible)
                                     let .Some(cmd) = cmd_opt else { break }
                                     if cmd == "quit" {
                                         sink.quit()
@@ -1723,6 +1753,35 @@ pub fn main() -> u8 {
                                         ji += 1u64
                                     }
                                     s.toast = condenser.adapters.copy_transcript_to_clipboard(joined)
+                                    s.clip_queue = []
+                                    if is_daemon {
+                                        visible = false
+                                        s.split_tab = 0u8
+                                        s.query = ""
+                                        s.selected_ix = 0u64
+                                        s.scroll_row = 0u64
+                                        s.layout = .Minimal
+                                    } else {
+                                        sink.quit()
+                                    }
+                                }
+                            } else if msg is .PasteClipQueueMarkdown {
+                                if !s.clip_queue.is_empty() {
+                                    let q_items = collect_queued_clip_items(s)
+                                    let md = ""
+                                    let ji: u64 = 0u64
+                                    while ji < q_items.len() {
+                                        let part = if !q_items[ji].default_action.target.is_empty() {
+                                            q_items[ji].default_action.target.trim().clone()
+                                        } else {
+                                            q_items[ji].title.trim().clone()
+                                        }
+                                        let indented = part.replace("\r\n", "\n").replace("\n", "\n  ")
+                                        if ji > 0u64 { md = "${md}\n" }
+                                        md = "${md}- ${indented}"
+                                        ji += 1u64
+                                    }
+                                    s.toast = condenser.adapters.copy_transcript_to_clipboard(md)
                                     s.clip_queue = []
                                     if is_daemon {
                                         visible = false
