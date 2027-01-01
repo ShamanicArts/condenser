@@ -353,8 +353,8 @@ fn run_ctl_client(sock_path: str, cmd_word: str) -> u8 needs { std.sys.Unix, std
         .Ok(fd) => {
             let line = "$cmd_word\n"
             let _ = try { std.sys.Net.send(fd, std.bytes.of_str(line).view_of())? }
-            let reply = std.bytes.Bytes.with_capacity(64u64)
-            let _ = try { std.sys.Net.recv_upto(fd, mut reply, 64u64)? }
+            let reply = std.bytes.Bytes.with_capacity(4096u64)
+            let _ = try { std.sys.Net.recv_upto(fd, mut reply, 4096u64)? }
             let _ = try { std.sys.Net.close(move fd)? }
             let txt = reply.to_str() ?? "ok\n"
             let _ = try { std.sys.Stdio.write_out(txt)? }
