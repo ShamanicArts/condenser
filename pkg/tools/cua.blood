@@ -291,12 +291,13 @@ pub fn gui_windows_json(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.s
 }
 
 /// Captures AT-SPI tree (`snapshot_id`, tokens) and optional JPEG screenshot for a target PID.
-pub fn gui_state_json(home: str, session: str, pid: i64, explicit_wid: i64, query: str, include_screenshot: bool) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn gui_state_json(home: str, session: str, pid: i64, explicit_wid: i64, query: str, since: str, include_screenshot: bool) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let (sock, wid, has_wid, is_x11) = route_cua_pid(home, pid, explicit_wid)
     let wid_kv = if has_wid { ",\"window_id\":$wid" } else { "" }
     let q_kv = if !query.is_empty() { ",\"query\":\"${json_esc(query)}\"" } else { "" }
+    let since_kv = if !since.is_empty() { ",\"since\":\"${json_esc(since)}\"" } else { "" }
     let shot_kv = if include_screenshot { ",\"max_image_dimension\":1024" } else { ",\"include_screenshot\":false" }
-    let st_raw = cua_call(sock, "get_window_state", "{\"pid\":$pid${wid_kv},\"session\":\"${json_esc(session)}\",\"max_elements\":600${q_kv}${shot_kv}}")
+    let st_raw = cua_call(sock, "get_window_state", "{\"pid\":$pid${wid_kv},\"session\":\"${json_esc(session)}\",\"max_elements\":600${q_kv}${since_kv}${shot_kv}}")
     if !st_raw.starts_with("{") {
         return (true, "{\"ok\":false,\"pid\":$pid,\"error\":\"${json_esc(st_raw)}\"}")
     }
@@ -403,7 +404,7 @@ fn exec_gui_primitive(
         }
         return move r1
     }
-    if akind == "hotkey" {
+    if akind == "hotkey" || akind == "key" || akind == "press_key" {
         let hk_raw = (try { args.field("key")?.as_str()? } catch { _ => "" })
         let hk = normalize_cua_key(hk_raw)
         if hk.is_empty() { return "{\"ok\":false,\"error\":\"hotkey requires key\"}" }
@@ -490,7 +491,72 @@ pub fn gui_act_json(home: str, session: str, pid: i64, akind: str, args: std.jso
     let ex_cur = std.json.Cursor.new(std.bytes.of_str(tr).view_of())
     let ok_v = (try { ex_cur.field("ok")?.as_bool()? } catch { _ => true })
     let err_v = (try { ex_cur.field("error")?.as_str()? } catch { _ => "" })
-    (!ok_v || !err_v.is_empty(), move tr)
+    let failed = !ok_v || !err_v.is_empty()
+    let obs_after = (try { args.field("observe_after")?.as_bool()? } catch { _ => false })
+    if !failed && obs_after {
+        let wargs: Vec<str> = ["0.18"]
+        let _ = run_cmd("sleep", wargs.view_of(), 400u64)
+        let (_, obs_j) = gui_state_json(home, session, pid, wid, "", "", false)
+        return (false, "{\"action_result\":$tr,\"observed_state\":$obs_j}")
+    }
+    (failed, move tr)
+}
+
+/// Executes a batch of GUI actions sequentially in ONE MCP call (auto-routing Wayland vs XWayland
+/// per step, stopping on first error or kill-switch, and optionally observing the post-batch diff).
+pub fn gui_steps_json(home: str, session: str, pid: i64, args: std.json.Cursor) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let steps_arr = match (try { args.field("steps")? }) {
+        .Ok(a) => a
+        .Err(_) => return (true, "{\"ok\":false,\"error\":\"steps array is required\"}")
+    }
+    let explicit_wid = (try { args.field("window_id")?.as_i64()? } catch { _ => 0i64 })
+    let obs_after = (try { args.field("observe_after")?.as_bool()? } catch { _ => true })
+    let delay_ms = (try { args.field("delay_ms")?.as_u64()? } catch { _ => 180u64 })
+    if delay_ms > 1500u64 { delay_ms = 1500u64 }
+    let results = "["
+    let count: u64 = 0u64
+    let any_err = false
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if (try { steps_arr.index(i)? }) is .Ok(step_c) {
+            if i > 0u64 && delay_ms > 0u64 {
+                let sec = delay_ms / 1000u64
+                let rem = delay_ms % 1000u64
+                let pad = if rem < 10u64 { "00$rem" } else if rem < 100u64 { "0$rem" } else { "$rem" }
+                let wargs: Vec<str> = ["$sec.$pad"]
+                let _ = run_cmd("sleep", wargs.view_of(), delay_ms + 400u64)
+            }
+            let akind = (try { step_c.field("action")?.as_str()? } catch { _ => "" }).trim().clone()
+            if akind.is_empty() {
+                any_err = true
+                if count > 0u64 { results = "$results," }
+                results = "${results}{\"step\":${i + 1u64},\"ok\":false,\"error\":\"step missing action\"}"
+                count += 1u64
+                break
+            }
+            let (is_err, res_j) = gui_act_json(home, session, pid, akind, step_c)
+            if count > 0u64 { results = "$results," }
+            results = "${results}{\"step\":${i + 1u64},\"action\":\"${json_esc(akind)}\",\"error\":${if is_err { "true" } else { "false" }},\"result\":$res_j}"
+            count += 1u64
+            if is_err { any_err = true; break }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    results = "$results]"
+    if count == 0u64 {
+        return (true, "{\"ok\":false,\"error\":\"steps array was empty\"}")
+    }
+    let obs_kv = ""
+    if !any_err && obs_after {
+        let wargs: Vec<str> = ["0.20"]
+        let _ = run_cmd("sleep", wargs.view_of(), 450u64)
+        let (_, obs_j) = gui_state_json(home, session, pid, explicit_wid, "", "", false)
+        obs_kv = ",\"observed_state\":$obs_j"
+    }
+    let ok_s = if any_err { "false" } else { "true" }
+    (any_err, "{\"ok\":$ok_s,\"steps_executed\":$count,\"results\":$results$obs_kv}")
 }
 
 pub fn gui_end_session(home: str, session: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -550,20 +616,24 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
     let cmd_ov = load_cua_cmd_override(home)
 
     let gui_wins = gui_windows_json(home)
-    let desk_ctx = context_json(home)
     let rec_ev = recent_events_summary(home)
     let handoff = read_text_opt("$home/.cache/condenser/handoff.json") ?? ""
+    let has_warm = !dry_run && has_active_brain_session(home)
 
     let win_hint = if !explicit_win.is_empty() { "\nExplicit target window hint: $explicit_win" } else { "" }
     let mode_line = if dry_run {
-        "DRY RUN MODE: Inspect the target window via condenser_gui_state (DO NOT call condenser_gui_act or mutate anything). Reply with ONLY one JSON object: {\"ok\":true,\"dry_run\":true,\"app\":\"<app>\",\"pid\":<pid>,\"summary\":\"<planned step>\"}."
+        "DRY RUN MODE: Inspect the target window via condenser_gui_state (DO NOT call condenser_gui_act/steps or mutate anything). Reply with ONLY one JSON object: {\"ok\":true,\"dry_run\":true,\"app\":\"<app>\",\"pid\":<pid>,\"summary\":\"<planned step>\"}."
     } else {
-        "LIVE EXECUTION MODE: Complete the user's request end-to-end using your condenser MCP tools, verify the result via readback or fresh condenser_gui_state, and reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\"} or {\"ok\":false,\"error\":\"<exact reason>\"}."
+        "LIVE EXECUTION MODE: Complete the user's request end-to-end as fast as possible using condenser MCP tools. Prefer `condenser_gui_steps` (with `observe_after: true`) to batch known multi-step GUI actions in ONE call (or `condenser_gui_act` with `observe_after: true` for a single action) so you verify in the same tool call. Reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\"} or {\"ok\":false,\"error\":\"<exact reason>\"}."
     }
 
     let ev_blk = if !rec_ev.is_empty() { "\nRECENT GEAR-0 EVENTS:\n$rec_ev" } else { "" }
-    let ho_blk = if !handoff.is_empty() { "\nLATEST HANDOFF:\n$handoff\n" } else { "" }
-    let prompt = "You ARE Condenser (unified desktop launcher + ambient computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`).\n- For in-app GUI actions, use `condenser_gui_windows`, `condenser_gui_state(pid, query?, include_screenshot?)`, and `condenser_gui_act(pid, action, ...)`.\n- TARGETING RULES (CRITICAL):\n  1. Trust the currently focused window (`focused: true` / `active_window`) unless the user explicitly asked to act in a DIFFERENT open app!\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name!\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window!\n  4. Always call `condenser_gui_state` first to get fresh `snapshot_id` + element tokens (`click_token` and `type` with `element_token` are fastest and most reliable). Only pass `include_screenshot: true` + `read_file` when AT-SPI tokens are missing or visual layout is needed.\n  5. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  6. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS (cua-driver):\n$gui_wins\n\nLIVE DESKTOP CONTEXT:\n$desk_ctx\n$ev_blk$ho_blk\nUSER GOAL: $goal"
+    let prompt = if has_warm {
+        "FOLLOW-UP TURN ($mode_line)$win_hint\nNote: Each turn starts a fresh MCP session, so call `condenser_gui_state` before using new element_tokens or verify `observed_state` actually changed before returning ok:true.\nLIVE GUI WINDOWS:\n$gui_wins$ev_blk\nUSER GOAL: $goal"
+    } else {
+        let ho_blk = if !handoff.is_empty() { "\nLATEST HANDOFF:\n$handoff\n" } else { "" }
+        "You ARE Condenser (unified desktop launcher + ambient computer control).\nYou have full desktop powers through the `condenser` MCP server:\n- Prefer deterministic OS/Condenser tools FIRST (`condenser_focus`, `condenser_resolve` with `learn_alias`/`learn_route`, `condenser_copy`, `condenser_play`, `condenser_open`, `condenser_audio`, `condenser_search`).\n- For in-app GUI actions, use `condenser_gui_state(pid, query?, since?, include_screenshot?)`, `condenser_gui_steps(pid, steps, observe_after?)` (preferred for 2+ known steps!), and `condenser_gui_act(pid, action, ..., observe_after?)`.\n- TARGETING & SPEED RULES:\n  1. Trust the currently focused window (`focused: true`) unless the user explicitly asked to act in a DIFFERENT open app.\n  2. NEVER treat words inside a message being typed (e.g. 'sent from Condenser') as a target window name.\n  3. If the user explicitly names an app that is NOT in the open windows list (e.g. 'Focus Zorgblax...'), FAIL CLOSED with {\"ok\":false,\"error\":\"Target window not found: <name>\"} — NEVER click an unrelated window.\n  4. Batch known actions with `condenser_gui_steps` + `observe_after: true` (or `observe_after: true` on `condenser_gui_act`). For `type`, ALWAYS pass `element_token` directly inside the `type` step (e.g. {\"action\":\"type\",\"element_token\":\"s...:6\",\"text\":\"...\",\"enter\":false}) — NEVER do `click_token` on an entry followed by a bare `type` without `element_token`! Use `hotkey`/`key` for Return/End/PageDown.\n  5. Verify in `observed_state` or `value_readback` that the UI actually changed (text appeared or content scrolled) before returning `ok: true`.\n  6. If the user says 'don't click send' / 'do not send', ALWAYS set `enter: false` and do NOT click Send.\n  7. Keep actions bounded (at most $max_steps GUI calls).\n$mode_line$win_hint\n\nLIVE GUI WINDOWS:\n$gui_wins\n$ev_blk$ho_blk\nUSER GOAL: $goal"
+    }
 
     cua_log(home, "START unified dry_run=$dry_run prov=$prov_ov model=$model_ov goal=$goal")
     cua_write_status(home, "Sky: $goal")
