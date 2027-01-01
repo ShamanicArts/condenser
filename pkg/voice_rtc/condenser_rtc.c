@@ -11,6 +11,7 @@
  * Zero browser, zero Electron, zero Python, zero local TTS servers, zero API key
  * required (uses WebRTC transport with the user's existing Codex login).
  */
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 
@@ -429,9 +430,11 @@ static void handle_oai_event(const char *json) {
     }
     if (strcmp(type, "response.output_audio_transcript.delta") == 0 ||
         strcmp(type, "response.audio.transcript.delta") == 0 ||
-        strcmp(type, "conversation.output_transcript.delta") == 0) {
+        strcmp(type, "conversation.output_transcript.delta") == 0 ||
+        strcmp(type, "turn.delta") == 0 ||
+        strcmp(type, "output_transcript.added") == 0) {
         char delta[512];
-        if (json_extract_str(json, "delta", delta, sizeof(delta)) && delta[0]) {
+        if ((json_extract_str(json, "delta", delta, sizeof(delta)) || json_extract_str(json, "text", delta, sizeof(delta))) && delta[0]) {
             set_caption("assistant", delta, true);
             set_call_state("speaking");
         }
@@ -500,8 +503,7 @@ static void *play_thread_fn(void *arg) {
     if (g.play_fd < 0) return NULL;
 
     int16_t out[FRAME_SAMPLES];
-    struct timespec next_ts;
-    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+    int empty_streak = 0;
 
     while (g.running) {
         bool have_audio = false;
@@ -516,8 +518,12 @@ static void *play_thread_fn(void *arg) {
             g.play_count -= n;
             took = n;
             have_audio = true;
-            if (g.play_count == 0) {
+            empty_streak = 0;
+        } else if (g.play_primed) {
+            empty_streak++;
+            if (empty_streak >= 4) {
                 g.play_primed = false;
+                empty_streak = 0;
             }
         }
         pthread_mutex_unlock(&g.play_mu);
@@ -532,7 +538,6 @@ static void *play_thread_fn(void *arg) {
                 g.play_was_active = true;
             }
             if (took < FRAME_SAMPLES) {
-                /* Partial tail frame: ramp smoothly down to zero and pad with silence */
                 size_t ramp = took < FADE_SAMPLES ? took : FADE_SAMPLES;
                 size_t start = took - ramp;
                 for (size_t i = 0; i < ramp; i++) {
@@ -546,7 +551,6 @@ static void *play_thread_fn(void *arg) {
             }
         } else {
             if (g.play_was_active && g.last_sample != 0) {
-                /* Ramp smoothly from last_sample to 0 over 2 ms, then silence */
                 for (size_t i = 0; i < FADE_SAMPLES; i++) {
                     out[i] = (int16_t)((g.last_sample * (int32_t)(FADE_SAMPLES - 1 - i)) / (int32_t)FADE_SAMPLES);
                 }
@@ -559,6 +563,7 @@ static void *play_thread_fn(void *arg) {
             }
         }
 
+        /* Pipe is sized to 4096 bytes (~42 ms), so write() naturally paces to PipeWire's hardware DAC clock! */
         const unsigned char *bp = (const unsigned char *)out;
         size_t rem = sizeof(out);
         while (rem > 0 && g.running && g.play_fd >= 0) {
@@ -570,14 +575,6 @@ static void *play_thread_fn(void *arg) {
             bp += (size_t)w;
             rem -= (size_t)w;
         }
-
-        /* Advance exact 20 ms monotonic tick */
-        next_ts.tv_nsec += 20000000L;
-        if (next_ts.tv_nsec >= 1000000000L) {
-            next_ts.tv_sec += 1;
-            next_ts.tv_nsec -= 1000000000L;
-        }
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
     }
 done:
     return NULL;
@@ -587,6 +584,7 @@ static void start_pipewire_playback(void) {
     if (g.no_audio || g.play_fd >= 0) return;
     int fds[2];
     if (pipe(fds) != 0) return;
+    (void)fcntl(fds[1], F_SETPIPE_SZ, 4096);
     pid_t pid = fork();
     if (pid == 0) {
         close(fds[1]);
@@ -912,6 +910,14 @@ static void *ctrl_thread_fn(void *arg) {
                 int rc = codex_append_text("developer", buf + 4);
                 const char *r = (rc == 0) ? "{\"ok\":true}\n" : "{\"ok\":false}\n";
                 (void)write(cfd, r, strlen(r));
+            } else if (strncmp(buf, "ASK ", 4) == 0) {
+                int rc = codex_append_text("user", buf + 4);
+                if (rc == 0 && g.dc_open && g.dc >= 0) {
+                    const char *rcmd = "{\"type\":\"response.create\"}";
+                    rtcSendMessage(g.dc, rcmd, (int)strlen(rcmd));
+                }
+                const char *r = (rc == 0) ? "{\"ok\":true}\n" : "{\"ok\":false}\n";
+                (void)write(cfd, r, strlen(r));
             } else if (strcmp(buf, "MUTE") == 0) {
                 g.muted = 1;
                 write_state_file();
@@ -1139,6 +1145,7 @@ int main(int argc, char **argv) {
     }
 
     if (g.rec_pid > 0) kill(g.rec_pid, SIGTERM);
+    if (g.play_pid > 0) kill(g.play_pid, SIGTERM);
     pthread_join(mic_thr, NULL);
     pthread_join(play_thr, NULL);
 
