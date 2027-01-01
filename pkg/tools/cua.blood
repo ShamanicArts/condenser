@@ -563,6 +563,75 @@ fn cua_requires_per_app_grant(home: str) -> bool needs { std.sys.Env, std.sys.Fs
     false
 }
 
+fn exec_cua_action(
+    home: str,
+    sock: str,
+    win: CuaTargetWin,
+    session: str,
+    delivery: str,
+    akind: str,
+    acur: std.json.Cursor,
+    snap_id: str,
+    cap_id: str,
+    tokens_ok: bool,
+    txt_a: str,
+    started_ns: i64,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let wid_kv = if win.has_wid { ",\"window_id\":${win.window_id}" } else { "" }
+    let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"$delivery\"${wid_kv}"
+    let cap_kv = if !cap_id.is_empty() && delivery == "background" { ",\"capture_id\":\"${json_esc(cap_id)}\"" } else { "" }
+    if akind == "click_token" {
+        if !tokens_ok {
+            return "{\"status\":\"refused\",\"refusal\":{\"message\":\"element_token unavailable on degraded window; use click with normalized x,y [0,1000] coordinates instead\"}}"
+        }
+        let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
+        let tok = if !tok_raw.is_empty() && !tok_raw.contains(":") {
+            "${snap_id}:${tok_raw}"
+        } else {
+            move tok_raw
+        }
+        return cua_call(sock, "click", "{$base_kv,\"element_token\":\"${json_esc(tok)}\"}")
+    }
+    if akind == "click" || akind == "double_click" || akind == "right_click" {
+        let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
+        let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
+        let cnt_kv = if akind == "double_click" { ",\"count\":2" } else { "" }
+        let btn_kv = if akind == "right_click" { ",\"button\":\"right\"" } else { "" }
+        return cua_call(sock, "click", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000}$cap_kv$cnt_kv$btn_kv}")
+    }
+    if akind == "type" {
+        let has_xy = (try { acur.field("x")?.as_f64()? } is .Ok(_)) && (try { acur.field("y")?.as_f64()? } is .Ok(_))
+        let xy_kv = if has_xy {
+            let txf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
+            let tyf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
+            ",\"x\":$txf,\"y\":$tyf,\"coordinate_space\":{\"width\":1000,\"height\":1000}"
+        } else {
+            ""
+        }
+        let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"$xy_kv}")
+        let do_ent = (try { acur.field("enter")?.as_bool()? } catch { _ => false })
+        if do_ent && !is_cua_killed(home, started_ns) {
+            let _ = cua_call(sock, "press_key", "{$base_kv,\"key\":\"Return\"}")
+        }
+        return move r1
+    }
+    if akind == "hotkey" {
+        let hk = (try { acur.field("key")?.as_str()? } catch { _ => "" })
+        if hk.is_empty() {
+            return "{\"ok\":false,\"error\":\"hotkey missing key\"}"
+        }
+        return cua_call(sock, "press_key", "{$base_kv,\"key\":\"${json_esc(hk)}\"}")
+    }
+    if akind == "scroll" {
+        let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
+        let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
+        let dx = (try { acur.field("dx")?.as_i64()? } catch { _ => 0i64 })
+        let dy = (try { acur.field("dy")?.as_i64()? } catch { _ => -3i64 })
+        return cua_call(sock, "scroll", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000},\"dx\":$dx,\"dy\":$dy}")
+    }
+    "{\"blocked_unsupported_action\":\"${json_esc(akind)}\"}"
+}
+
 fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: str, dry_run: bool, expected_pid: i64, force_danger: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let started_ns = std.sys.Clock.wall().ns
     let (wild_ok, wild_scope) = check_app_grant(home, "*")
@@ -615,6 +684,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
     let status_title = "Stopped before finishing (${win.app_name})"
     let final_msg = "Reached ${max_steps}-step limit without completion"
     let hist = ""
+    let delivery = "background"
     let prev_act_sig = ""
     let repeat_cnt: u64 = 0u64
     let step: u64 = 1u64
@@ -731,56 +801,12 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
             prev_act_sig = move act_sig
             repeat_cnt = 0u64
         }
-        let base_kv = "\"pid\":${win.pid},\"session\":\"$session\",\"delivery_mode\":\"background\"${wid_kv}"
-        let cap_kv = if !cap_id.is_empty() { ",\"capture_id\":\"${json_esc(cap_id)}\"" } else { "" }
-        let ex = if akind == "click_token" {
-            if !tokens_ok {
-                "{\"status\":\"refused\",\"refusal\":{\"message\":\"element_token unavailable on degraded window; use click with normalized x,y [0,1000] coordinates instead\"}}"
-            } else {
-                let tok_raw = (try { acur.field("element_token")?.as_str()? } catch { _ => "" })
-                let tok = if !tok_raw.is_empty() && !tok_raw.contains(":") {
-                    "${snap_id}:${tok_raw}"
-                } else {
-                    move tok_raw
-                }
-                cua_call(sock, "click", "{$base_kv,\"element_token\":\"${json_esc(tok)}\"}")
-            }
-        } else if akind == "click" || akind == "double_click" || akind == "right_click" {
-            let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
-            let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
-            let cnt_kv = if akind == "double_click" { ",\"count\":2" } else { "" }
-            let btn_kv = if akind == "right_click" { ",\"button\":\"right\"" } else { "" }
-            cua_call(sock, "click", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000}$cap_kv$cnt_kv$btn_kv}")
-        } else if akind == "type" {
-            let has_xy = (try { acur.field("x")?.as_f64()? } is .Ok(_)) && (try { acur.field("y")?.as_f64()? } is .Ok(_))
-            let xy_kv = if has_xy {
-                let txf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
-                let tyf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
-                ",\"x\":$txf,\"y\":$tyf,\"coordinate_space\":{\"width\":1000,\"height\":1000}"
-            } else {
-                ""
-            }
-            let r1 = cua_call(sock, "type_text", "{$base_kv,\"text\":\"${json_esc(txt_a)}\"$xy_kv}")
-            let do_ent = (try { acur.field("enter")?.as_bool()? } catch { _ => false })
-            if do_ent && !is_cua_killed(home, started_ns) {
-                let _ = cua_call(sock, "press_key", "{$base_kv,\"key\":\"Return\"}")
-            }
-            move r1
-        } else if akind == "hotkey" {
-            let hk = (try { acur.field("key")?.as_str()? } catch { _ => "" })
-            if hk.is_empty() {
-                "{\"ok\":false,\"error\":\"hotkey missing key\"}"
-            } else {
-                cua_call(sock, "press_key", "{$base_kv,\"key\":\"${json_esc(hk)}\"}")
-            }
-        } else if akind == "scroll" {
-            let xf = (try { acur.field("x")?.as_f64()? } catch { _ => 500.0f64 })
-            let yf = (try { acur.field("y")?.as_f64()? } catch { _ => 500.0f64 })
-            let dx = (try { acur.field("dx")?.as_i64()? } catch { _ => 0i64 })
-            let dy = (try { acur.field("dy")?.as_i64()? } catch { _ => -3i64 })
-            cua_call(sock, "scroll", "{$base_kv,\"x\":$xf,\"y\":$yf,\"coordinate_space\":{\"width\":1000,\"height\":1000},\"dx\":$dx,\"dy\":$dy}")
-        } else {
-            "{\"blocked_unsupported_action\":\"${json_esc(akind)}\"}"
+        let ex = exec_cua_action(home, sock, win, session, delivery, akind, acur, snap_id, cap_id, tokens_ok, txt_a, started_ns)
+        if delivery == "background" && ex.contains("\"background_unavailable\"") {
+            delivery = "foreground"
+            cua_log(home, "FALLBACK_FOREGROUND step=$step app=${win.app_name} reason=background_unavailable")
+            cua_write_status(home, "Sky → ${win.app_name} (foreground): $akind")
+            ex = exec_cua_action(home, sock, win, session, delivery, akind, acur, snap_id, cap_id, tokens_ok, txt_a, started_ns)
         }
         cua_log(home, "EXEC $step: $ex")
         let ex_cur = std.json.Cursor.new(std.bytes.of_str(ex).view_of())
@@ -788,18 +814,22 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         if ex_err.is_empty() {
             ex_err = (try { ex_cur.field("message")?.as_str()? } catch { _ => "" })
         }
+        let ex_code = (try { ex_cur.field("code")?.as_str()? } catch { _ => "" })
+        let ex_detail = (try { ex_cur.field("detail")?.as_str()? } catch { _ => "" })
         let ex_refusal = (try { ex_cur.field("refusal")?.field("message")?.as_str()? } catch { _ => "" })
         let ex_ok = (try { ex_cur.field("ok")?.as_bool()? } catch { _ => true })
         if !ex_ok || !ex_err.is_empty() {
-            let emsg = if !ex_err.is_empty() { move ex_err } else { ex.clone() }
-            status_title = "Background input unavailable (${win.app_name})"
-            final_msg = emsg.clone()
-            let ops: Vec<str> = [
-                "{\"op\":\"header\",\"title\":\"Background input failed (${json_esc(win.app_name)})\",\"subtitle\":\"\",\"badge\":\"Error\",\"tone\":\"warn\"}",
-                "{\"op\":\"text\",\"body\":\"${json_esc(emsg)}\"}",
-                "{\"op\":\"done\",\"toast\":\"\"}",
-            ]
-            push_cua_widget(home, ops.view_of())
+            let emsg = if !ex_err.is_empty() {
+                move ex_err
+            } else if !ex_code.is_empty() && !ex_detail.is_empty() {
+                "$ex_code ($ex_detail)"
+            } else if !ex_code.is_empty() {
+                move ex_code
+            } else {
+                "input refused"
+            }
+            status_title = "Input unavailable (${win.app_name})"
+            final_msg = move emsg
             break
         }
         if !ex_refusal.is_empty() {
