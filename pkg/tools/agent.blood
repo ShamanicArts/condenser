@@ -606,6 +606,168 @@ fn parse_ndjson_lines(raw: str) -> Vec<str> {
     move ops
 }
 
+fn load_brain_session(home: str, now_s: i64) -> (str, u64) needs { std.sys.Fs } {
+    let raw = match read_text_opt("$home/.cache/condenser/brain-session.json") {
+        .Some(s) => s.trim().clone()
+        .None => return ("", 0u64)
+    }
+    if !raw.starts_with("{") { return ("", 0u64) }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let cid = (try { cur.field("conversation_id")?.as_str()? } catch { _ => "" }).trim().clone()
+    let upd = (try { cur.field("updated_at")?.as_i64()? } catch { _ => 0i64 })
+    let turns = (try { cur.field("turns")?.as_u64()? } catch { _ => 0u64 })
+    if cid.is_empty() || upd <= 0i64 || (now_s - upd) > 600i64 || turns >= 12u64 {
+        return ("", 0u64)
+    }
+    (move cid, turns)
+}
+
+fn save_brain_session(home: str, cid: str, turns: u64, now_s: i64) needs { std.sys.Fs } {
+    if cid.is_empty() { return }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let body = "{\"conversation_id\":\"${json_esc(cid)}\",\"updated_at\":$now_s,\"turns\":$turns}\n"
+    let _ = try { std.sys.Fs.write_atomic("$cdir/brain-session.json", std.bytes.of_str(body).view_of())? }
+}
+
+pub fn reset_brain_session(home: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove("$home/.cache/condenser/brain-session.json")? }
+}
+
+pub fn resolve_agent_provider(home: str, prov_override: str) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let repo_root = condenser.config.resolve_repo_root(home)
+    let cfg = condenser.config.load_all(home, repo_root, false)
+    let prov = if !prov_override.trim().is_empty() {
+        lower_ascii(prov_override.trim())
+    } else if std.sys.Env.var_non_empty("CONDENSER_AGENT_PROVIDER") is .Some(v) {
+        lower_ascii(v.trim())
+    } else {
+        lower_ascii(cfg.agent.provider.trim())
+    }
+    if prov.is_empty() || prov == "auto" {
+        let cands: Vec<str> = ["agy", "claude", "codex", "opencode", "pi"]
+        let ci: u64 = 0u64
+        while ci < cands.len() {
+            if which_exists(cands[ci]) { prov = cands[ci].clone(); break }
+            ci += 1u64
+        }
+    }
+    let model = if std.sys.Env.var_non_empty("CONDENSER_AGENT_MODEL") is .Some(v) {
+        v.trim().clone()
+    } else {
+        cfg.agent.model.trim().clone()
+    }
+    (move prov, move model, cfg.agent.cmd.trim().clone())
+}
+
+pub struct AgentTurnResult {
+    pub ok: bool
+    pub provider: str
+    pub model: str
+    pub response: str
+    pub error: str
+    pub conversation_id: str
+}
+
+/// Unified AgentPort invocation shared by Gear 1 (AgentCanvas) and Gear 2 (Ambient GUI / Sky).
+/// Maintains one warm rolling session (`brain-session.json`) and attaches `condenser` MCP tools.
+pub fn invoke_agent_turn(
+    home: str,
+    prov_override: str,
+    model_override: str,
+    cmd_override: str,
+    prompt_body: str,
+    use_warm_session: bool,
+    timeout_ms: u64,
+) -> AgentTurnResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (prov, cfg_model, cfg_cmd) = resolve_agent_provider(home, prov_override)
+    let model_opt = if !model_override.trim().is_empty() { model_override.trim().clone() } else { move cfg_model }
+    let custom_cmd = if !cmd_override.trim().is_empty() { cmd_override.trim().clone() } else { move cfg_cmd }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (warm_cid, warm_turns) = if use_warm_session { load_brain_session(home, now_s) } else { ("", 0u64) }
+
+    let raw_out = ""
+    let err_msg = ""
+    let out_cid = warm_cid.clone()
+
+    if prov == "custom" && !custom_cmd.is_empty() {
+        let rendered = custom_cmd.replace("{{prompt}}", shell_quote(prompt_body)).replace("{{model}}", shell_quote(model_opt))
+        let (rc, so, se) = run_sh(rendered, timeout_ms)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "agy" {
+        let settings = r#"{"permissions":{"allow":["mcp(condenser/*)","read_file(*)","view_file(*)","list_dir(*)","grep_search(*)","find_by_name(*)","search_web(*)","read_url_content(*)"]}}"#
+        let aargs: Vec<str> = ["--settings", settings, "--disable-slash-commands", "--output-format", "json", "--print-timeout", "0s"]
+        if std.sys.Env.var_non_empty("CONDENSER_AGENT_NO_SERVER") is .Some(ns) {
+            if ns == "1" || ns == "true" { aargs.push("--no-server") }
+        }
+        if !model_opt.is_empty() { aargs.push("--model"); aargs.push(model_opt.clone()) }
+        if !warm_cid.is_empty() { aargs.push("--conversation"); aargs.push(warm_cid.clone()) }
+        aargs.push("-p")
+        aargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("agy", aargs.view_of(), timeout_ms)
+        let s_tr = so.trim().clone()
+        if s_tr.starts_with("{") {
+            let cur = std.json.Cursor.new(std.bytes.of_str(s_tr).view_of())
+            let cid = (try { cur.field("conversation_id")?.as_str()? } catch { _ => "" }).trim().clone()
+            if !cid.is_empty() { out_cid = move cid }
+            let resp = (try { cur.field("response")?.as_str()? } catch { _ => "" }).trim().clone()
+            let er = (try { cur.field("error")?.as_str()? } catch { _ => "" }).trim().clone()
+            if !resp.is_empty() { raw_out = move resp }
+            if !er.is_empty() { err_msg = move er }
+        }
+        if raw_out.is_empty() && err_msg.is_empty() {
+            err_msg = if !se.trim().is_empty() { se.trim().clone() } else if rc != 0 { "agy exited with code $rc" } else { "agy returned empty output" }
+        }
+    } else if prov == "claude" {
+        let cargs: Vec<str> = ["--output-format", "json"]
+        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
+        cargs.push("-p")
+        cargs.push(prompt_body.clone())
+        let (_, so, se) = run_cmd("claude", cargs.view_of(), timeout_ms)
+        let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
+        let res = (try { cur.field("result")?.as_str()? } catch { _ => "" }).trim().clone()
+        raw_out = if !res.is_empty() { move res } else { so.trim().clone() }
+        if raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "codex" {
+        let cargs: Vec<str> = ["exec"]
+        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
+        cargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("codex", cargs.view_of(), timeout_ms)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "opencode" {
+        let oargs: Vec<str> = ["run"]
+        if !model_opt.is_empty() { oargs.push("--model"); oargs.push(model_opt.clone()) }
+        oargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("opencode", oargs.view_of(), timeout_ms)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else if prov == "pi" {
+        let pargs: Vec<str> = []
+        if !model_opt.is_empty() { pargs.push("--model"); pargs.push(model_opt.clone()) }
+        pargs.push("-p")
+        pargs.push(prompt_body.clone())
+        let (rc, so, se) = run_cmd("pi", pargs.view_of(), timeout_ms)
+        raw_out = so.trim().clone()
+        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
+    } else {
+        err_msg = "No supported agent CLI found on PATH. Configure [agent] in ~/.config/condenser/config.toml."
+    }
+
+    if use_warm_session && !out_cid.is_empty() && !raw_out.is_empty() {
+        save_brain_session(home, out_cid, warm_turns + 1u64, now_s)
+    }
+    AgentTurnResult {
+        ok: !raw_out.is_empty() && err_msg.is_empty(),
+        provider: move prov,
+        model: if model_opt.is_empty() { "default" } else { move model_opt },
+        response: move raw_out,
+        error: move err_msg,
+        conversation_id: move out_cid,
+    }
+}
+
 pub fn agent_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if args.len() < 2u64 { return 1u8 }
     let raw_arg = args[0u64].trim().clone()
@@ -640,6 +802,9 @@ pub fn agent_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
 
     // 2. Pre-baked read-only discovery for file/media queries
     let ql = lower_ascii(query)
+    if ql == "new session" || ql == "reset session" {
+        reset_brain_session(home)
+    }
     let disc_ctx = ""
     if ql.contains("find") || ql.contains("search") || ql.contains("video") || ql.contains("clip") || ql.contains("mp4") || ql.contains("recording") || ql.contains("screenshot") || ql.contains("image") || ql.contains("file") || ql.contains("folder") || ql.contains("locate") || ql.contains("watch") || ql.contains("play") || ql.contains("open") {
         let prog: Vec<str> = [
@@ -664,97 +829,23 @@ pub fn agent_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
         }
     }
 
-    let repo_root = condenser.config.resolve_repo_root(home)
-    let cfg = condenser.config.load_all(home, repo_root, false)
-    let prov = lower_ascii(cfg.agent.provider)
-    let model_opt = cfg.agent.model.trim().clone()
-    if prov.is_empty() || prov == "auto" {
-        let cands: Vec<str> = ["agy", "claude", "codex", "opencode", "pi"]
-        let ci: u64 = 0u64
-        while ci < cands.len() {
-            if which_exists(cands[ci]) { prov = cands[ci].clone(); break }
-            ci += 1u64
-        }
-    }
-
     let thinking: Vec<str> = [
         "{\"op\":\"text\",\"body\":\"${json_esc(query)}\"}",
         "{\"op\":\"kv\",\"key\":\"● Thinking…\",\"val\":\"\"}",
     ]
     atomic_write_lines(out_path, thinking.view_of())
 
-    let sys_prompt = "You are Condenser on Linux / Wayland.\nYou have MCP tools under server `condenser` (`condenser_resolve`, `condenser_search`, `condenser_context`, `condenser_windows`, `condenser_audio`, `condenser_play`, `condenser_open`, `condenser_reveal`, `condenser_focus`, `condenser_copy`, `condenser_toast`, `condenser_render_ui`, `condenser_cua_start`, `condenser_cua_kill`, `condenser_actions_list`, `condenser_action_run`).\nPrefer `condenser_resolve` with `learn_alias`/`learn_route` when resolving fuzzy targets. Never output bash find/ls/grep to search files.\nOUTPUT: strict flat NDJSON (one JSON object per line, no markdown fences): header, control, text, kv, row, action.\n"
-    let prompt_body = "${sys_prompt}${handoff_ctx}${disc_ctx}\nUSER: $query"
+    let live_ctx = context_json(home)
+    let rec_ev = recent_events_summary(home)
+    let ev_ctx = if !rec_ev.is_empty() { "\nRECENT GEAR-0 EVENTS:\n$rec_ev" } else { "" }
 
-    let raw_out = ""
-    let err_msg = ""
+    let sys_prompt = "You ARE Condenser on Linux / Wayland (one unified system: fast reflex + warm agent + direct GUI control).\nYou have MCP tools under server `condenser`:\n- Deterministic OS & memory: `condenser_resolve` (kick fuzzy intents back to deterministic runners AND teach `learn_alias`/`learn_route` into local memory!), `condenser_search`, `condenser_context`, `condenser_windows`, `condenser_audio`, `condenser_play`, `condenser_open`, `condenser_reveal`, `condenser_focus`, `condenser_copy`, `condenser_toast`, `condenser_render_ui`, `condenser_actions_list`, `condenser_action_run`.\n- Direct GUI control (when no OS API exists): `condenser_gui_windows`, `condenser_gui_state`, `condenser_gui_act`, `condenser_cua_kill`.\nUse API/deterministic tools FIRST; use `condenser_gui_*` only when acting inside an app's UI. Never shell out to find/ls/grep for files.\nOUTPUT: strict flat NDJSON (one JSON object per line, no markdown fences): header, control, text, kv, row, action.\n"
+    let prompt_body = "${sys_prompt}\nLIVE DESKTOP CONTEXT:\n${live_ctx}${ev_ctx}${handoff_ctx}${disc_ctx}\nUSER: $query"
 
-    if prov == "custom" && !cfg.agent.cmd.is_empty() {
-        let rendered = cfg.agent.cmd.replace("{{prompt}}", shell_quote(prompt_body)).replace("{{model}}", shell_quote(model_opt))
-        let (rc, so, se) = run_sh(rendered, 120_000u64)
-        raw_out = so.trim().clone()
-        if rc != 0 { err_msg = se.trim().clone() }
-    } else if prov == "agy" {
-        let settings = r#"{"permissions":{"allow":["mcp(condenser/*)","read_file(*)","view_file(*)","list_dir(*)","grep_search(*)","find_by_name(*)","search_web(*)","read_url_content(*)"]}}"#
-        let aargs: Vec<str> = ["--settings", settings, "--disable-slash-commands", "--output-format", "stream-json", "--print-timeout", "0s"]
-        if !model_opt.is_empty() { aargs.push("--model"); aargs.push(model_opt.clone()) }
-        aargs.push("-p")
-        aargs.push(prompt_body.clone())
-        let (_, so, se) = run_cmd("agy", aargs.view_of(), 180_000u64)
-        let lns = so.lines()
-        let li: u64 = 0u64
-        while li < lns.len() {
-            let s = lns[li].trim()
-            if s.starts_with("{") {
-                let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
-                let ev = (try { cur.field("event")?.as_str()? } catch { _ => "" })
-                if ev == "result" {
-                    let resp = (try { cur.field("result")?.field("response")?.as_str()? } catch { _ => "" }).trim().clone()
-                    if !resp.is_empty() { raw_out = move resp }
-                    let er = (try { cur.field("result")?.field("error")?.as_str()? } catch { _ => "" }).trim().clone()
-                    if !er.is_empty() { err_msg = move er }
-                }
-            }
-            li += 1u64
-        }
-        if raw_out.is_empty() && err_msg.is_empty() { err_msg = se.trim().clone() }
-    } else if prov == "claude" {
-        let cargs: Vec<str> = ["--output-format", "json", "-p", prompt_body.clone()]
-        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
-        let (_, so, se) = run_cmd("claude", cargs.view_of(), 180_000u64)
-        let cur = std.json.Cursor.new(std.bytes.of_str(so).view_of())
-        let res = (try { cur.field("result")?.as_str()? } catch { _ => "" }).trim().clone()
-        raw_out = if !res.is_empty() { move res } else { so.trim().clone() }
-        if raw_out.is_empty() { err_msg = se.trim().clone() }
-    } else if prov == "codex" {
-        let cargs: Vec<str> = ["exec"]
-        if !model_opt.is_empty() { cargs.push("--model"); cargs.push(model_opt.clone()) }
-        cargs.push(prompt_body.clone())
-        let (rc, so, se) = run_cmd("codex", cargs.view_of(), 180_000u64)
-        raw_out = so.trim().clone()
-        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
-    } else if prov == "opencode" {
-        let oargs: Vec<str> = ["run"]
-        if !model_opt.is_empty() { oargs.push("--model"); oargs.push(model_opt.clone()) }
-        oargs.push(prompt_body.clone())
-        let (rc, so, se) = run_cmd("opencode", oargs.view_of(), 180_000u64)
-        raw_out = so.trim().clone()
-        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
-    } else if prov == "pi" {
-        let pargs: Vec<str> = []
-        if !model_opt.is_empty() { pargs.push("--model"); pargs.push(model_opt.clone()) }
-        pargs.push("-p")
-        pargs.push(prompt_body.clone())
-        let (rc, so, se) = run_cmd("pi", pargs.view_of(), 180_000u64)
-        raw_out = so.trim().clone()
-        if rc != 0 && raw_out.is_empty() { err_msg = se.trim().clone() }
-    } else {
-        err_msg = "No supported agent CLI found on PATH. Configure [agent] in ~/.config/condenser/actions.toml."
-    }
-
-    let ops = parse_ndjson_lines(raw_out)
+    let turn = invoke_agent_turn(home, "", "", "", prompt_body, true, 180_000u64)
+    let ops = parse_ndjson_lines(turn.response)
     if ops.is_empty() {
-        let msg = if err_msg.is_empty() { "No response returned." } else { err_msg.clone() }
+        let msg = if turn.error.is_empty() { "No response returned." } else { turn.error.clone() }
         ops.push("{\"op\":\"header\",\"title\":\"Could not complete request\",\"subtitle\":\"\",\"badge\":\"Error\",\"tone\":\"warn\"}")
         ops.push("{\"op\":\"text\",\"body\":\"${json_esc(msg)}\"}")
     }

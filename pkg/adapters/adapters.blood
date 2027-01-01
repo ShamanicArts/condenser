@@ -2699,8 +2699,8 @@ pub fn read_cua_live_status(home: str, now_ts: i64) -> str needs { std.sys.Fs } 
     parts[1].trim().clone()
 }
 
-/// Records the most recently focused window (`~/.cache/condenser/cua-last-target.txt`) so follow-up
-/// voice commands ("In the message box, type ...") stay locked to that window for 120s!
+/// Records the most recently focused window (`cua-last-target.txt` + rolling `recent-events.jsonl`)
+/// so the unified AgentPort session immediately sees what Gear 0 just focused!
 pub fn record_cua_last_target(home: str, app_hint: str, title_hint: str) needs { std.sys.Fs, std.sys.Clock } {
     let dir = "$home/.cache/condenser"
     let _ = try { std.sys.Fs.make_dir_all(dir)? }
@@ -2710,6 +2710,22 @@ pub fn record_cua_last_target(home: str, app_hint: str, title_hint: str) needs {
     if a.is_empty() && t.is_empty() { return }
     let line = "$now_s\t$a\t$t\n"
     let _ = try { std.sys.Fs.write_atomic("$dir/cua-last-target.txt", std.bytes.of_str(line).view_of())? }
+    let ev_p = "$dir/recent-events.jsonl"
+    let prev = match (try { std.sys.Fs.read_regular_bounded(ev_p, 8192u64)? }) {
+        .Ok(b) => b.to_str() ?? ""
+        .Err(_) => ""
+    }
+    let lines = prev.trim().split("\n")
+    let kept = ""
+    let start = if lines.len() > 12u64 { lines.len() - 12u64 } else { 0u64 }
+    let i = start
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() { kept = "${kept}${ln}\n" }
+        i += 1u64
+    }
+    let ev_line = "{\"ts\":$now_s,\"gear\":0,\"action\":\"focus\",\"app\":\"${json_esc(a)}\",\"title\":\"${json_esc(t)}\"}\n"
+    let _ = try { std.sys.Fs.write_atomic(ev_p, std.bytes.of_str("${kept}${ev_line}").view_of())? }
 }
 
 /// Arms a sequential 1-by-1 Wayland clipboard paste queue (`wl-copy --paste-once`) across text & image items!
