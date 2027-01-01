@@ -1,0 +1,305 @@
+namespace condenser.tools
+
+// ---------------------------------------------------------------------------
+// Condenser Self-Learning & Self-Healing Layer (100% Pure Blood, Zero Python)
+//
+// - Inline paper-cut capture (`papercuts.jsonl`)
+// - Per-app runtime self-healing hints (`app-hints.json`)
+// - Online self-correction observation log (`observations.jsonl`)
+// - Async reflection pass (`condenser reflect`) that distills recent logs into:
+//     Bucket 1: Local MemoryPort updates (aliases, semantic routes, decision exemplars)
+//     Bucket 2: Per-app self-healing hints
+//     Bucket 3: Actionable engine paper-cuts digest (`papercuts-digest.md` + optional `[dev] papercut_hook`)
+// - Native zero-LLM Vulkan widgets (`? papercuts` and `? learned`)
+// ---------------------------------------------------------------------------
+
+pub fn record_papercut(home: str, kind: str, msg: str, spoken: str, target: str) needs { std.sys.Fs, std.sys.Clock } {
+    if msg.trim().is_empty() { return }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let p = "$cdir/papercuts.jsonl"
+    let ts = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let prev = read_text_opt(p) ?? ""
+    let lines = prev.trim().split("\n")
+    let kept = ""
+    let start = if lines.len() > 160u64 { lines.len() - 160u64 } else { 0u64 }
+    let i = start
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() { kept = "${kept}${ln}\n" }
+        i += 1u64
+    }
+    let row = "{\"ts\":$ts,\"kind\":\"${json_esc(kind)}\",\"msg\":\"${json_esc(msg.trim())}\",\"spoken\":\"${json_esc(spoken.trim())}\",\"target\":\"${json_esc(target.trim())}\"}\n"
+    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str("${kept}${row}").view_of())? }
+}
+
+pub fn load_app_delivery_hint(home: str, app_key: str) -> str needs { std.sys.Fs } {
+    let k = lower_ascii(app_key.trim())
+    if k.is_empty() { return "" }
+    let raw = match read_text_opt("$home/.cache/condenser/app-hints.json") {
+        .Some(s) => s.trim().clone()
+        .None => return ""
+    }
+    if !raw.starts_with("{") { return "" }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    (try { cur.field(k)?.field("delivery")?.as_str()? } catch { _ => "" }).trim().clone()
+}
+
+pub fn save_app_delivery_hint(home: str, app_key: str, delivery: str, reason: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let k = lower_ascii(app_key.trim())
+    if k.is_empty() || (delivery != "foreground" && delivery != "background") { return }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let p = "$cdir/app-hints.json"
+    let existing = read_text_opt(p) ?? "{}"
+    if !existing.trim().starts_with("{") { existing = "{}" }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let jq_prog = ".[$$k] = {\"delivery\":$$d,\"reason\":$$r,\"updated_at\":$now_s}"
+    let (rc, so, _) = run_sh(
+        "printf '%s' ${shell_quote(existing)} | jq --arg k ${shell_quote(k)} --arg d ${shell_quote(delivery)} --arg r ${shell_quote(reason)} ${shell_quote(jq_prog)}",
+        2000u64,
+    )
+    if rc == 0 && so.trim().starts_with("{") {
+        let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(so).view_of())? }
+    }
+}
+
+pub fn learn_alias_now(home: str, spoken: str, target: str, source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let sp = spoken.trim()
+    let tg = target.trim()
+    if sp.is_empty() || tg.is_empty() || lower_ascii(sp) == lower_ascii(tg) { return false }
+    let cmd: Vec<str> = ["learn", "--source", source.clone(), "--", sp.clone(), tg.clone()]
+    let res = run_self_actions_json(home, cmd.view_of())
+    res.contains("\"ok\":true")
+}
+
+pub fn learn_route_now(home: str, phrase: str, route: str, source: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ph = phrase.trim()
+    let rt = route.trim()
+    if ph.is_empty() || rt.is_empty() { return false }
+    let cmd: Vec<str> = ["learn-route", "--source", source.clone(), "--", ph.clone(), rt.clone()]
+    let res = run_self_actions_json(home, cmd.view_of())
+    res.contains("\"ok\":true")
+}
+
+fn read_tail_lines(path: str, max_lines: u64, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let raw = match read_text_opt(path) {
+        .Some(s) => s.trim().clone()
+        .None => return ""
+    }
+    if raw.is_empty() { return "" }
+    let lines = raw.split("\n")
+    let start = if lines.len() > max_lines { lines.len() - max_lines } else { 0u64 }
+    let out = ""
+    let i = start
+    while i < lines.len() {
+        let ln = lines[i].trim()
+        if !ln.is_empty() { out = "${out}${ln}\n" }
+        i += 1u64
+    }
+    if out.len() > max_bytes {
+        let cut = out.floor_char_boundary(out.len() - max_bytes)
+        return out[cut..out.len()].clone()
+    }
+    move out
+}
+
+fn load_dev_papercut_hook(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("CONDENSER_DEV_PAPERCUT_HOOK") is .Some(v) { return v.trim().clone() }
+    load_section_field(home, "[dev]", "papercut_hook")
+}
+
+/// Async / on-demand self-learning & self-healing reflection pass (`condenser reflect [--dry-run]`).
+pub fn reflect_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let dry_run = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--dry-run" { dry_run = true }
+        i += 1u64
+    }
+    let cdir = "$home/.cache/condenser"
+    ensure_dir(cdir)
+    let vh = read_tail_lines("$cdir/voice-history.jsonl", 40u64, 4000u64)
+    let obs = read_tail_lines("$cdir/observations.jsonl", 30u64, 3000u64)
+    let pcs = read_tail_lines("$cdir/papercuts.jsonl", 40u64, 5000u64)
+    let traj = read_tail_lines("$cdir/trajectories.jsonl", 30u64, 4000u64)
+    let existing_aliases = read_text_opt("$cdir/learned-aliases.json") ?? "{}"
+    let existing_routes = read_tail_lines("$cdir/learned-routes.jsonl", 30u64, 3000u64)
+
+    if vh.is_empty() && obs.is_empty() && pcs.is_empty() && traj.is_empty() {
+        println("{\"ok\":true,\"applied_aliases\":0,\"applied_routes\":0,\"papercuts\":0,\"summary\":\"No recent telemetry to reflect on.\"}")
+        return 0u8
+    }
+
+    let prompt = "You are Condenser's Self-Learning & Self-Healing Reflector.\n"
+    let prompt2 = "${prompt}Analyze the user's recent Condenser voice history, self-correction observations, trajectories, and paper cuts.\n"
+    let prompt3 = "${prompt2}Identify:\n"
+    let prompt4 = "${prompt3}1. `aliases`: recurring spoken mistakes or user habits (e.g. user says 'discord' then corrects to 'rustcord', or STT hears 'bibi' for 'bb'). Only include high-confidence non-destructive aliases.\n"
+    let prompt5 = "${prompt4}2. `routes`: recurring phrasings that should route directly in Gear 0 via blink-8M (`action:<id>` or `decision:copy` / `decision:act` / `decision:agent`).\n"
+    let prompt6 = "${prompt5}3. `papercuts`: concrete engine/tool/UX friction points noticed in logs (retries, schema mismatches, truncation, latency).\n"
+    let prompt7 = "${prompt6}Return ONLY ONE raw JSON object (no markdown fences):\n"
+    let prompt8 = "${prompt7}{\"aliases\":[{\"spoken\":\"...\",\"target\":\"...\",\"reason\":\"...\"}],\"routes\":[{\"phrase\":\"...\",\"route\":\"...\",\"reason\":\"...\"}],\"papercuts\":[{\"severity\":\"high|med|low\",\"area\":\"...\",\"summary\":\"...\",\"suggested_fix\":\"...\"}],\"summary\":\"1-sentence overview\"}\n\n"
+    let full_prompt = "${prompt8}EXISTING ALIASES:\n${existing_aliases}\nEXISTING ROUTES:\n${existing_routes}\nVOICE HISTORY:\n${vh}\nCORRECTION OBSERVATIONS:\n${obs}\nPAPERCUTS LOG:\n${pcs}\nTRAJECTORIES:\n${traj}\n"
+
+    let prov_ov = load_cua_provider_override(home)
+    let model_ov = load_cua_model_override(home)
+    let cmd_ov = load_cua_cmd_override(home)
+    let turn = invoke_agent_turn(home, prov_ov, model_ov, cmd_ov, full_prompt, false, 90_000u64)
+    let clean = strip_json_fences(turn.response)
+    if !turn.ok || !clean.starts_with("{") {
+        let em = if !turn.error.is_empty() { turn.error.clone() } else { "reflection returned non-JSON" }
+        println("{\"ok\":false,\"error\":\"${json_esc(em)}\"}")
+        return 1u8
+    }
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(clean).view_of())
+    let applied_a: u64 = 0u64
+    let applied_r: u64 = 0u64
+    let pc_cnt: u64 = 0u64
+
+    if !dry_run {
+        if (try { cur.field("aliases")? }) is .Ok(aarr) {
+            let ai: u64 = 0u64
+            while ai < 12u64 {
+                if (try { aarr.index(ai)? }) is .Ok(el) {
+                    let sp = (try { el.field("spoken")?.as_str()? } catch { _ => "" }).trim().clone()
+                    let tg = (try { el.field("target")?.as_str()? } catch { _ => "" }).trim().clone()
+                    if learn_alias_now(home, sp, tg, "reflect") { applied_a += 1u64 }
+                    ai += 1u64
+                } else { break }
+            }
+        }
+        if (try { cur.field("routes")? }) is .Ok(rarr) {
+            let ri: u64 = 0u64
+            while ri < 12u64 {
+                if (try { rarr.index(ri)? }) is .Ok(el) {
+                    let ph = (try { el.field("phrase")?.as_str()? } catch { _ => "" }).trim().clone()
+                    let rt = (try { el.field("route")?.as_str()? } catch { _ => "" }).trim().clone()
+                    if learn_route_now(home, ph, rt, "reflect") { applied_r += 1u64 }
+                    ri += 1u64
+                } else { break }
+            }
+        }
+    }
+
+    let ts = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let summ = (try { cur.field("summary")?.as_str()? } catch { _ => "Reflection complete" })
+    let md = "# Condenser Reflection Digest (ts=$ts)\n\n$summ\n\n## Paper Cuts\n"
+    if (try { cur.field("papercuts")? }) is .Ok(parr) {
+        let pi: u64 = 0u64
+        while pi < 20u64 {
+            if (try { parr.index(pi)? }) is .Ok(el) {
+                let sev = (try { el.field("severity")?.as_str()? } catch { _ => "med" })
+                let area = (try { el.field("area")?.as_str()? } catch { _ => "general" })
+                let sm = (try { el.field("summary")?.as_str()? } catch { _ => "" })
+                let fx = (try { el.field("suggested_fix")?.as_str()? } catch { _ => "" })
+                if !sm.is_empty() {
+                    md = "${md}- **[$sev · $area]** $sm"
+                    if !fx.is_empty() { md = "${md} — *Fix:* $fx" }
+                    md = "${md}\n"
+                    pc_cnt += 1u64
+                }
+                pi += 1u64
+            } else { break }
+        }
+    }
+    if pc_cnt == 0u64 { md = "${md}- None detected in recent telemetry.\n" }
+    let digest_p = "$cdir/papercuts-digest.md"
+    if !dry_run {
+        let _ = try { std.sys.Fs.write_atomic(digest_p, std.bytes.of_str(md).view_of())? }
+        if applied_a > 0u64 || applied_r > 0u64 {
+            spawn_detached_sh("command -v condenserctl >/dev/null && condenserctl refresh")
+        }
+        if pc_cnt > 0u64 {
+            let hook = load_dev_papercut_hook(home)
+            if !hook.is_empty() {
+                let cmd = hook.replace("{{report}}", shell_quote(digest_p))
+                let _ = run_sh("nohup bash -c ${shell_quote(cmd)} >/dev/null 2>&1 &", 2000u64)
+            }
+        }
+    }
+    println("{\"ok\":true,\"dry_run\":${if dry_run { "true" } else { "false" }},\"applied_aliases\":$applied_a,\"applied_routes\":$applied_r,\"papercuts\":$pc_cnt,\"digest\":\"${json_esc(digest_p)}\",\"summary\":\"${json_esc(summ)}\"}")
+    0u8
+}
+
+/// Instant native Vulkan widget: `? papercuts`
+pub fn build_papercuts_wizard(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let cdir = "$home/.cache/condenser"
+    let out: Vec<str> = [
+        "{\"op\":\"header\",\"title\":\"Condenser Paper Cuts\",\"subtitle\":\"Self-healing telemetry & reflection digest\",\"badge\":\"Live\",\"tone\":\"accent\"}",
+    ]
+    let pcs_raw = read_tail_lines("$cdir/papercuts.jsonl", 8u64, 3000u64)
+    let pc_n: u64 = 0u64
+    if !pcs_raw.is_empty() {
+        let lns = pcs_raw.split("\n")
+        let i: u64 = 0u64
+        while i < lns.len() {
+            let ln = lns[i].trim()
+            if ln.starts_with("{") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(ln).view_of())
+                let k = (try { cur.field("kind")?.as_str()? } catch { _ => "friction" })
+                let m = (try { cur.field("msg")?.as_str()? } catch { _ => "" })
+                if !m.is_empty() {
+                    let ms = if m.len() > 74u64 { m[0u64..m.floor_char_boundary(74u64)].clone() } else { move m }
+                    out.push("{\"op\":\"row\",\"cols\":\"${json_esc(k)}|${json_esc(ms)}\"}")
+                    pc_n += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    if pc_n == 0u64 {
+        out.push("{\"op\":\"text\",\"body\":\"No paper cuts logged yet. Run Reflect to analyze recent voice & GUI runs.\"}")
+    }
+    if read_text_opt("$cdir/papercuts-digest.md") is .Some(dig) {
+        let tr = dig.trim()
+        if !tr.is_empty() {
+            let snip = if tr.len() > 420u64 { tr[0u64..tr.floor_char_boundary(420u64)].clone() } else { tr.clone() }
+            out.push("{\"op\":\"text\",\"body\":\"${json_esc(snip)}\"}")
+        }
+    }
+    out.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Run Reflect & Learn\",\"kind\":\"exec\",\"cmd\":\"condenser reflect\"}")
+    out.push("{\"op\":\"action\",\"key\":\"X\",\"label\":\"Clear paper cuts\",\"kind\":\"exec\",\"cmd\":\"rm -f $cdir/papercuts.jsonl && echo Cleared\"}")
+    out.push("{\"op\":\"done\",\"toast\":\"\"}")
+    move out
+}
+
+/// Instant native Vulkan widget: `? learned` / `? memory`
+pub fn build_memory_wizard(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let cdir = "$home/.cache/condenser"
+    let out: Vec<str> = [
+        "{\"op\":\"header\",\"title\":\"Condenser Learned Memory\",\"subtitle\":\"Aliases, semantic routes & self-healed app hints\",\"badge\":\"MemoryPort\",\"tone\":\"ok\"}",
+    ]
+    let al_raw = read_text_opt("$cdir/learned-aliases.json") ?? ""
+    if !al_raw.trim().is_empty() && al_raw.trim() != "{}" {
+        let snip = if al_raw.len() > 260u64 { al_raw[0u64..al_raw.floor_char_boundary(260u64)].clone() } else { al_raw.trim().clone() }
+        out.push("{\"op\":\"kv\",\"key\":\"Aliases\",\"val\":\"${json_esc(snip)}\"}")
+    } else {
+        out.push("{\"op\":\"kv\",\"key\":\"Aliases\",\"val\":\"(none yet)\"}")
+    }
+    let rt_raw = read_tail_lines("$cdir/learned-routes.jsonl", 8u64, 2400u64)
+    if !rt_raw.is_empty() {
+        let lns = rt_raw.split("\n")
+        let i: u64 = 0u64
+        while i < lns.len() {
+            let ln = lns[i].trim()
+            if ln.starts_with("{") {
+                let cur = std.json.Cursor.new(std.bytes.of_str(ln).view_of())
+                let ph = (try { cur.field("phrase")?.as_str()? } catch { _ => "" })
+                let rt = (try { cur.field("route")?.as_str()? } catch { _ => "" })
+                if !ph.is_empty() && !rt.is_empty() {
+                    out.push("{\"op\":\"row\",\"cols\":\"${json_esc(ph)}|${json_esc(rt)}\"}")
+                }
+            }
+            i += 1u64
+        }
+    }
+    let hints = read_text_opt("$cdir/app-hints.json") ?? ""
+    if !hints.trim().is_empty() && hints.trim() != "{}" {
+        let hsnip = if hints.len() > 220u64 { hints[0u64..hints.floor_char_boundary(220u64)].clone() } else { hints.trim().clone() }
+        out.push("{\"op\":\"kv\",\"key\":\"App hints\",\"val\":\"${json_esc(hsnip)}\"}")
+    }
+    out.push("{\"op\":\"action\",\"key\":\"RET\",\"label\":\"Run Reflect & Learn\",\"kind\":\"exec\",\"cmd\":\"condenser reflect\"}")
+    out.push("{\"op\":\"done\",\"toast\":\"\"}")
+    move out
+}

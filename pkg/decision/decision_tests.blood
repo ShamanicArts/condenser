@@ -193,9 +193,9 @@ test "definitional questions and CUA commands are not hijacked by wizards" {
     let cua = run_decide("click volume control", items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert cua.verdict == .RunBackgroundCua
 
-    let sky = run_decide("sky click the refresh button", items.view_of(), no_alias.view_of(), no_gram.view_of())
-    assert sky.verdict == .RunBackgroundCua
-    assert sky.target_text == "click the refresh button"
+    let act_cmd = run_decide("act click the refresh button", items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert act_cmd.verdict == .RunBackgroundCua
+    assert act_cmd.target_text == "click the refresh button"
 }
 
 test "no fabricated auto-execution on missing apps or non-video files" {
@@ -281,16 +281,16 @@ test "voice command vs plain dictation classifier, fuzzy STT focus, and strict k
     let no_alias: Vec<(str, str)> = []
     let no_gram: Vec<condenser.contract.GrammarRule> = []
 
-    // Multi-step natural-language desktop command WITHOUT "Sky" prefix -> MUST run CUA, NEVER hijack into CopyTranscript!
+    // Multi-step natural-language desktop command WITHOUT prefix -> MUST run CUA, NEVER hijack into CopyTranscript!
     let ms1 = run_decide_voice(
         "Focus Rust code, focus Slop Cartel and send a message in the message box, or type a message in the message box that says, Hi Slop Cartel, sent from Condenser. Don't click send just yet",
         false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
     )
     assert ms1.verdict == .RunBackgroundCua
 
-    // Explicit "Sky" prefix + STT mishearing -> RunBackgroundCua
+    // Explicit "Condenser" prefix + STT mishearing -> RunBackgroundCua
     let ms2 = run_decide_voice(
-        "Sky. Focus Russcord. Then focus Slop Cartel. In the message box type, Sup, Slop Cartel, sent from Condenser",
+        "Condenser. Focus Russcord. Then focus Slop Cartel. In the message box type, Sup, Slop Cartel, sent from Condenser",
         false, 0u8, items.view_of(), no_alias.view_of(), no_gram.view_of(),
     )
     assert ms2.verdict == .RunBackgroundCua
@@ -329,22 +329,22 @@ test "voice command vs plain dictation classifier, fuzzy STT focus, and strict k
     assert kb_copy.verdict == .CopyTranscript
     assert kb_copy.target_text == "Focus RustCord"
 
-    // Sky keybind (force_mode=2) overrides even a long conversational-looking instruction
-    let kb_sky = run_decide_voice("Listen, go click the second tab and scroll down to the bottom of the page please", false, 2u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
-    assert kb_sky.verdict == .RunBackgroundCua
+    // Act keybind (force_mode=2) overrides even a long conversational-looking instruction
+    let kb_act = run_decide_voice("Listen, go click the second tab and scroll down to the bottom of the page please", false, 2u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
+    assert kb_act.verdict == .RunBackgroundCua
 
-    // Continuous Live Sky (force_mode=3):
+    // Continuous Live Act (force_mode=3):
     // 1. "Focus Rust cord" MUST still run native FocusWindow AutoExecute (actually bringing RustCord into focus!)
     let live_foc = run_decide_voice("Focus Rust cord", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert live_foc.verdict == .AutoExecute
-    let .Some(lfa) = live_foc.matched_action else { std.test.fail_msg("expected native FocusWindow in Live Sky"); return }
+    let .Some(lfa) = live_foc.matched_action else { std.test.fail_msg("expected native FocusWindow in Live Act"); return }
     assert lfa.kind == .FocusWindow && lfa.target == "0x9999"
 
     // 2. Ambient muttering ("Uh, it failed again") MUST be ignored instead of clicking random UI buttons!
     let live_ign = run_decide_voice("Uh, it failed again", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert live_ign.reason == "live_ignored"
 
-    // 3. Real GUI command in Live Sky still runs CUA!
+    // 3. Real GUI command in Live Act still runs CUA!
     let live_cua = run_decide_voice("Click the channel list and type hello", false, 3u8, items.view_of(), no_alias.view_of(), no_gram.view_of())
     assert live_cua.verdict == .RunBackgroundCua
 }

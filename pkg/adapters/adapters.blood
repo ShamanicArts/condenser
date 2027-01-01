@@ -2728,6 +2728,63 @@ pub fn record_cua_last_target(home: str, app_hint: str, title_hint: str) needs {
     let _ = try { std.sys.Fs.write_atomic(ev_p, std.bytes.of_str("${kept}${ev_line}").view_of())? }
 }
 
+/// Online self-correction pair detector:
+/// If utterance t missed on "focus <spoken>" and within 20s utterance t+1 succeeds on "focus <target>",
+/// records an observation in `~/.cache/condenser/observations.jsonl` and auto-promotes on the 2nd hit!
+pub fn record_voice_outcome(home: str, raw_text: str, matched_target: str, succeeded: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let lo = to_lower_ascii(raw_text.trim())
+    let arg = ""
+    if lo.starts_with("focus ") { arg = lo[6u64..lo.len()].trim().clone() }
+    else if lo.starts_with("switch to ") { arg = lo[10u64..lo.len()].trim().clone() }
+    else if lo.starts_with("go to ") { arg = lo[6u64..lo.len()].trim().clone() }
+    if arg.is_empty() || arg.len() > 36u64 { return }
+
+    let dir = "$home/.cache/condenser"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let state_p = "$dir/last-voice-outcome.txt"
+
+    if succeeded && !matched_target.trim().is_empty() {
+        let tgt = to_lower_ascii(matched_target.trim())
+        if (try { std.sys.Fs.read_regular_bounded(state_p, 1024u64)? }) is .Ok(prev_b) {
+            let prev_s = (prev_b.to_str() ?? "").trim().clone()
+            let parts = prev_s.split("\t")
+            if parts.len() >= 3u64 && parts[2] == "0" {
+                let prev_ts = (try { std.num.parse_i64(parts[0].trim())? } catch { _ => 0i64 })
+                let prev_spoken = to_lower_ascii(parts[1].trim())
+                if prev_ts > 0i64 && (now_s - prev_ts) <= 20i64 && !prev_spoken.is_empty() && prev_spoken != tgt {
+                    let obs_p = "$dir/observations.jsonl"
+                    let existing = match (try { std.sys.Fs.read_regular_bounded(obs_p, 32_768u64)? }) {
+                        .Ok(b) => b.to_str() ?? ""
+                        .Err(_) => ""
+                    }
+                    let count: u64 = 1u64
+                    let lines = existing.trim().split("\n")
+                    let i: u64 = 0u64
+                    let needle_s = "\"spoken\":\"${json_esc(prev_spoken)}\""
+                    let needle_t = "\"target\":\"${json_esc(tgt)}\""
+                    while i < lines.len() {
+                        if lines[i].contains(needle_s) && lines[i].contains(needle_t) { count += 1u64 }
+                        i += 1u64
+                    }
+                    let row = "{\"ts\":$now_s,\"kind\":\"self_correction\",\"spoken\":\"${json_esc(prev_spoken)}\",\"target\":\"${json_esc(tgt)}\",\"count\":$count}\n"
+                    let _ = try { std.sys.Fs.write_atomic(obs_p, std.bytes.of_str("${existing}${row}").view_of())? }
+                    if count >= 2u64 {
+                        let pfx = self_sub_cmd(home, "actions", "condenser-actions")
+                        let sp_q = prev_spoken.replace("'", "'\\''")
+                        let tg_q = tgt.replace("'", "'\\''")
+                        let _ = run_detached("CONDENSER_IN_HOST=1 $pfx learn --source self-learn -- '$sp_q' '$tg_q' && (command -v condenserctl >/dev/null && condenserctl refresh)")
+                        desktop_toast("Condenser Learned", "\"$prev_spoken\" → $tgt")
+                    }
+                }
+            }
+        }
+    }
+    let ok_flag = if succeeded { "1" } else { "0" }
+    let next_st = "$now_s\t$arg\t$ok_flag\n"
+    let _ = try { std.sys.Fs.write_atomic(state_p, std.bytes.of_str(next_st).view_of())? }
+}
+
 /// Arms a sequential 1-by-1 Wayland clipboard paste queue (`wl-copy --paste-once`) across text & image items!
 pub fn start_clipboard_paste_queue(home: str, items: [condenser.contract.Item]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if items.is_empty() { return "" }

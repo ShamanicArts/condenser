@@ -451,25 +451,36 @@ pub fn gui_act_json(home: str, session: str, pid: i64, akind: str, args: std.jso
     }
     let explicit_wid = (try { args.field("window_id")?.as_i64()? } catch { _ => 0i64 })
     let (sock, wid, has_wid, is_x11) = route_cua_pid(home, pid, explicit_wid)
+    let app_key = ""
+    let wl_all = list_cua_socket_windows(sock)
+    if find_win_by_pid(wl_all.view_of(), pid) is .Some((_, _, aname, _)) { app_key = move aname }
     let tok_raw = (try { args.field("element_token")?.as_str()? } catch { _ => "" }).trim().clone()
     let req_deliv = lower_ascii((try { args.field("delivery_mode")?.as_str()? } catch { _ => "auto" }).trim())
     let is_token_act = akind == "click_token" || (akind == "type" && !tok_raw.is_empty())
+    let cached_hint = if !app_key.is_empty() && !is_token_act { load_app_delivery_hint(home, app_key) } else { "" }
     let delivery = if req_deliv == "foreground" || req_deliv == "background" {
         move req_deliv
     } else if is_x11 && !is_token_act {
         "foreground"
+    } else if !cached_hint.is_empty() {
+        move cached_hint
     } else {
         "background"
     }
 
     let ex = exec_gui_primitive(sock, pid, wid, has_wid, session, delivery, akind, args)
     if ex.contains("\"screenshot_context_missing\"") {
+        record_papercut(home, "tool_friction", "screenshot_context_missing auto-primed for $akind on $app_key", "", app_key)
         let pwid_kv = if has_wid { ",\"window_id\":$wid" } else { "" }
         let _ = cua_call(sock, "get_window_state", "{\"pid\":$pid${pwid_kv},\"session\":\"${json_esc(session)}\",\"max_elements\":16,\"max_image_dimension\":512}")
         ex = exec_gui_primitive(sock, pid, wid, has_wid, session, delivery, akind, args)
     }
     if delivery == "background" && cua_needs_foreground_fallback(ex) {
         delivery = "foreground"
+        if !app_key.is_empty() {
+            save_app_delivery_hint(home, app_key, "foreground", "background_unavailable")
+            record_papercut(home, "app_hint", "Self-healed delivery=foreground for $app_key after background refusal", "", app_key)
+        }
         ex = exec_gui_primitive(sock, pid, wid, has_wid, session, delivery, akind, args)
     }
     let retry_n: u64 = 0u64
@@ -479,10 +490,13 @@ pub fn gui_act_json(home: str, session: str, pid: i64, akind: str, args: std.jso
         let _ = run_cmd("sleep", wargs.view_of(), 700u64)
         ex = exec_gui_primitive(sock, pid, wid, has_wid, session, delivery, akind, args)
     }
+    if retry_n > 0u64 {
+        record_papercut(home, "retry_busy", "Retried $akind ${retry_n}x on $app_key due to busy/physical-keys", "", app_key)
+    }
     let ts_s = std.sys.Clock.wall().ns / 1_000_000_000i64
     let rsn = (try { args.field("reason")?.as_str()? } catch { _ => "" })
-    append_trajectory(home, "{\"ts\":$ts_s,\"source\":\"condenser-mcp-gui\",\"pid\":$pid,\"xwayland\":${if is_x11 { "true" } else { "false" }},\"delivery\":\"$delivery\",\"action\":\"${json_esc(akind)}\",\"reason\":\"${json_esc(rsn)}\"}")
-    cua_write_status(home, "Sky (pid $pid): $akind")
+    append_trajectory(home, "{\"ts\":$ts_s,\"source\":\"condenser-mcp-gui\",\"pid\":$pid,\"app\":\"${json_esc(app_key)}\",\"xwayland\":${if is_x11 { "true" } else { "false" }},\"delivery\":\"$delivery\",\"action\":\"${json_esc(akind)}\",\"reason\":\"${json_esc(rsn)}\"}")
+    cua_write_status(home, "Acting ($akind)…")
     cua_log(home, "MCP_GUI pid=$pid x11=$is_x11 delivery=$delivery act=$akind -> ${ex[0u64..(if ex.len() > 220u64 { ex.floor_char_boundary(220u64) } else { ex.len() })]}")
     let tr = ex.trim().clone()
     if !tr.starts_with("{") {
@@ -624,7 +638,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
     let mode_line = if dry_run {
         "DRY RUN MODE: Inspect the target window via condenser_gui_state (DO NOT call condenser_gui_act/steps or mutate anything). Reply with ONLY one JSON object: {\"ok\":true,\"dry_run\":true,\"app\":\"<app>\",\"pid\":<pid>,\"summary\":\"<planned step>\"}."
     } else {
-        "LIVE EXECUTION MODE: Complete the user's request end-to-end as fast as possible using condenser MCP tools. Prefer `condenser_gui_steps` (with `observe_after: true`) to batch known multi-step GUI actions in ONE call (or `condenser_gui_act` with `observe_after: true` for a single action) so you verify in the same tool call. Reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\"} or {\"ok\":false,\"error\":\"<exact reason>\"}."
+        "LIVE EXECUTION MODE: Complete the user's request end-to-end as fast as possible using condenser MCP tools. Prefer `condenser_gui_steps` (with `observe_after: true`) to batch known multi-step GUI actions in ONE call (or `condenser_gui_act` with `observe_after: true` for a single action). Reply with ONLY one JSON object: {\"ok\":true,\"summary\":\"<concise result>\",\"learn\":{\"spoken\":\"...\",\"target\":\"...\"},\"papercuts\":[{\"kind\":\"alias_candidate|tool_friction|route_miss\",\"msg\":\"...\"}]} (omit learn/papercuts if none) or {\"ok\":false,\"error\":\"<exact reason>\"}."
     }
 
     let ev_blk = if !rec_ev.is_empty() { "\nRECENT GEAR-0 EVENTS:\n$rec_ev" } else { "" }
@@ -636,7 +650,7 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
     }
 
     cua_log(home, "START unified dry_run=$dry_run prov=$prov_ov model=$model_ov goal=$goal")
-    cua_write_status(home, "Sky: $goal")
+    cua_write_status(home, "Condenser: $goal")
     if !dry_run { cua_toast("Condenser", goal, "1800") }
 
     let t0 = std.sys.Clock.wall().ns
@@ -671,6 +685,28 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, provider
         let e1 = (try { cur.field("error")?.as_str()? } catch { _ => "" }).trim().clone()
         if !s1.is_empty() { summary = move s1 }
         else if !e1.is_empty() { summary = move e1 }
+        // Self-learning inline capture: record optional `learn` alias & `papercuts` emitted by the agent
+        if (try { cur.field("learn")? }) is .Ok(lobj) {
+            let lsp = (try { lobj.field("spoken")?.as_str()? } catch { _ => "" }).trim().clone()
+            let ltg = (try { lobj.field("target")?.as_str()? } catch { _ => "" }).trim().clone()
+            if !lsp.is_empty() && !ltg.is_empty() {
+                let _ = learn_alias_now(home, lsp, ltg, "agent")
+                spawn_detached_sh("command -v condenserctl >/dev/null && condenserctl refresh")
+            }
+        }
+        if (try { cur.field("papercuts")? }) is .Ok(parr) {
+            let pi: u64 = 0u64
+            while pi < 6u64 {
+                if (try { parr.index(pi)? }) is .Ok(pe) {
+                    let pk = (try { pe.field("kind")?.as_str()? } catch { _ => "friction" })
+                    let pm = (try { pe.field("msg")?.as_str()? } catch { _ => "" })
+                    let psp = (try { pe.field("spoken")?.as_str()? } catch { _ => "" })
+                    let ptg = (try { pe.field("target")?.as_str()? } catch { _ => "" })
+                    if !pm.is_empty() { record_papercut(home, pk, pm, psp, ptg) }
+                    pi += 1u64
+                } else { break }
+            }
+        }
     } else if !turn.ok && !turn.error.is_empty() {
         summary = turn.error.clone()
     }

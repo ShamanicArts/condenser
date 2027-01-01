@@ -2517,11 +2517,11 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
         if has_confirm {
             "Confirm?"
         } else if s.voice_continuous {
-            if s.voice_force_mode == 2u8 { "Live · Sky" }
+            if s.voice_force_mode == 2u8 { "Live · Act" }
             else if s.voice_force_mode == 1u8 { "Live · Copy" }
             else { "Live" }
         } else if s.voice_force_mode == 2u8 {
-            "Sky"
+            "Act"
         } else if s.voice_force_mode == 1u8 {
             "Copy"
         } else {
@@ -2571,11 +2571,11 @@ fn draw_voice_pill(s: AppState, p: condenser.theme.Palette, mut v: ui.View<Msg>)
                     "Live · \"done\" or ^Super+M"
                 }
             } else if s.voice_force_mode == 2u8 {
-                "Sky · stays open · ↵"
+                "Act · stays open · ↵"
             } else if s.voice_force_mode == 1u8 {
                 "Copy · ↵"
             } else {
-                "U live sky · C copy · Tab live · ↵"
+                "U live act · C copy · Tab live · ↵"
             }
             v.text("ph", hint_txt, hint_st)
         }
@@ -3152,7 +3152,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Tab, ui.Mods {}, .ToggleVoiceContinuous)
         v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods {}, .ToggleVoiceContinuous) // l
         v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods {}, .VoiceCommitMode(1u8))   // c -> copy transcript
-        v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods {}, .VoiceCommitMode(2u8))  // u -> background CUA (Sky)
+        v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods {}, .VoiceCommitMode(2u8))  // u -> live act mode
         v.key(ui.KeyIn.Char { ch: 117u32 }, ui.Mods { ctrl: true }, .VoiceCommitMode(2u8))
     } else if is_clipboard_query(s.query) {
         v.key(ui.KeyIn.Tab, ui.Mods {}, .ToggleClipQueue)

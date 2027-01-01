@@ -559,6 +559,12 @@ fn build_wizard(home: str, wid: str) -> Option<Vec<str>> needs { std.sys.Fs, std
         out.push("{\"op\":\"done\",\"toast\":\"\"}")
         return .Some(move out)
     }
+    if wid == "papercuts" {
+        return .Some(build_papercuts_wizard(home))
+    }
+    if wid == "learned" {
+        return .Some(build_memory_wizard(home))
+    }
     .None
 }
 
@@ -572,6 +578,8 @@ fn map_wizard_slug(raw: str) -> str {
         "ram" | "memory" | "top-memory" => "ram"
         "ports" | "listening-ports" => "ports"
         "repos" | "git-repos" => "repos"
+        "papercuts" | "paper-cuts" | "friction" | "digest" => "papercuts"
+        "learned" | "learning" | "memory-port" | "aliases-learned" => "learned"
         _ => ""
     }
 }
@@ -675,7 +683,7 @@ pub struct AgentTurnResult {
     pub conversation_id: str
 }
 
-/// Unified AgentPort invocation shared by Gear 1 (AgentCanvas) and Gear 2 (Ambient GUI / Sky).
+/// Unified AgentPort invocation shared by Gear 1 (AgentCanvas) and Gear 2 (Ambient GUI Control).
 /// Maintains one warm rolling session (`brain-session.json`) and attaches `condenser` MCP tools.
 pub fn invoke_agent_turn(
     home: str,

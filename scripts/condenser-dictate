@@ -92,7 +92,7 @@ if [ "$ACTION" = "stop" ]; then
   transcribe() {
     local custom
     custom="$(voice_cmd transcribe_cmd)" || return 1
-    local full_vocab="Transcribe, Sky, Note, Alias, Focus"
+    local full_vocab="Transcribe, Condenser, Act, Note, Alias, Focus"
     if [ -n "$VOCAB_TXT" ]; then
       full_vocab="$full_vocab, $VOCAB_TXT"
     fi

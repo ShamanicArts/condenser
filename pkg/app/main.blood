@@ -464,6 +464,8 @@ pub fn main() -> u8 {
                 return condenser.tools.mcp_cli(home)
             } else if sub == "cua-bg" {
                 return condenser.tools.cua_cli(home, rest.view_of())
+            } else if sub == "reflect" {
+                return condenser.tools.reflect_cli(home, rest.view_of())
             } else if sub == "voice-eval" {
                 let fmode: u8 = 0u8
                 let parts: Vec<str> = []
@@ -471,7 +473,7 @@ pub fn main() -> u8 {
                 while ri < rest.len() {
                     if rest[ri] == "--force" && ri + 1u64 < rest.len() {
                         let fv = rest[ri + 1u64]
-                        fmode = if fv == "1" || fv == "copy" { 1u8 } else if fv == "2" || fv == "sky" { 2u8 } else if fv == "3" || fv == "live-sky" { 3u8 } else { 0u8 }
+                        fmode = if fv == "1" || fv == "copy" { 1u8 } else if fv == "2" || fv == "act" { 2u8 } else if fv == "3" || fv == "live-act" { 3u8 } else { 0u8 }
                         ri += 2u64
                     } else {
                         parts.push(rest[ri].clone())
@@ -1121,7 +1123,7 @@ pub fn main() -> u8 {
                                             }
                                         } else if s.voice_state == 0u8 {
                                             // Start PipeWire mic capture FIRST (<10ms!) BEFORE any UI/window refresh
-                                            // so the opening word ("Transcribe", "Sky", "Focus") is NEVER clipped!
+                                            // so the opening word ("Transcribe", "Condenser", "Focus") is NEVER clipped!
                                             let _ = condenser.adapters.start_voice_dictation(s.home)
                                             visible = true
                                             s.layout = .VoicePill
@@ -1222,7 +1224,7 @@ pub fn main() -> u8 {
                                 s.voice_speech_ticks = 0u64
                                 s.voice_silence_ticks = 0u64
                                 s.toast = if s.voice_continuous {
-                                    if s.voice_force_mode == 2u8 { "Live Sky CUA" } else { "Live call mode" }
+                                    if s.voice_force_mode == 2u8 { "Live · Act" } else { "Live mode" }
                                 } else { "" }
                                 if s.voice_state == 0u8 && s.layout == .VoicePill {
                                     let _ = condenser.adapters.start_voice_dictation(s.home)
@@ -1230,7 +1232,7 @@ pub fn main() -> u8 {
                                 }
                                 if live_pill_open { r.invalidate(WIN_LIVE_PILL) }
                             } else if msg is .VoiceCommitMode(fm) {
-                                // Pressing U (Sky, fm=2) enters STICKY Live Sky Mode so the pill stays open for continuous commands!
+                                // Pressing U (Act, fm=2) enters STICKY Live Act Mode so the pill stays open for continuous commands!
                                 // Pressing C (Copy, fm=1) arms or immediately commits plain transcription to clipboard!
                                 if s.voice_state == 1u8 && s.voice_speech_ticks >= 4u64 {
                                     s.voice_force_mode = fm
@@ -1238,7 +1240,7 @@ pub fn main() -> u8 {
                                     s.voice_heard_speech = false
                                     s.voice_speech_ticks = 0u64
                                     s.voice_silence_ticks = 0u64
-                                    s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Live Sky…" } else { "" }
+                                    s.toast = if fm == 1u8 { "Copy…" } else if fm == 2u8 { "Live · Act…" } else { "" }
                                     let _ = condenser.adapters.stop_voice_dictation(s.home)
                                     s.voice_state = 2u8
                                 } else if fm == 2u8 {
@@ -1249,7 +1251,7 @@ pub fn main() -> u8 {
                                     } else {
                                         s.voice_force_mode = 2u8
                                         s.voice_continuous = true
-                                        s.toast = "Live Sky · speak commands"
+                                        s.toast = "Live · speak commands"
                                     }
                                 } else {
                                     s.voice_force_mode = if s.voice_force_mode == fm { 0u8 } else { fm }
@@ -1321,7 +1323,7 @@ pub fn main() -> u8 {
                                                     if pending_cua {
                                                         condenser.adapters.start_background_cua_force(s.home, pending_cmd)
                                                         if s.voice_continuous && from_pill {
-                                                            s.toast = "Confirmed · Sky CUA"
+                                                            s.toast = "Confirmed · acting"
                                                         } else if is_daemon {
                                                             visible = false
                                                             s.layout = .Minimal
@@ -1366,10 +1368,11 @@ pub fn main() -> u8 {
                                                     s.layout = .Minimal
                                                 }
                                             } else {
-                                            let want_enter_sky = norm_stop == "sky mode" || norm_stop == "sky mode sky mode"
-                                                || norm_stop == "open sky mode" || norm_stop == "start sky mode" || norm_stop == "enable sky mode"
-                                                || norm_stop == "computer mode" || norm_stop == "enter sky" || norm_stop == "enter sky mode"
-                                                || norm_stop == "turn on sky mode" || norm_stop == "live sky" || norm_stop == "sky"
+                                            let want_enter_act = norm_stop == "act mode" || norm_stop == "command mode"
+                                                || norm_stop == "control mode" || norm_stop == "condenser mode"
+                                                || norm_stop == "open command mode" || norm_stop == "start command mode"
+                                                || norm_stop == "computer mode" || norm_stop == "enter command mode"
+                                                || norm_stop == "turn on command mode" || norm_stop == "live act"
                                             let want_enter_call = norm_stop == "call mode" || norm_stop == "live mode"
                                                 || norm_stop == "open live mode" || norm_stop == "start live mode"
                                                 || norm_stop == "continuous mode" || norm_stop == "enter call" || norm_stop == "stay open"
@@ -1377,12 +1380,12 @@ pub fn main() -> u8 {
                                             let want_exit_call = s.voice_continuous && (norm_stop == "stop listening" || norm_stop == "hang up"
                                                 || norm_stop == "end call" || norm_stop == "leave call" || norm_stop == "stop"
                                                 || norm_stop == "done" || norm_stop == "close" || norm_stop == "goodbye"
-                                                || norm_stop == "exit" || norm_stop == "cancel" || norm_stop == "exit sky mode"
-                                                || norm_stop == "turn off sky mode")
-                                            if want_enter_sky {
+                                                || norm_stop == "exit" || norm_stop == "cancel" || norm_stop == "exit command mode"
+                                                || norm_stop == "turn off command mode")
+                                            if want_enter_act {
                                                 s.voice_continuous = true
                                                 s.voice_force_mode = 2u8
-                                                s.toast = "Live Sky · speak commands"
+                                                s.toast = "Live · speak commands"
                                             } else if want_enter_call {
                                                 s.voice_continuous = true
                                                 if norm_stop == "auto mode" { s.voice_force_mode = 0u8 }
@@ -1517,6 +1520,7 @@ pub fn main() -> u8 {
                                                         dec.target_text.clone()
                                                     }
                                                     condenser.adapters.record_cua_last_target(s.home, foc_app, dec.target_text)
+                                                    condenser.adapters.record_voice_outcome(s.home, clean_txt, foc_app, true)
                                                     if keep_live {
                                                         let _ = condenser.adapters.execute_action(s.home, s.snap.desktop, mact, s.slot_bar.slots.view_of())
                                                         s.toast = "Focused"
@@ -1563,7 +1567,7 @@ pub fn main() -> u8 {
                                                 let body_cua = if force_mode == 2u8 || dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 condenser.adapters.start_background_cua(s.home, body_cua)
                                                 if keep_live {
-                                                    s.toast = "Sky CUA running"
+                                                    s.toast = "Condenser acting…"
                                                 } else if is_daemon {
                                                     visible = false
                                                     s.split_tab = 0u8
@@ -1584,6 +1588,7 @@ pub fn main() -> u8 {
                                                 s.toast = ""
                                                 need_focus = true
                                             } else if eff_verdict == .ShowMatches && !s.voice_was_agent {
+                                                condenser.adapters.record_voice_outcome(s.home, clean_txt, "", false)
                                                 s.voice_continuous = false
                                                 let search_q = if dec.target_text.is_empty() { clean_txt.clone() } else { dec.target_text.clone() }
                                                 s.last_voice_miss = search_q.clone()
@@ -1596,7 +1601,7 @@ pub fn main() -> u8 {
                                             } else if from_pill && eff_verdict == .BlockIrreversible {
                                                 // Pure voice confirmation: stay in Voice Pill, ask verbally/visually, never force a mouse click!
                                                 let looks_cua = force_mode == 2u8
-                                                    || norm_stop.starts_with("sky ") || norm_stop.starts_with("skydive ")
+                                                    || norm_stop.starts_with("act ") || norm_stop.starts_with("condenser ")
                                                     || norm_stop.starts_with("computer use ") || norm_stop.starts_with("computer ")
                                                     || norm_stop.starts_with("cua ") || norm_stop.starts_with("click ")
                                                     || norm_stop.starts_with("type ") || norm_stop.starts_with("press ")

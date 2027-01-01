@@ -163,6 +163,33 @@ cmd = "cargo test {{query}}"
   default = ""
   choices_cmd = "for d in \"$HOME\"/dev/*; do [ -f \"$d/Cargo.toml\" ] && basename \"$d\"; done 2>/dev/null | head -n 25"
 
+[[action]]
+id = "reflect-learn"
+title = "Reflect & Learn"
+subtitle = "Analyze recent voice/GUI telemetry for aliases, routes & paper cuts"
+keywords = ["reflect", "learn", "self-learn", "self-heal", "papercuts", "improve"]
+mode = "silent"
+blast = "reversible"
+cmd = "condenser reflect && notify-send -a Condenser 'Reflection Complete' 'Updated memory & paper cuts digest'"
+
+[[action]]
+id = "paper-cuts"
+title = "Paper Cuts"
+subtitle = "Inspect self-healing telemetry & reflection digest"
+keywords = ["papercuts", "paper cuts", "friction", "bugs", "self-heal", "digest"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:papercuts"
+
+[[action]]
+id = "learned-memory"
+title = "Learned Memory"
+subtitle = "Inspect learned aliases, semantic routes & app hints"
+keywords = ["learned", "memory", "aliases", "routes", "hints", "self-learn"]
+mode = "widget"
+blast = "read"
+cmd = "WIZARD:learned"
+
 [desktop]
 # Leave unset for terminal detection.
 # terminal = "foot"

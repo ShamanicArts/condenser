@@ -144,7 +144,7 @@ fn is_destructive_phrase(lo: str) -> bool {
 
 fn is_background_cua_phrase(lo: str) -> bool {
     lo.starts_with("computer use ") || lo.starts_with("computer ") || lo.starts_with("cua ")
-        || lo.starts_with("sky ") || lo.starts_with("skydive ")
+        || lo.starts_with("act ") || lo.starts_with("condenser ")
         || lo.starts_with("gui ") || lo.starts_with("click ") || lo.starts_with("double click ")
         || lo.starts_with("right click ") || lo.starts_with("type ")
         || lo.starts_with("press ") || lo.starts_with("scroll ") || lo.starts_with("select ")
@@ -642,9 +642,9 @@ pub fn decide(
             strip_prefix_raw(raw, 13u64)
         } else if has_prefix(lo, "computer ") {
             strip_prefix_raw(raw, 9u64)
-        } else if has_prefix(lo, "skydive ") {
-            strip_prefix_raw(raw, 8u64)
-        } else if has_prefix(lo, "sky ") {
+        } else if has_prefix(lo, "condenser ") {
+            strip_prefix_raw(raw, 10u64)
+        } else if has_prefix(lo, "act ") {
             strip_prefix_raw(raw, 4u64)
         } else if has_prefix(lo, "cua ") {
             strip_prefix_raw(raw, 4u64)
@@ -1000,7 +1000,7 @@ pub fn looks_like_plain_dictation(raw_utterance: str, is_question: bool) -> bool
         || lo.starts_with("mute ") || lo.starts_with("unmute ") || lo.starts_with("turn ")
         || lo.starts_with("start ") || lo.starts_with("stop ") || lo.starts_with("restart ")
         || lo.starts_with("spawn ") || lo.starts_with("new thread ")
-        || lo.starts_with("sky ") || lo.starts_with("skydive ") || lo.starts_with("cua ")
+        || lo.starts_with("act ") || lo.starts_with("condenser ") || lo.starts_with("cua ")
         || lo.starts_with("computer ") || lo.starts_with("gui ")
     if explicit_cmd_or_ask { return false }
     // Conversational / first-person monologue openers -> plain dictation
@@ -1034,10 +1034,10 @@ fn looks_like_live_gui_command(lo: str) -> bool {
 }
 
 /// Authoritative Voice Decision Entry Point:
-///   force_mode = 0 (auto): commands / multi-step GUI / wizards / plain dictation classifier
+///   force_mode = 0 (auto): commands / multi-step GUI / wizards / per-user blink-8M decision bank / dictation classifier
 ///   force_mode = 1 (Copy keybind `C`): ALWAYS CopyTranscript (keybind strictly wins)
-///   force_mode = 2 (One-shot Sky keybind `U`): deterministic focus/open/widgets run natively; else RunBackgroundCua
-///   force_mode = 3 (Continuous Live Sky): deterministic focus/open/widgets run natively; real GUI commands run CUA;
+///   force_mode = 2 (One-shot Act keybind `U`): deterministic focus/open/widgets run natively; else RunBackgroundCua
+///   force_mode = 3 (Continuous Live Act): deterministic focus/open/widgets run natively; real GUI commands run CUA;
 ///                  ambient non-command muttering ("uh, it failed again") is safely ignored (`live_ignored`)!
 pub fn decide_voice(
     raw_utterance: str,
@@ -1097,7 +1097,7 @@ pub fn decide_voice(
                 verdict: .BlockIrreversible,
                 blast: .Irreversible,
                 confidence: 96u64,
-                reason: "keybind_sky_confirm",
+                reason: "keybind_act_confirm",
                 target_text: move trimmed,
             }
         }
@@ -1105,7 +1105,7 @@ pub fn decide_voice(
             verdict: .RunBackgroundCua,
             blast: .SideEffect,
             confidence: 100u64,
-            reason: "keybind_sky",
+            reason: "keybind_act",
             target_text: move trimmed,
         }
     }
@@ -1121,18 +1121,18 @@ pub fn decide_voice(
                 verdict: .BlockIrreversible,
                 blast: .Irreversible,
                 confidence: 96u64,
-                reason: "live_sky_confirm",
+                reason: "live_act_confirm",
                 target_text: move trimmed,
             }
         }
-        // In persistent Live Sky, ONLY send to CUA if the utterance actually looks like a desktop/GUI command;
+        // In persistent Live Act, ONLY send to CUA if the utterance actually looks like a desktop/GUI command;
         // ignore muttered commentary ("Uh, it failed again") instead of clicking random buttons!
         if looks_like_live_gui_command(lo_all) {
             return DecisionResult {
                 verdict: .RunBackgroundCua,
                 blast: .SideEffect,
                 confidence: 94u64,
-                reason: "live_sky",
+                reason: "live_act",
                 target_text: move trimmed,
             }
         }
@@ -1142,6 +1142,39 @@ pub fn decide_voice(
             confidence: 0u64,
             reason: "live_ignored",
             target_text: move trimmed,
+        }
+    }
+    // 2.5. Per-user blink-8M decision bank (`decision:copy` / `decision:act` / `decision:agent` in learned-routes.jsonl)
+    if (dec.verdict == .EscalateAgent || dec.verdict == .ShowMatches) && model.loaded && !router.dyn_protos.is_empty() {
+        let dhit = condenser.semantic.route_dynamic(router, model, trimmed)
+        if dhit.score >= 0.72f32 && dhit.margin >= 0.08f32 {
+            if dhit.route_id == "decision:copy" {
+                return DecisionResult {
+                    verdict: .CopyTranscript,
+                    blast: .ReadOnly,
+                    confidence: (dhit.score * 100.0f32).to_u64(),
+                    reason: "learned_decision_copy",
+                    target_text: move trimmed,
+                }
+            }
+            if dhit.route_id == "decision:act" && !is_destructive_phrase(lo_all) {
+                return DecisionResult {
+                    verdict: .RunBackgroundCua,
+                    blast: .SideEffect,
+                    confidence: (dhit.score * 100.0f32).to_u64(),
+                    reason: "learned_decision_act",
+                    target_text: move trimmed,
+                }
+            }
+            if dhit.route_id == "decision:agent" {
+                return DecisionResult {
+                    verdict: .EscalateAgent,
+                    blast: .ReadOnly,
+                    confidence: (dhit.score * 100.0f32).to_u64(),
+                    reason: "learned_decision_agent",
+                    target_text: move trimmed,
+                }
+            }
         }
     }
     // 3. Plain-dictation classifier only applies when auto-routing fell through to generic Agent/ShowMatches
