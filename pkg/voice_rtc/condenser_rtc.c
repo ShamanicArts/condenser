@@ -42,6 +42,9 @@
 #define OPUS_PT 111
 #define LOCAL_SSRC 0x434f4e44u /* "COND" */
 #define MAX_SEEN_HANDOFFS 64
+#define PLAY_RING_SAMPLES (SAMPLE_RATE / 2) /* 500 ms ring buffer */
+#define PLAY_PREBUF_SAMPLES (FRAME_SAMPLES * 3) /* 60 ms jitter prebuffer */
+#define FADE_SAMPLES 96 /* 2 ms smooth click-free edge ramp */
 
 typedef struct {
     char home[512];
@@ -88,6 +91,15 @@ typedef struct {
     OpusEncoder *enc;
     OpusDecoder *dec;
     pthread_mutex_t play_mu;
+    int16_t play_ring[PLAY_RING_SAMPLES];
+    size_t play_r;
+    size_t play_w;
+    size_t play_count;
+    bool play_primed;
+    bool play_was_active;
+    bool rtp_seq_init;
+    uint16_t rtp_last_seq;
+    int16_t last_sample;
 
     pthread_mutex_t state_mu;
     char call_state[64];
@@ -313,6 +325,11 @@ static void dispatch_handoff_to_condenser(const char *hid, const char *text) {
     }
 }
 
+static bool str_ends_with(const char *s, const char *suf) {
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && strcmp(s + sl - fl, suf) == 0;
+}
+
 static bool text_means_hangup(const char *s) {
     if (!s || !s[0]) return false;
     char lo[160];
@@ -326,16 +343,18 @@ static bool text_means_hangup(const char *s) {
     }
     while (j > 0 && lo[j - 1] == ' ') j--;
     lo[j] = '\0';
-    if (j == 0 || j > 48) return false;
-    return strcmp(lo, "bye") == 0 || strcmp(lo, "goodbye") == 0 ||
-           strcmp(lo, "ok bye") == 0 || strcmp(lo, "okay bye") == 0 ||
-           strcmp(lo, "cheers bye") == 0 || strcmp(lo, "okay cheers bye") == 0 ||
-           strcmp(lo, "ok cheers bye") == 0 || strcmp(lo, "thanks bye") == 0 ||
-           strcmp(lo, "see ya") == 0 || strcmp(lo, "see you") == 0 ||
-           strcmp(lo, "hang up") == 0 || strcmp(lo, "end call") == 0 ||
-           strcmp(lo, "end the call") == 0 || strcmp(lo, "disconnect") == 0 ||
-           strcmp(lo, "goodbye condenser") == 0 || strcmp(lo, "stop call") == 0 ||
-           strcmp(lo, "leave call") == 0;
+    if (j == 0 || j > 36) return false;
+    if (strcmp(lo, "bye") == 0 || strcmp(lo, "goodbye") == 0 ||
+        strcmp(lo, "see ya") == 0 || strcmp(lo, "see you") == 0 ||
+        strcmp(lo, "hang up") == 0 || strcmp(lo, "end call") == 0 ||
+        strcmp(lo, "end the call") == 0 || strcmp(lo, "disconnect") == 0 ||
+        strcmp(lo, "stop call") == 0 || strcmp(lo, "leave call") == 0 ||
+        strcmp(lo, "goodbye condenser") == 0) {
+        return true;
+    }
+    return str_ends_with(lo, " bye") || str_ends_with(lo, " goodbye") ||
+           str_ends_with(lo, " hang up") || str_ends_with(lo, " end call") ||
+           str_ends_with(lo, " stop call") || str_ends_with(lo, " see ya");
 }
 
 static void write_cua_kill_marker(void) {
@@ -453,6 +472,117 @@ static int compute_rms_level(const int16_t *pcm, int samples) {
     return lvl;
 }
 
+static void play_ring_push(const int16_t *pcm, int ns) {
+    if (ns <= 0) return;
+    pthread_mutex_lock(&g.play_mu);
+    for (int i = 0; i < ns; i++) {
+        if (g.play_count == PLAY_RING_SAMPLES) {
+            /* Overflow: drop oldest sample to keep latency bounded */
+            g.play_r = (g.play_r + 1) % PLAY_RING_SAMPLES;
+            g.play_count--;
+        }
+        g.play_ring[g.play_w] = pcm[i];
+        g.play_w = (g.play_w + 1) % PLAY_RING_SAMPLES;
+        g.play_count++;
+    }
+    if (!g.play_primed && g.play_count >= PLAY_PREBUF_SAMPLES) {
+        g.play_primed = true;
+    }
+    pthread_mutex_unlock(&g.play_mu);
+}
+
+static void start_pipewire_playback(void);
+
+static void *play_thread_fn(void *arg) {
+    (void)arg;
+    if (g.no_audio) return NULL;
+    start_pipewire_playback();
+    if (g.play_fd < 0) return NULL;
+
+    int16_t out[FRAME_SAMPLES];
+    struct timespec next_ts;
+    clock_gettime(CLOCK_MONOTONIC, &next_ts);
+
+    while (g.running) {
+        bool have_audio = false;
+        size_t took = 0;
+        pthread_mutex_lock(&g.play_mu);
+        if (g.play_primed && g.play_count > 0) {
+            size_t n = g.play_count < FRAME_SAMPLES ? g.play_count : FRAME_SAMPLES;
+            for (size_t i = 0; i < n; i++) {
+                out[i] = g.play_ring[g.play_r];
+                g.play_r = (g.play_r + 1) % PLAY_RING_SAMPLES;
+            }
+            g.play_count -= n;
+            took = n;
+            have_audio = true;
+            if (g.play_count == 0) {
+                g.play_primed = false;
+            }
+        }
+        pthread_mutex_unlock(&g.play_mu);
+
+        if (have_audio) {
+            if (!g.play_was_active) {
+                /* Smooth 2 ms fade-in from silence to prevent burst-start clicks */
+                size_t ramp = took < FADE_SAMPLES ? took : FADE_SAMPLES;
+                for (size_t i = 0; i < ramp; i++) {
+                    out[i] = (int16_t)((out[i] * (int32_t)i) / (int32_t)ramp);
+                }
+                g.play_was_active = true;
+            }
+            if (took < FRAME_SAMPLES) {
+                /* Partial tail frame: ramp smoothly down to zero and pad with silence */
+                size_t ramp = took < FADE_SAMPLES ? took : FADE_SAMPLES;
+                size_t start = took - ramp;
+                for (size_t i = 0; i < ramp; i++) {
+                    out[start + i] = (int16_t)((out[start + i] * (int32_t)(ramp - 1 - i)) / (int32_t)ramp);
+                }
+                memset(out + took, 0, (FRAME_SAMPLES - took) * sizeof(int16_t));
+                g.play_was_active = false;
+                g.last_sample = 0;
+            } else {
+                g.last_sample = out[FRAME_SAMPLES - 1];
+            }
+        } else {
+            if (g.play_was_active && g.last_sample != 0) {
+                /* Ramp smoothly from last_sample to 0 over 2 ms, then silence */
+                for (size_t i = 0; i < FADE_SAMPLES; i++) {
+                    out[i] = (int16_t)((g.last_sample * (int32_t)(FADE_SAMPLES - 1 - i)) / (int32_t)FADE_SAMPLES);
+                }
+                memset(out + FADE_SAMPLES, 0, (FRAME_SAMPLES - FADE_SAMPLES) * sizeof(int16_t));
+                g.play_was_active = false;
+                g.last_sample = 0;
+            } else {
+                memset(out, 0, sizeof(out));
+                g.play_was_active = false;
+            }
+        }
+
+        const unsigned char *bp = (const unsigned char *)out;
+        size_t rem = sizeof(out);
+        while (rem > 0 && g.running && g.play_fd >= 0) {
+            ssize_t w = write(g.play_fd, bp, rem);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                goto done;
+            }
+            bp += (size_t)w;
+            rem -= (size_t)w;
+        }
+
+        /* Advance exact 20 ms monotonic tick */
+        next_ts.tv_nsec += 20000000L;
+        if (next_ts.tv_nsec >= 1000000000L) {
+            next_ts.tv_sec += 1;
+            next_ts.tv_nsec -= 1000000000L;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_ts, NULL);
+    }
+done:
+    return NULL;
+}
+
 static void start_pipewire_playback(void) {
     if (g.no_audio || g.play_fd >= 0) return;
     int fds[2];
@@ -466,6 +596,7 @@ static void start_pipewire_playback(void) {
         if (dn >= 0) { dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
         execlp("pw-cat", "pw-cat", "--playback", "--raw",
                "--rate", "48000", "--channels", "1", "--format", "s16",
+               "--latency", "40ms",
                "--properties", "media.role=Communication", "-", (char *)NULL);
         execlp("pw-play", "pw-play", "--raw",
                "--rate", "48000", "--channels", "1", "--format", "s16", "-", (char *)NULL);
@@ -595,7 +726,6 @@ static void cb_tr_open(int id, void *ptr) {
     (void)id; (void)ptr;
     g.tr_open = 1;
     log_msg("rtc", "audio track open");
-    start_pipewire_playback();
 }
 
 static void cb_tr_msg(int id, const char *msg, int size, void *ptr) {
@@ -603,6 +733,12 @@ static void cb_tr_msg(int id, const char *msg, int size, void *ptr) {
     if (!msg || size <= 12) return;
     const unsigned char *u = (const unsigned char *)msg;
     if ((u[0] & 0xc0) != 0x80) return; /* RTP v2 */
+    /* Drop RTCP-mux packets (PT 192..223 / masked 64..95) and any non-Opus payload! */
+    if (u[1] >= 192 && u[1] <= 223) return;
+    uint8_t pt = u[1] & 0x7f;
+    if (pt != OPUS_PT) return;
+
+    uint16_t seq = (uint16_t)(((uint16_t)u[2] << 8) | (uint16_t)u[3]);
     int cc = u[0] & 0x0f;
     int ext = (u[0] & 0x10) != 0;
     int pad = (u[0] & 0x20) != 0;
@@ -624,6 +760,22 @@ static void cb_tr_msg(int id, const char *msg, int size, void *ptr) {
     g.audio_pkts_in++;
     if (!g.dec) return;
     int16_t pcm[FRAME_SAMPLES * 4];
+
+    /* Single-packet loss concealment (Opus PLC) if one sequence number was skipped */
+    if (g.rtp_seq_init) {
+        uint16_t diff = (uint16_t)(seq - g.rtp_last_seq);
+        if (diff == 0 || diff > 32768) {
+            /* Duplicate or out-of-order stale packet: drop cleanly */
+            return;
+        }
+        if (diff == 2) {
+            int plc_ns = opus_decode(g.dec, NULL, 0, pcm, FRAME_SAMPLES, 0);
+            if (plc_ns > 0 && !g.no_audio) play_ring_push(pcm, plc_ns);
+        }
+    }
+    g.rtp_seq_init = true;
+    g.rtp_last_seq = seq;
+
     int ns = opus_decode(g.dec, u + off, payload_len, pcm, FRAME_SAMPLES * 4, 0);
     if (ns <= 0) return;
 
@@ -631,20 +783,8 @@ static void cb_tr_msg(int id, const char *msg, int size, void *ptr) {
     g.level_out = lvl;
     if (lvl > 10) g.last_activity = time(NULL);
 
-    if (!g.no_audio && g.play_fd >= 0) {
-        pthread_mutex_lock(&g.play_mu);
-        const unsigned char *bp = (const unsigned char *)pcm;
-        size_t rem = (size_t)ns * sizeof(int16_t);
-        while (rem > 0 && g.play_fd >= 0) {
-            ssize_t w = write(g.play_fd, bp, rem);
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                break;
-            }
-            bp += (size_t)w;
-            rem -= (size_t)w;
-        }
-        pthread_mutex_unlock(&g.play_mu);
+    if (!g.no_audio) {
+        play_ring_push(pcm, ns);
     }
 }
 
@@ -679,19 +819,22 @@ static void *codex_reader_fn(void *arg) {
                         else sdp_crlf[k++] = sdp[i];
                     }
                     sdp_crlf[k] = '\0';
+                    size_t req_sz = k * 2 + strlen(g.prompt) * 4 + 2048;
                     char *esdp = malloc(k * 2 + 64);
                     char *eprompt = malloc(strlen(g.prompt) * 2 + 64);
-                    char *req = malloc(k * 2 + strlen(g.prompt) * 2 + 2048);
+                    char *req = malloc(req_sz);
                     if (esdp && eprompt && req) {
                         json_escape(sdp_crlf, esdp, k * 2 + 64);
                         json_escape(g.prompt, eprompt, strlen(g.prompt) * 2 + 64);
-                        snprintf(req, k * 2 + strlen(g.prompt) * 2 + 2048,
+                        snprintf(req, req_sz,
                             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"thread/realtime/start\","
                             "\"params\":{\"threadId\":\"%s\",\"outputModality\":\"audio\","
-                            "\"version\":\"v3\",\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"},"
+                            "\"version\":\"v3\",\"includeStartupContext\":false,"
+                            "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"},"
                             "\"clientManagedHandoffs\":true,\"delegationAckFiller\":true,"
+                            "\"initialItems\":[{\"role\":\"developer\",\"text\":\"%s\"}],"
                             "\"prompt\":\"%s\"}}\n",
-                            g.thread_id, esdp, eprompt);
+                            g.thread_id, esdp, eprompt, eprompt);
                         codex_send_raw(req);
                     }
                     free(esdp); free(eprompt); free(req);
@@ -951,7 +1094,7 @@ int main(int argc, char **argv) {
     g.codex_in_fd = to_codex[1];
     g.codex_out_fd = from_codex[0];
 
-    pthread_t codex_thr, ctrl_thr, mic_thr;
+    pthread_t codex_thr, ctrl_thr, mic_thr, play_thr;
     pthread_create(&codex_thr, NULL, codex_reader_fn, NULL);
     pthread_create(&ctrl_thr, NULL, ctrl_thread_fn, NULL);
 
@@ -977,6 +1120,7 @@ int main(int argc, char **argv) {
         goto stop_threads;
     }
 
+    pthread_create(&play_thr, NULL, play_thread_fn, NULL);
     pthread_create(&mic_thr, NULL, mic_thread_fn, NULL);
     if (g.initial_say[0]) {
         usleep(250000);
@@ -996,6 +1140,7 @@ int main(int argc, char **argv) {
 
     if (g.rec_pid > 0) kill(g.rec_pid, SIGTERM);
     pthread_join(mic_thr, NULL);
+    pthread_join(play_thr, NULL);
 
 stop_threads:
     g.running = 0;
