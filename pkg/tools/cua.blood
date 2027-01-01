@@ -917,7 +917,15 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         } else {
             "\"${json_esc(utxt)}\""
         }
-        let payload = "{\"model\":\"${json_esc(model)}\",\"temperature\":0.0,\"max_tokens\":220,\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"system\",\"content\":\"${json_esc(CUA_SYSTEM_PROMPT)}\"},{\"role\":\"user\",\"content\":$content_json}]}"
+        let eff_cfg = load_cua_config_field(home, "reasoning_effort")
+        let eff_kv = if !eff_cfg.is_empty() {
+            ",\"reasoning\":{\"effort\":\"${json_esc(eff_cfg)}\"}"
+        } else if endpoint.contains("openrouter.ai") {
+            ",\"reasoning\":{\"effort\":\"minimal\"}"
+        } else {
+            ""
+        }
+        let payload = "{\"model\":\"${json_esc(model)}\",\"temperature\":0.0,\"max_tokens\":1024,\"response_format\":{\"type\":\"json_object\"}$eff_kv,\"messages\":[{\"role\":\"system\",\"content\":\"${json_esc(CUA_SYSTEM_PROMPT)}\"},{\"role\":\"user\",\"content\":$content_json}]}"
         let req_p = "$home/.cache/condenser/cua_req_${session}.json"
         let _ = try { std.sys.Fs.write_atomic(req_p, std.bytes.of_str(payload).view_of())? }
         let vlm_t0 = std.sys.Clock.wall().ns
@@ -930,17 +938,18 @@ fn run_cua_job(home: str, goal: str, explicit_win: str, max_steps: u64, model: s
         let (rc, resp, se) = run_cmd("curl", cargs.view_of(), 32_000u64)
         let vlm_ms = (std.sys.Clock.wall().ns - vlm_t0) / 1_000_000i64
         let _ = try { std.sys.Fs.remove(req_p)? }
-        if rc != 0 || resp.trim().is_empty() {
+        let resp_tr = resp.trim().clone()
+        if rc != 0 || resp_tr.is_empty() {
             cua_log(home, "ERROR vlm_curl rc=$rc err=${se.trim()}")
             cua_toast("Condenser", "CUA VLM request failed", "3000")
             if dry_run { println("{\"ok\":false,\"error\":\"VLM request failed (rc=$rc)\"}") }
             break
         }
-        let rcur = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
+        let rcur = std.json.Cursor.new(std.bytes.of_str(resp_tr).view_of())
         let raw_content = (try { rcur.field("choices")?.index(0u64)?.field("message")?.field("content")?.as_str()? } catch { _ => "" })
         let act_raw = strip_json_fences(raw_content)
         if !act_raw.starts_with("{") {
-            let err_v = (try { rcur.field("error")?.field("message")?.as_str()? } catch { _ => resp[0u64..(if resp.len() > 220u64 { 220u64 } else { resp.len() })].clone() })
+            let err_v = (try { rcur.field("error")?.field("message")?.as_str()? } catch { _ => resp_tr[0u64..(if resp_tr.len() > 220u64 { 220u64 } else { resp_tr.len() })].clone() })
             cua_log(home, "ERROR vlm_non_json=$err_v")
             if dry_run { println("{\"ok\":false,\"error\":\"${json_esc(err_v)}\"}") }
             break
