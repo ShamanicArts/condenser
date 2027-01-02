@@ -2352,6 +2352,7 @@ pub fn parse_gen_jsonl(raw: str) -> Vec<condenser.contract.GenOp> {
         if ln.starts_with("{") && ln.ends_with("}") {
             let bs = std.bytes.of_str(ln)
             let op = json_str_field(bs.view_of(), "op")
+            if op.is_empty() { op = json_str_field(bs.view_of(), "type") }
             if op == "stat" {
                 pending_stats.push(condenser.contract.StatCard {
                     label: json_str_field(bs.view_of(), "label"),
@@ -2390,12 +2391,35 @@ pub fn parse_gen_jsonl(raw: str) -> Vec<condenser.contract.GenOp> {
             } else if op == "row" {
                 let cols_s = json_str_field(bs.view_of(), "cols")
                 let is_head = json_str_field(bs.view_of(), "head") == "1"
-                let parts = cols_s.split("|")
                 let cells: Vec<str> = []
-                let ci: u64 = 0u64
-                while ci < parts.len() {
-                    cells.push(parts[ci].trim().clone())
-                    ci += 1u64
+                if !cols_s.is_empty() {
+                    let parts = cols_s.split("|")
+                    let ci: u64 = 0u64
+                    while ci < parts.len() {
+                        cells.push(parts[ci].trim().clone())
+                        ci += 1u64
+                    }
+                } else {
+                    let r_title = json_str_field(bs.view_of(), "title")
+                    let r_sub = json_str_field(bs.view_of(), "subtitle")
+                    let r_badge = json_str_field(bs.view_of(), "badge")
+                    let r_path = json_str_field(bs.view_of(), "path")
+                    if !r_title.is_empty() { cells.push(r_title.clone()) }
+                    if !r_sub.is_empty() { cells.push(r_sub.clone()) }
+                    if !r_badge.is_empty() { cells.push(r_badge.clone()) }
+                    if !r_path.is_empty() {
+                        let sp = r_path.replace("'", "'\\''")
+                        let lbl = if r_title.is_empty() { "Copy file" } else { "Copy $r_title" }
+                        pending_acts.push(condenser.contract.Action {
+                            key_hint: "C",
+                            label: move lbl,
+                            kind: .RunCmd,
+                            target: "nohup bash -c \"printf 'file://%s\\r\\n' '$sp' | wl-copy -t text/uri-list >/dev/null 2>&1\" </dev/null >/dev/null 2>&1 &",
+                            primary: false,
+                            auto_run: false,
+                            needs_confirm: false,
+                        })
+                    }
                 }
                 if is_head {
                     pending_headers = move cells
@@ -2461,20 +2485,34 @@ pub fn parse_gen_jsonl(raw: str) -> Vec<condenser.contract.GenOp> {
                 let md = if body.is_empty() { json_str_field(bs.view_of(), "md") } else { move body }
                 ops.push(condenser.contract.GenOp.Text { body: move md })
             } else if op == "action" {
-                let kind_s = json_str_field(bs.view_of(), "kind")
+                let kind_s = to_lower_ascii(json_str_field(bs.view_of(), "kind"))
+                let tgt = json_str_field(bs.view_of(), "cmd")
+                if tgt.is_empty() { tgt = json_str_field(bs.view_of(), "target") }
+                if tgt.is_empty() { tgt = json_str_field(bs.view_of(), "path") }
+                let target = if tgt.is_empty() { json_str_field(bs.view_of(), "text") } else { move tgt }
                 let ak = if kind_s == "terminal" {
                     condenser.contract.ActionKind.RunHarness
                 } else if kind_s == "launch" {
                     condenser.contract.ActionKind.LaunchApp
                 } else if kind_s == "exec" {
                     condenser.contract.ActionKind.RunCmd
-                } else if kind_s == "mpv" {
+                } else if kind_s == "mpv" || kind_s == "play" {
                     condenser.contract.ActionKind.PlayMpv
+                } else if kind_s == "open" {
+                    condenser.contract.ActionKind.OpenFile
+                } else if kind_s == "reveal" {
+                    let rp = target.replace("'", "'\\''")
+                    target = "xdg-open \"$$(dirname '$rp')\""
+                    condenser.contract.ActionKind.RunCmd
+                } else if kind_s == "copy_file" {
+                    let fp = target.replace("'", "'\\''")
+                    target = "nohup bash -c \"printf 'file://%s\\r\\n' '$fp' | wl-copy -t text/uri-list >/dev/null 2>&1\" </dev/null >/dev/null 2>&1 &"
+                    condenser.contract.ActionKind.RunCmd
+                } else if kind_s == "focus" {
+                    condenser.contract.ActionKind.FocusWindow
                 } else {
                     condenser.contract.ActionKind.CopyText
                 }
-                let tgt = json_str_field(bs.view_of(), "cmd")
-                let target = if tgt.is_empty() { json_str_field(bs.view_of(), "text") } else { move tgt }
                 let kh = json_str_field(bs.view_of(), "key")
                 let is_first = pending_acts.is_empty()
                 let want_auto = json_str_field(bs.view_of(), "auto") == "1"

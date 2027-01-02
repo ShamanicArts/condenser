@@ -536,6 +536,8 @@ fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
     }
 
     // 5. `$` / `/cb` / `cb` — Full Clipboard History (scrolls through full history + $img/$txt/$url filters + chain select!)
+    //    If the user typed a search term and 0 clipboard entries match, fall back to hybrid local file/media search
+    //    instead of showing an empty list that kicks to the LLM!
     if is_clipboard_query(q) {
         let term = clipboard_query_filter(q)
         let only_img = term == "img" || term == "image" || term == "images"
@@ -562,21 +564,54 @@ fn build_prefix_items(s: AppState) -> Vec<condenser.contract.Item> {
             }
             i += 1u64
         }
+        if out.is_empty() && !term.is_empty() && !only_img && !only_url && !only_txt {
+            let hits = condenser.index.search_hybrid(
+                s.index, s.blink, s.snap.items.view_of(), term, s.now_ts, 24u64,
+                s.brain_global, s.brain_query,
+            )
+            let hi: u64 = 0u64
+            while hi < hits.len() && out.len() < 24u64 {
+                let idx_i = hits[hi]
+                if idx_i < s.snap.items.len() {
+                    let it = s.snap.items[idx_i]
+                    if it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder {
+                        out.push(it.clone())
+                    }
+                }
+                hi += 1u64
+            }
+        }
         return move out
     }
 
-    // 6. `.` — Files & Folders Only
+    // 6. `.` — Files & Folders Only (uses full hybrid token/recency/semantic search!)
     if q.starts_with(".") {
-        let term = to_lower_ascii(q[1u64..q.len()].trim())
-        let i: u64 = 0u64
-        while i < s.snap.items.len() && out.len() < 48u64 {
-            let it = s.snap.items[i]
-            if it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder {
-                if term.is_empty() || to_lower_ascii(it.title).contains(term) || to_lower_ascii(it.path).contains(term) {
+        let term = q[1u64..q.len()].trim()
+        if term.is_empty() {
+            let i: u64 = 0u64
+            while i < s.snap.items.len() && out.len() < 48u64 {
+                let it = s.snap.items[i]
+                if it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder {
                     out.push(it.clone())
                 }
+                i += 1u64
             }
-            i += 1u64
+        } else {
+            let hits = condenser.index.search_hybrid(
+                s.index, s.blink, s.snap.items.view_of(), term, s.now_ts, 48u64,
+                s.brain_global, s.brain_query,
+            )
+            let hi: u64 = 0u64
+            while hi < hits.len() && out.len() < 48u64 {
+                let idx_i = hits[hi]
+                if idx_i < s.snap.items.len() {
+                    let it = s.snap.items[idx_i]
+                    if it.kind == .File || it.kind == .AgentMedia || it.kind == .Folder {
+                        out.push(it.clone())
+                    }
+                }
+                hi += 1u64
+            }
         }
         return move out
     }

@@ -2058,8 +2058,18 @@ pub fn main() -> u8 {
                                     } else if act.kind == .AskAgent {
                                         let q = if act.target.is_empty() { s.query.trim().clone() } else { act.target.clone() }
                                         if !q.is_empty() {
+                                            let explicit_agent = s.query.trim().starts_with("?") || q.starts_with("WIZARD:")
                                             let dec_bar = condenser.decision.decide(q, q.ends_with("?"), s.index, s.blink, s.sem_router, s.snap.items.view_of(), s.snap.aliases.view_of(), s.snap.configured_actions.view_of(), s.snap.grammars.view_of(), s.now_ts, s.brain_global, s.brain_query)
                                             let cands = collect_top_candidates(s, q)
+                                            if !explicit_agent && dec_bar.verdict == .ShowMatches && !cands.is_empty() {
+                                                // Local hybrid index already matched real files/items (e.g. typed under $ clipboard prefix):
+                                                // strip the $ prefix and surface the native launcher matches + media preview directly!
+                                                let clean_q = if q.starts_with("$") { q[1u64..q.len()].trim().clone() } else { q.clone() }
+                                                s.query = move clean_q
+                                                s.selected_ix = 0u64
+                                                s.scroll_row = 0u64
+                                                condenser.views.refresh_visible(mut s)
+                                            } else {
                                             let hp = condenser.adapters.write_handoff_packet(s.home, "agent_bar", q, "${dec_bar.verdict}", "${dec_bar.blast}", dec_bar.confidence, dec_bar.reason, cands.view_of())
                                             condenser.adapters.log_interaction(s.home, "agent_bar", q, "${dec_bar.verdict}", dec_bar.reason, q)
                                             if dec_bar.verdict == .RunBackgroundCua {
@@ -2100,6 +2110,7 @@ pub fn main() -> u8 {
                                                 s.layout = .AgentCanvas
                                                 s.split_tab = 0u8
                                                 s.toast = if dec_bar.verdict == .BlockIrreversible { "Confirmation required" } else { "" }
+                                            }
                                             }
                                         }
                                     } else if act.kind == .RunConfigured {

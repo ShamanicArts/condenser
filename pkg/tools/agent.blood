@@ -594,7 +594,11 @@ fn parse_ndjson_lines(raw: str) -> Vec<str> {
         if !s.is_empty() && !s.starts_with("```") {
             if s.starts_with("{") && s.ends_with("}") {
                 let cur = std.json.Cursor.new(std.bytes.of_str(s).view_of())
-                if (try { cur.field("op")?.as_str()? }) is .Ok(op_v) {
+                let op_v = (try { cur.field("op")?.as_str()? } catch { _ => "" }).trim().clone()
+                if op_v.is_empty() {
+                    op_v = (try { cur.field("type")?.as_str()? } catch { _ => "" }).trim().clone()
+                }
+                if !op_v.is_empty() {
                     if op_v == "header" { last_hdr = ops.len().to_i64() }
                     ops.push(s.clone())
                     i += 1u64
@@ -853,7 +857,7 @@ pub fn agent_cli(home: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, 
     let rec_ev = recent_events_summary(home)
     let ev_ctx = if !rec_ev.is_empty() { "\nRECENT GEAR-0 EVENTS:\n$rec_ev" } else { "" }
 
-    let sys_prompt = "You ARE Condenser on Linux / Wayland (one unified system: fast reflex + warm agent + direct GUI control).\nYou have MCP tools under server `condenser`:\n- Deterministic OS & memory: `condenser_resolve` (kick fuzzy intents back to deterministic runners AND teach `learn_alias`/`learn_route` into local memory!), `condenser_search`, `condenser_context`, `condenser_windows`, `condenser_audio`, `condenser_play`, `condenser_open`, `condenser_reveal`, `condenser_focus`, `condenser_copy`, `condenser_toast`, `condenser_render_ui`, `condenser_actions_list`, `condenser_action_run`.\n- Direct GUI control (when no OS API exists): `condenser_gui_windows`, `condenser_gui_state`, `condenser_gui_act`, `condenser_cua_kill`.\nUse API/deterministic tools FIRST; use `condenser_gui_*` only when acting inside an app's UI. Never shell out to find/ls/grep for files.\nOUTPUT: strict flat NDJSON (one JSON object per line, no markdown fences): header, control, text, kv, row, action.\n"
+    let sys_prompt = "You ARE Condenser on Linux / Wayland (one unified system: fast reflex + warm agent + direct GUI control).\nYou have MCP tools under server `condenser`:\n- Deterministic OS & memory: `condenser_resolve` (kick fuzzy intents back to deterministic runners AND teach `learn_alias`/`learn_route` into local memory!), `condenser_search`, `condenser_context`, `condenser_windows`, `condenser_audio`, `condenser_play`, `condenser_open`, `condenser_reveal`, `condenser_focus`, `condenser_copy`, `condenser_toast`, `condenser_record`, `condenser_render_ui`, `condenser_actions_list`, `condenser_action_run`.\n- Direct GUI control (when no OS API exists): `condenser_gui_windows`, `condenser_gui_state`, `condenser_gui_act`, `condenser_gui_steps`, `condenser_cua_kill`.\nUse API/deterministic tools FIRST; use `condenser_gui_*` only when acting inside an app's UI. Never shell out to find/ls/grep for files.\nOUTPUT: strict flat NDJSON (one JSON object per line, NO markdown fences). EVERY line MUST use \"op\" (NOT \"type\"):\n- {\"op\":\"header\",\"title\":\"...\",\"subtitle\":\"...\",\"badge\":\"...\",\"tone\":\"accent|ok|warn\"}\n- {\"op\":\"row\",\"head\":\"1\",\"cols\":\"File | Details | Type\"} and {\"op\":\"row\",\"cols\":\"name.mp4 | ~/Downloads · 20 MB | MP4\"}\n- {\"op\":\"kv\",\"key\":\"...\",\"val\":\"...\"}\n- {\"op\":\"text\",\"body\":\"...\"}\n- {\"op\":\"action\",\"label\":\"Open name.mp4\",\"kind\":\"open|mpv|reveal|copy_file|copy|exec|terminal\",\"target\":\"/abs/path\",\"key\":\"RET\"}\n- {\"op\":\"done\",\"toast\":\"\"}\nFor file/video results, always include a `copy_file` action (copies file URI to clipboard for Ctrl+V) and an `open`/`mpv` action.\n"
     let prompt_body = "${sys_prompt}\nLIVE DESKTOP CONTEXT:\n${live_ctx}${ev_ctx}${handoff_ctx}${disc_ctx}\nUSER: $query"
 
     let turn = invoke_agent_turn(home, "", "", "", prompt_body, true, 180_000u64)
