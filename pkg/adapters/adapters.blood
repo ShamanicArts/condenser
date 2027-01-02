@@ -1426,6 +1426,13 @@ fn make_fs_item(
         target: "condenser-tool reveal '$safe_parent'",
         primary: false,
     }
+    let copy_file_act = condenser.contract.Action {
+        key_hint: "F",
+        label: "Copy File",
+        kind: .RunCmd,
+        target: "nohup bash -c \"printf 'file://%s\\r\\n' '$safe_path' | wl-copy -t text/uri-list >/dev/null 2>&1\" </dev/null >/dev/null 2>&1 &",
+        primary: false,
+    }
     let copy_act = condenser.contract.Action {
         key_hint: "C",
         label: "Copy Path",
@@ -1468,6 +1475,7 @@ fn make_fs_item(
                         target: full_path.clone(),
                         primary: true,
                     },
+                    copy_file_act,
                     reveal_act,
                     copy_act,
                 ]
@@ -1592,10 +1600,13 @@ fn scan_dir_depth(
     mut seen: Set<str>,
     mut found: Vec<FsRow>,
 ) needs { std.sys.Fs } {
+    if found.len() >= 2400u64 { return }
     let list_res = try { std.sys.Fs.list(dir_path)? }
     let .Ok(entries) = move list_res else { return }
+    let children: Vec<FsRow> = []
     let i: u64 = 0u64
-    while i < entries.len() && found.len() < 800u64 {
+    let stat_cap: u64 = if cur_d == 1u64 { 400u64 } else { 120u64 }
+    while i < entries.len() && children.len() < stat_cap {
         let nm = entries[i].name
         if !nm.starts_with(".") {
             let full = "$dir_path/$nm"
@@ -1606,7 +1617,7 @@ fn scan_dir_depth(
                     let is_dir = st.kind == .Dir
                     let sz = if is_dir { 0u64 } else { st.len }
                     let mt = st.modified.ns / 1_000_000_000
-                    found.push(FsRow {
+                    children.push(FsRow {
                         name: nm.clone(),
                         path: full.clone(),
                         is_dir,
@@ -1614,13 +1625,37 @@ fn scan_dir_depth(
                         mt,
                         age: fmt_age_hours(now, mt),
                     })
-                    if is_dir && cur_d < max_d {
-                        scan_dir_depth(full, cur_d + 1u64, max_d, now, skips, mut seen, mut found)
-                    }
                 }
             }
         }
         i += 1u64
+    }
+    // Recency-first traversal: sort direct children by mtime DESC before recursing so the
+    // newest folders and media are always indexed first and one giant archive dir can't starve them!
+    sort_fs_rows(mut children, 0u8)
+    let per_dir_cap: u64 = if cur_d == 1u64 { 200u64 } else { 48u64 }
+    let max_subdirs: u64 = if cur_d == 1u64 { 32u64 } else { 12u64 }
+    let pushed_here: u64 = 0u64
+    let subdirs_here: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < children.len() && found.len() < 2400u64 {
+        let ch = children[ci]
+        if pushed_here < per_dir_cap {
+            found.push(FsRow {
+                name: ch.name.clone(),
+                path: ch.path.clone(),
+                is_dir: ch.is_dir,
+                sz: ch.sz,
+                mt: ch.mt,
+                age: ch.age.clone(),
+            })
+            pushed_here += 1u64
+        }
+        if ch.is_dir && cur_d < max_d && subdirs_here < max_subdirs {
+            subdirs_here += 1u64
+            scan_dir_depth(ch.path.clone(), cur_d + 1u64, max_d, now, skips, mut seen, mut found)
+        }
+        ci += 1u64
     }
 }
 
@@ -1697,7 +1732,7 @@ fn read_quick_folders_and_recent_files(home: str) -> Vec<condenser.contract.Item
     let out: Vec<condenser.contract.Item> = []
     let now = now_unix_secs()
     let (extra_roots, extra_skip) = load_search_toml_overrides(home)
-    let skips: Vec<str> = ["node_modules", "target", "__pycache__", ".git", ".jj", "vendor", "/private/"]
+    let skips: Vec<str> = ["node_modules", "target", "__pycache__", ".git", ".jj", "vendor", "/private/", "/frames/", "/frames-full/"]
     let si: u64 = 0u64
     while si < extra_skip.len() { skips.push(extra_skip[si].clone()); si += 1u64 }
 
@@ -1744,14 +1779,14 @@ fn read_quick_folders_and_recent_files(home: str) -> Vec<condenser.contract.Item
     scan_root_capped("$home/Projects", 100u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
     let ei2: u64 = 0u64
     while ei2 < extra_roots.len() {
-        scan_root_capped(extra_roots[ei2], 80u64, 2u64, now, skips.view_of(), mut seen, mut all_rec)
+        scan_root_capped(extra_roots[ei2], 260u64, 4u64, now, skips.view_of(), mut seen, mut all_rec)
         ei2 += 1u64
     }
     scan_root_capped(home, 80u64, 1u64, now, skips.view_of(), mut seen, mut all_rec)
 
     sort_fs_rows(mut all_rec, 0u8)
     let ri: u64 = 0u64
-    while ri < all_rec.len() && ri < 950u64 {
+    while ri < all_rec.len() && ri < 1400u64 {
         let r = all_rec[ri]
         out.push(make_fs_item("rec", r.name, r.path, r.is_dir, r.sz, r.mt, r.age, home, 680))
         ri += 1u64

@@ -1188,11 +1188,18 @@ fn draw_footer(
                     }
                 }
             } else if is_clipboard_query(s.query) {
+                let c_items = active_items(s)
+                let c_vis = visible_indices(s)
+                let showing_clips = !s.clip_queue.is_empty()
+                    || c_vis.is_empty()
+                    || (c_vis[0u64] < c_items.len() && c_items[c_vis[0u64]].kind == .Clipboard)
                 let info_st = v.style(ui.Style { font: f_med(11.0), color: .Some(if !s.clip_queue.is_empty() { p.primary } else { p.subtle }) })
                 let c_info = if !s.clip_queue.is_empty() {
                     "${s.clip_queue.len()} chained · ^J lines · ^⇧J md · Esc clear"
-                } else {
+                } else if showing_clips {
                     "${total_vis} clips · Tab chain · ^K transforms"
+                } else {
+                    "${total_vis} files · ^K copy file"
                 }
                 v.text("f_clip_info", c_info, info_st)
             } else if s.layout == .AgentCanvas && (s.agent_streaming || s.cmd_async_running) {
